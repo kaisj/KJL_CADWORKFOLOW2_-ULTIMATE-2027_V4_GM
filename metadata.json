@@ -1,0 +1,5 @@
+{
+  "name": "KJL AutoCAD Automation Studio",
+  "description": "Visual programming studio, workflow DAG engine, QA/QC audit, and C# .NET bridge toolkit for AutoCAD (2015-2027).",
+  "requestFramePermissions": []
+}
