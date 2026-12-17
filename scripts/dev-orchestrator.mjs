@@ -4,7 +4,7 @@
  * `npm run dev` lance SIMULTANÉMENT :
  *   1. le backend Flask (backend/bridge_deployer.py → http://127.0.0.1:5000, /api/bridge/*)
  *      — crée .venv et installe requirements.txt localement si Flask manque ;
- *   2. le frontend Vite (http://localhost:5173) avec ouverture du navigateur.
+ *   2. le frontend Vite (http://localhost:3000) avec ouverture du navigateur.
  * Contrôle-C arrête proprement les deux processus. Rien n'est écrit dans %APPDATA% :
  * le déploiement du plugin reste la commande dédiée `npm run deploy:plugin`.
  *
@@ -14,7 +14,7 @@
  *   --exit-on-ready    quitte dès que tout est prêt (smoke test CI)
  *   --no-open          n'ouvre pas le navigateur
  *   --flask-port N     port Flask (défaut 5000, env FLASK_PORT)
- *   --vite-port N      port Vite (défaut 5173, env VITE_PORT)
+ *   --vite-port N      port Vite (défaut 3000, env VITE_PORT)
  *   --no-auto-install  ne tente jamais pip install
  */
 import { spawn, spawnSync } from 'node:child_process';
@@ -30,17 +30,30 @@ const IS_WIN = process.platform === 'win32';
 
 const argv = process.argv.slice(2);
 const flag = f => argv.includes(f);
-const opt = (f, d) => { const i = argv.indexOf(f); return i >= 0 && argv[i + 1] ? argv[i + 1] : d; };
+const opt = (f, d) => {
+  const eq = argv.find(a => a.startsWith(`${f}=`));
+  if (eq) return eq.slice(f.length + 1) || d;
+  const i = argv.indexOf(f);
+  return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith('-') ? argv[i + 1] : d;
+};
 
-const FLASK_PORT = Number(process.env.FLASK_PORT || opt('--flask-port', 5000));
-const VITE_PORT = Number(process.env.VITE_PORT || opt('--vite-port', 5173));
+const FLASK_PORT = Number(opt('--flask-port', '') || process.env.FLASK_PORT || 5000);
+const VITE_PORT = Number(opt('--vite-port', '') || opt('--port', '') || process.env.VITE_PORT || 3000);
+const VITE_HOST = opt('--host', '') || process.env.VITE_HOST || '0.0.0.0';
 const BACKEND_ONLY = flag('--backend-only');
-const FRONTEND_ONLY = flag('--frontend-only');
+const FRONTEND_ONLY = flag('--frontend-only') || process.env.KJL_FRONTEND_ONLY === '1';
 const EXIT_ON_READY = flag('--exit-on-ready');
 const NO_OPEN = flag('--no-open') || process.env.KJL_NO_OPEN === '1';
 const AUTO_INSTALL = !flag('--no-auto-install');
 const API_TOKEN = loadOrCreateLocalApiToken(ROOT);
-const ALLOWED_ORIGINS = `http://localhost:${VITE_PORT},http://127.0.0.1:${VITE_PORT}`;
+const ALLOWED_ORIGINS = [...new Set([
+  `http://localhost:${VITE_PORT}`,
+  `http://127.0.0.1:${VITE_PORT}`,
+  'http://localhost:3000',
+  'http://127.0.0.1:3000',
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+])].join(',');
 const BRIDGE_PORT = Number(process.env.KJL_BRIDGE_PORT || 5280);
 const PING_PATH = '/api/bridge/ping';
 
@@ -77,7 +90,7 @@ function killChild(child) {
     if (IS_WIN) {
       spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
     } else {
-      try { process.kill(-child.pid, 'SIGTERM'); } catch { child.kill('SIGTERM'); }
+      child.kill('SIGTERM');
     }
   } catch { /* déjà mort */ }
 }
@@ -92,6 +105,7 @@ function shutdown(code = 0, why = 'Ctrl+C') {
 
 process.on('SIGINT', () => shutdown(0, 'Ctrl+C'));
 process.on('SIGTERM', () => shutdown(0, 'SIGTERM'));
+process.on('SIGHUP', () => shutdown(0, 'SIGHUP'));
 process.on('exit', () => { for (const ch of children) killChild(ch); });
 
 function track(child) {
@@ -155,11 +169,21 @@ async function waitFor(name, fn, timeoutMs = 45000, intervalMs = 350) {
 }
 
 /* ------------------------------------------------------------------ python */
+function venvPython(venvDir) {
+  return IS_WIN
+    ? path.join(venvDir, 'Scripts', 'python.exe')
+    : path.join(venvDir, 'bin', 'python');
+}
+
 function candidatePythons() {
-  const localVenv = IS_WIN
-    ? path.join(ROOT, '.venv', 'Scripts', 'python.exe')
-    : path.join(ROOT, '.venv', 'bin', 'python');
-  const candidates = [{ bin: localVenv, pre: [] }];
+  const candidates = [];
+  if (process.env.VIRTUAL_ENV) {
+    candidates.push({ bin: venvPython(process.env.VIRTUAL_ENV), pre: [] });
+  }
+  candidates.push(
+    { bin: venvPython(path.join(ROOT, '.venv')), pre: [] },
+    { bin: venvPython(path.join(ROOT, 'venv')), pre: [] },
+  );
   if (IS_WIN) candidates.push({ bin: 'python', pre: [] }, { bin: 'py', pre: ['-3'] });
   else candidates.push({ bin: 'python3', pre: [] }, { bin: 'python', pre: [] });
   return candidates;
@@ -185,12 +209,15 @@ function pipInstall(bin, pre, extraArgs) {
 }
 
 function resolvePython() {
+  let firstValid = null;
   for (const cand of candidatePythons()) {
     const ver = pythonVersion(cand.bin, cand.pre);
     if (!ver) continue;
-    return { ...cand, ver };
+    const resolved = { ...cand, ver };
+    if (hasFlask(cand.bin, cand.pre)) return { ...resolved, hasFlask: true };
+    if (!firstValid) firstValid = { ...resolved, hasFlask: false };
   }
-  return null;
+  return firstValid;
 }
 
 async function ensureBackendReady() {
@@ -200,22 +227,25 @@ async function ensureBackendReady() {
     return null;
   }
   line('backend', magenta, `Python détecté : ${py.bin} (${py.ver})`);
-  if (!hasFlask(py.bin, py.pre)) {
+  if (!py.hasFlask) {
     if (!AUTO_INSTALL) {
       line('backend', red, 'Flask manquant et --no-auto-install actif. Lancez : python -m venv .venv puis installez requirements.txt dans cet environnement.');
       return null;
     }
-    const localBin = candidatePythons()[0].bin;
-    if (py.bin !== localBin) {
+    const localVenvDir = path.join(ROOT, '.venv');
+    const localBin = venvPython(localVenvDir);
+    const pyCharmBin = venvPython(path.join(ROOT, 'venv'));
+    if (py.bin !== localBin && py.bin !== pyCharmBin) {
       line('backend', magenta, 'Création de l’environnement Python local .venv…');
-      const created = spawnSync(py.bin, [...py.pre, '-m', 'venv', path.join(ROOT, '.venv')], {
+      const created = spawnSync(py.bin, [...py.pre, '-m', 'venv', localVenvDir], {
         encoding: 'utf8', timeout: 120000,
       });
       if (created.status !== 0) {
+        try { fs.rmSync(localVenvDir, { recursive: true, force: true }); } catch { /* ignore */ }
         line('backend', red, `Impossible de créer .venv : ${created.stderr || created.stdout}`);
         return null;
       }
-      py = { bin: localBin, pre: [], ver: pythonVersion(localBin, []) || 'Python local' };
+      py = { bin: localBin, pre: [], ver: pythonVersion(localBin, []) || 'Python local', hasFlask: false };
     }
     const attempt = pipInstall(py.bin, py.pre, []);
     if (!attempt.ok && !/already satisfied/i.test(attempt.output)) {
@@ -252,7 +282,7 @@ function startBackend(py) {
   };
   const child = spawn(py.bin, [...py.pre, path.join('backend', 'bridge_deployer.py')], {
     cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'],
-    detached: !IS_WIN, windowsHide: true,
+    detached: false, windowsHide: true,
   });
   track(child);
   pipePrefixed(child, 'backend', magenta);
@@ -269,7 +299,7 @@ function startVite() {
     line('vite', red, 'Vite introuvable — lancez d\'abord : npm install');
     return null;
   }
-  const child = spawn(process.execPath, [viteBin, '--port', String(VITE_PORT)], {
+  const child = spawn(process.execPath, [viteBin, '--host', VITE_HOST, '--port', String(VITE_PORT)], {
     cwd: ROOT,
     env: {
       ...process.env,
@@ -277,7 +307,7 @@ function startVite() {
       VITE_KJL_ALLOWED_ORIGINS: ALLOWED_ORIGINS,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
-    detached: !IS_WIN, windowsHide: true,
+    detached: false, windowsHide: true,
   });
   track(child);
   let viteUrl = null;
@@ -295,14 +325,15 @@ function startVite() {
 }
 
 function openBrowser(url) {
-  if (NO_OPEN) return;
+  if (NO_OPEN || process.env.CI) return;
+  if (!IS_WIN && process.platform !== 'darwin' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) return;
   const cmd = IS_WIN ? 'cmd' : process.platform === 'darwin' ? 'open' : 'xdg-open';
   const args = IS_WIN ? ['/c', 'start', '', url] : [url];
   try { spawn(cmd, args, { stdio: 'ignore', detached: true }).unref(); } catch { /* sans navigateur */ }
 }
 
 /* ------------------------------------------------------------------ main */
-const ready = { backend: false, vite: false };
+const ready = { backend: false, vite: false, backendActive: false };
 let viteUrlSeen = null;
 
 function maybeFinish() {
@@ -314,11 +345,16 @@ function maybeFinish() {
     shutdown(0, 'exit-on-ready');
     return;
   }
+  const backendLine = FRONTEND_ONLY
+    ? `${dim('○')} Backend   désactivé (--frontend-only)`
+    : ready.backendActive
+      ? `${green('●')} Backend   ${bold(`http://127.0.0.1:${FLASK_PORT}/api/bridge`)} (Flask)`
+      : `${yellow('○')} Backend   non démarré (Flask absent — exécutez sous Windows avec Python/pip)`;
   box([
     bold('KJL AutoCAD Automation Studio — prêt'),
     `${green('●')} Frontend  ${bold(viteUrlSeen || `http://localhost:${VITE_PORT}`)}`,
-    `${green('●')} Backend   ${bold(`http://127.0.0.1:${FLASK_PORT}/api/bridge`)} (Flask)`,
-    `${dim('○')} Bridge C# ${bold(`http://127.0.0.1:5280`)} — démarre dans AutoCAD via ${yellow('KJLASTUDIO_START')}`,
+    backendLine,
+    `${dim('○')} Bridge C# ${bold(`http://127.0.0.1:${BRIDGE_PORT}`)} — démarre dans AutoCAD via ${yellow('KJLASTUDIO_START')}`,
     dim(`Déploiement plugin : npm run deploy:plugin    ·    Arrêt : Ctrl+C`),
   ]);
   if (viteUrlSeen) openBrowser(viteUrlSeen);
@@ -331,25 +367,42 @@ function onViteReady(url) {
   maybeFinish();
 }
 
+async function startBackendTask() {
+  if (FRONTEND_ONLY) {
+    ready.backend = true;
+    maybeFinish();
+    return;
+  }
+  const prep = await ensureBackendReady();
+  if (!prep) {
+    if (BACKEND_ONLY) return shutdown(1, 'prérequis backend manquants');
+    line('backend', yellow, `Backend Flask non démarré — le frontend Vite reste actif sur le port ${VITE_PORT}.`);
+    ready.backend = true;
+    maybeFinish();
+    return;
+  }
+  if (!prep.reused) {
+    startBackend(prep.py);
+    const ok = await waitFor('backend', () => httpProbe(FLASK_PORT), 40000);
+    if (!ok) {
+      if (BACKEND_ONLY) return shutdown(1, `backend Flask n'a pas répondu sur 127.0.0.1:${FLASK_PORT}${PING_PATH}`);
+      line('backend', yellow, `Backend Flask n'a pas répondu sur 127.0.0.1:${FLASK_PORT}${PING_PATH} — Vite reste actif.`);
+      ready.backend = true;
+      maybeFinish();
+      return;
+    }
+    line('backend', green, `Backend Flask prêt → http://127.0.0.1:${FLASK_PORT}/api/bridge${dim(' (ping ✓)')}`);
+  }
+  ready.backendActive = true;
+  ready.backend = true;
+  maybeFinish();
+}
+
 async function main() {
   box([
     bold('KJL AutoCAD Automation Studio — orchestrateur de dev'),
     dim('npm run dev : backend Flask + frontend Vite, sans étape manuelle.'),
   ]);
-
-  if (!FRONTEND_ONLY) {
-    const prep = await ensureBackendReady();
-    if (!prep) return shutdown(1, 'prérequis backend manquants');
-    if (!prep.reused) {
-      startBackend(prep.py);
-      const ok = await waitFor('backend', () => httpProbe(FLASK_PORT), 40000);
-      if (!ok) return shutdown(1, `backend Flask n'a pas répondu sur 127.0.0.1:${FLASK_PORT}${PING_PATH}`);
-      line('backend', green, `Backend Flask prêt → http://127.0.0.1:${FLASK_PORT}/api/bridge${dim(' (ping ✓)')}`);
-    }
-    ready.backend = true;
-  } else {
-    ready.backend = true;
-  }
 
   if (!BACKEND_ONLY) {
     const vite = startVite();
@@ -358,7 +411,7 @@ async function main() {
     ready.vite = true;
   }
 
-  maybeFinish();
+  await startBackendTask();
 }
 
 main().catch(err => {

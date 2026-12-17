@@ -29,7 +29,7 @@ $checks = @()
 function Add-Check([string]$Id, [string]$Name, [string]$Status, [string]$Detail, [double]$Ms = 0) {
   $script:checks += @{ id=$Id; name=$Name; status=$Status; detail=$Detail; elapsedMs=[math]::Round($Ms, 1) }
   $col = if ($Status -eq 'pass') { 'Green' } elseif ($Status -eq 'warn') { 'Yellow' } else { 'Red' }
-  Write-Host ("[{0}] {1} — {2} ({3} ms)" -f $Id, $Status.ToUpper(), "$Name : $Detail", [math]::Round($Ms, 1)) -ForegroundColor $col
+  Write-Host ("[{0}] {1} - {2} ({3} ms)" -f $Id, $Status.ToUpper(), "$Name : $Detail", [math]::Round($Ms, 1)) -ForegroundColor $col
 }
 
 function Invoke-RawHttp([string]$Method, [string]$Path, [string]$Body = $null, [hashtable]$Headers = @{}) {
@@ -109,7 +109,7 @@ if ($h.Status -eq 200 -and $checks[-1].status -eq 'pass') {
 
   $c = Invoke-RawHttp 'GET' '/api/v1/capabilities' $null $hdr
   $cj = if ($c.Status -eq 200) { $c.Body | ConvertFrom-Json } else { $null }
-  Add-Check 'L03' 'GET /api/v1/capabilities' $(if($cj -and $cj.supportsAtomicPipeline){'pass'}else{'fail'}) $(if($cj){"Contrat v$($cj.contractVersion) · $($cj.endpoints.Count) endpoints"}else{"HTTP $($c.Status)"}) $c.Ms
+  Add-Check 'L03' 'GET /api/v1/capabilities' $(if($cj -and $cj.supportsAtomicPipeline){'pass'}else{'fail'}) $(if($cj){"Contrat v$($cj.contractVersion) | $($cj.endpoints.Count) endpoints"}else{"HTTP $($c.Status)"}) $c.Ms
 
   $st = Invoke-RawHttp 'POST' '/api/v1/selftest' '{}' $hdr
   $stj = if ($st.Status -eq 200) { $st.Body | ConvertFrom-Json } else { $null }

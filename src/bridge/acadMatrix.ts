@@ -224,7 +224,7 @@ export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
   loadOnStartup: true,
   requireToken: true,
   authToken: generateToken(),
-  allowedOrigins: ['http://localhost:5173', 'http://127.0.0.1:5173'],
+  allowedOrigins: ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5173', 'http://127.0.0.1:5173'],
   requestTimeoutMs: 15000,
   strategy: 'Family',
   sdkMode: 'Hybrid',
@@ -271,7 +271,14 @@ export function migrateLegacyBridgeSettings(raw: Partial<BridgeSettings>): Bridg
   merged.requireToken = true;
   const injectedOrigins = import.meta.env?.VITE_KJL_ALLOWED_ORIGINS;
   merged.allowedOrigins = sanitizeAllowedOrigins(injectedOrigins || merged.allowedOrigins);
-  if (!merged.allowedOrigins.length) merged.allowedOrigins = [...DEFAULT_BRIDGE_SETTINGS.allowedOrigins];
+  if (!merged.allowedOrigins.length) {
+    merged.allowedOrigins = [...DEFAULT_BRIDGE_SETTINGS.allowedOrigins];
+  } else if (
+    !injectedOrigins &&
+    merged.allowedOrigins.every(o => o === 'http://localhost:5173' || o === 'http://127.0.0.1:5173')
+  ) {
+    merged.allowedOrigins = [...new Set([...DEFAULT_BRIDGE_SETTINGS.allowedOrigins, ...merged.allowedOrigins])];
+  }
   if (!raw.bundleName || raw.bundleName === 'KJLCadBridge') merged.bundleName = DEFAULT_BUNDLE_NAME;
   if (!raw.appId) merged.appId = DEFAULT_APP_ID;
   if (!raw.commandGroup || raw.commandGroup === 'KJL') merged.commandGroup = DEFAULT_COMMAND_GROUP;

@@ -36,7 +36,7 @@ const { NODE_CATALOG, INITIAL_ENTITIES, INITIAL_LAYERS } = await imp('catalog.js
 const { BRICK_CATALOG, makeBrick, applyBricksToEntities, compileBricksToBridgeOptions, compileBricksToPipelinePayload, formatAcadPrompt, getRecommendedBricks } = await imp('bricks.js');
 const { executeNodeAsync, topoSort } = await imp('engine.js');
 const { ACAD_RELEASES, DEFAULT_BRIDGE_SETTINGS, DEFAULT_APP_ID, DEFAULT_BUNDLE_NAME, DEFAULT_AUTH_HEADER, migrateLegacyBridgeSettings, resolveBuildUnits, generatePackageContentsXml, generateBridgeConfigJson, DEFAULT_COMMANDS } = await imp('bridge/acadMatrix.js');
-const { syncDocumentFromLiveBridge } = await imp('bridge/bridgeClient.js');
+const { syncDocumentFromLiveBridge, callStudioBridge } = await imp('bridge/bridgeClient.js');
 const { inspectPeBinary } = await imp('bridge/peInspector.js');
 const { runRealBridgeTestSuite } = await imp('bridge/realBridgeVerifier.js');
 const { analyzeSources, runVerificationGates, EMPTY_FAULTS, sha256Hex } = await imp('bridge/verifier.js');
@@ -173,6 +173,9 @@ try {
     assert.ok(psDeploy.includes("Where-Object { $_ -match '\\[FAIL\\]' }"), 'La gate G09 doit remonter les tests C# en échec');
     assert.ok(psDeploy.includes('CustomOutDir=$quotedOutDir'), 'Le dossier de sortie doit être protégé par guillemets');
     assert.ok(psDeploy.includes('run --project $quotedTestProj'), 'Le projet de tests doit être protégé par guillemets');
+    assert.ok(!/[^\x00-\x7F]/.test(psDeploy), 'Build-Verify-Deploy-Bridge.ps1 doit rester 100% ASCII (compatibilite PowerShell 5.1)');
+    const psVerify = fs.readFileSync('scripts/Verify-Bridge-Live.ps1', 'utf8');
+    assert.ok(!/[^\x00-\x7F]/.test(psVerify), 'Verify-Bridge-Live.ps1 doit rester 100% ASCII (compatibilite PowerShell 5.1)');
     const viteConfig = fs.readFileSync('vite.config.ts', 'utf8');
     assert.ok(viteConfig.includes('"**/obj/**"'), 'Vite doit ignorer les artefacts .NET obj');
     assert.ok(viteConfig.includes('"**/*.assets.cache"'), 'Vite doit ignorer les caches MSBuild verrouillés');
@@ -207,11 +210,20 @@ try {
       assert.equal(rep.failed, 0);
       assert.equal(rep.serverInfo.pid, process.pid);
 
-      // Sync DWG réel
+      // Sync DWG réel (entités, calques et définitions de blocs)
       const sync = await syncDocumentFromLiveBridge(cfg, false);
       assert.equal(sync.ok, true);
       assert.equal(sync.snapshot.document.name, 'REAL_SITE.dwg');
       assert.equal(sync.snapshot.entities.length, 2);
+      assert.equal(sync.snapshot.blocks.length, 1);
+      assert.equal(sync.snapshot.blocks[0].name, 'PT-A1');
+      assert.equal(sync.snapshot.blocks[0].count, 2);
+
+      // callStudioBridge appelle le vrai serveur TCP avec validation d'identité
+      const studioLayerRes = await callStudioBridge(cfg, 'POST', '/api/v1/layers/audit', {});
+      assert.equal(studioLayerRes.ok, true);
+      assert.equal(studioLayerRes.data.count, 1);
+      assert.equal(studioLayerRes.data.issues[0].rule, 'LAY-01');
 
       // executeNodeAsync en mode LIVE envoie les briques d'options et le pipeline au vrai serveur TCP
       const selNode = {
@@ -296,7 +308,9 @@ try {
       const secureConfig = JSON.parse(generateBridgeConfigJson(migrated));
       assert.equal(secureConfig.requireToken, true);
       assert.equal(secureConfig.authToken, migrated.authToken);
-      assert.deepEqual(secureConfig.allowedOrigins, ['http://localhost:5173', 'http://127.0.0.1:5173']);
+      assert.deepEqual(secureConfig.allowedOrigins, ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5173', 'http://127.0.0.1:5173']);
+      const upgradedLegacyOrigins = migrateLegacyBridgeSettings({ allowedOrigins: ['http://localhost:5173', 'http://127.0.0.1:5173'] });
+      assert.ok(upgradedLegacyOrigins.allowedOrigins.includes('http://localhost:3000'));
       assert.notEqual(migrated.productCode, '{7E4A9B12-6C3D-4F81-9A20-5B1D8E3C2026}');
     } finally {
       await real.close();
@@ -323,6 +337,9 @@ try {
         () => executeNodeAsync({ id: 'h1', defId: 'cs.bridgeHealth', x: 0, y: 0, params: {}, state: 'idle', outputs: {}, inputs: {} }, [], new Map(), { entities: [], simulation: true, bridgeSettings: fakeCfg }),
         /mock rejetée/i,
       );
+      const fakeStudioRes = await callStudioBridge(fakeCfg, 'POST', '/api/v1/layers/audit', {});
+      assert.equal(fakeStudioRes.ok, false);
+      assert.match(fakeStudioRes.error, /mock rejetée/i);
     } finally {
       await fake.close();
     }
@@ -338,6 +355,9 @@ try {
         () => executeNodeAsync({ id: 'h2', defId: 'cs.bridgeHealth', x: 0, y: 0, params: {}, state: 'idle', outputs: {}, inputs: {} }, [], new Map(), { entities: [], simulation: true, bridgeSettings: fCfg }),
         /CONFLIT PLUGIN/,
       );
+      const foreignStudioRes = await callStudioBridge(fCfg, 'GET', '/health');
+      assert.equal(foreignStudioRes.ok, false);
+      assert.match(foreignStudioRes.error, /Conflit de plugin/i);
     } finally {
       await foreign.close();
     }
@@ -448,6 +468,39 @@ try {
     assert.equal(brRes.outputs.matched.count + brRes.outputs.rejected.count, INITIAL_ENTITIES.length);
 
     assert.equal(topoSort([srcNode, cpNode], [{ id: 'c1', from: 'src', fromPort: 'a', to: 'cp', toPort: 'b' }, { id: 'c2', from: 'cp', fromPort: 'a', to: 'src', toPort: 'b' }]), null);
+  });
+
+  await test('local-auth adopte automatiquement le jeton de bridge.config.json déployé', async () => {
+    const { loadOrCreateLocalApiToken } = await import(pathToFileURL(path.resolve('scripts/local-auth.mjs')).href);
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kjl-auth-'));
+    const tmpAppData = path.join(tmpRoot, 'appdata');
+    const tmpLocal = path.join(tmpRoot, 'localappdata');
+    const deployedDir = path.join(tmpAppData, 'Autodesk', 'ApplicationPlugins', 'KJLAutomationStudioBridge.bundle', 'Contents');
+    fs.mkdirSync(deployedDir, { recursive: true });
+    const expected = 'kjl_deployed_bridge_token_0123456789abcdef';
+    fs.writeFileSync(path.join(deployedDir, 'bridge.config.json'), JSON.stringify({ authToken: expected }), 'utf8');
+    const oldEnv = {
+      KJL_API_TOKEN: process.env.KJL_API_TOKEN,
+      KJL_API_TOKEN_FILE: process.env.KJL_API_TOKEN_FILE,
+      APPDATA: process.env.APPDATA,
+      LOCALAPPDATA: process.env.LOCALAPPDATA,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    };
+    try {
+      delete process.env.KJL_API_TOKEN;
+      delete process.env.KJL_API_TOKEN_FILE;
+      process.env.APPDATA = tmpAppData;
+      process.env.LOCALAPPDATA = tmpLocal;
+      process.env.XDG_CONFIG_HOME = tmpLocal;
+      const got = loadOrCreateLocalApiToken(path.join(tmpRoot, 'repo-copy'));
+      assert.equal(got, expected);
+    } finally {
+      for (const [k, v] of Object.entries(oldEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 
   console.log(`\nTOUS LES TESTS PASSENT : ${passed}/${passed}`);

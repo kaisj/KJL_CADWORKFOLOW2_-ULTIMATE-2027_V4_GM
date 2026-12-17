@@ -232,6 +232,9 @@ class TestPeAndBundleVerification(unittest.TestCase):
 
     def test_powershell_xml_templates_well_formed(self):
         script = (REPO_ROOT / "scripts" / "Build-Verify-Deploy-Bridge.ps1").read_text(encoding="utf-8-sig")
+        for ps_file in sorted((REPO_ROOT / "scripts").glob("*.ps1")):
+            raw = ps_file.read_text(encoding="utf-8")
+            self.assertTrue(raw.isascii(), f"{ps_file.name} doit rester 100% ASCII pour PowerShell 5.1")
         unit_match = re.search(r"\$unitXml = @'\r?\n(.*?)\r?\n'@", script, re.DOTALL)
         pkg_match = re.search(r"\$pkgXml = @'\r?\n(.*?)\r?\n'@", script, re.DOTALL)
         self.assertIsNotNone(unit_match)

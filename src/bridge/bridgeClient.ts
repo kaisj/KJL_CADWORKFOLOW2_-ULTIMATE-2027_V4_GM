@@ -1,4 +1,5 @@
 import { BLOCK_ROWS, CadEnt, DOCUMENT, LayerRow } from '../catalog';
+import { aciToHex } from '../utils/cadColors';
 import { ACAD_RELEASES, BridgeSettings, DEFAULT_AUTH_HEADER } from './acadMatrix';
 
 export interface BridgeEndpointSpec {
@@ -339,11 +340,6 @@ export async function downloadXlsxFromBackend(
   }
 }
 
-const ACI_HEX: Record<number, string> = {
-  1: '#f87171', 2: '#fde047', 3: '#4ade80', 4: '#22d3ee', 5: '#60a5fa', 6: '#f472b6', 7: '#e2e8f0',
-  30: '#fb923c', 40: '#fbbf24', 80: '#a3e635',
-};
-
 export function mapDtoToCadEnt(raw: Record<string, unknown>): CadEnt {
   const ci = Number(raw.colorIndex ?? 7);
   const type = String(raw.type || 'LINE').toUpperCase();
@@ -361,15 +357,26 @@ export function mapDtoToCadEnt(raw: Record<string, unknown>): CadEnt {
     area: Number(raw.area ?? 0),
     rot: Number(raw.rot ?? 0),
     hText: raw.hText ? Number(raw.hText) : undefined,
-    color: typeof raw.color === 'string' && raw.color.startsWith('#') ? raw.color : (ACI_HEX[ci] || '#38bdf8'),
+    color: typeof raw.color === 'string' && raw.color.startsWith('#') ? raw.color : (ci === 256 || ci === 0 ? '#38bdf8' : aciToHex(ci)),
     lt: String(raw.lt || 'Continuous'),
   };
+}
+
+export interface LiveBlockRow {
+  handle?: string;
+  name: string;
+  count: number;
+  attrs: string;
+  dyn: boolean;
+  isXref?: boolean;
+  unused: boolean;
 }
 
 export interface LiveDwgSnapshot {
   document: { name: string; path: string; identity: string; units: string; layout: string; modelSpaceCount: number };
   layers: LayerRow[];
   entities: CadEnt[];
+  blocks: LiveBlockRow[];
 }
 
 /** Synchronise le vrai DWG actif depuis AutoCAD via le bridge HTTP (aucun fallback mock). */
@@ -377,10 +384,11 @@ export async function syncDocumentFromLiveBridge(
   settings: BridgeSettings,
   viaFlask = false,
 ): Promise<{ ok: true; snapshot: LiveDwgSnapshot } | { ok: false; error: string }> {
-  const [docRes, layRes, selRes] = await Promise.all([
+  const [docRes, layRes, selRes, blkRes] = await Promise.all([
     callLiveEndpoint(settings, 'GET', '/api/v1/document/active', undefined, viaFlask),
     callLiveEndpoint(settings, 'GET', '/api/v1/layers', undefined, viaFlask),
     callLiveEndpoint(settings, 'POST', '/api/v1/selection/query', JSON.stringify({ space: 'Model', limit: 1000 }), viaFlask),
+    callLiveEndpoint(settings, 'GET', '/api/v1/blocks', undefined, viaFlask),
   ]);
   if (!docRes.ok || !layRes.ok || !selRes.ok) {
     const failed = [docRes, layRes, selRes].find(r => !r.ok)!;
@@ -397,11 +405,27 @@ export async function syncDocumentFromLiveBridge(
     const name = String(l.name || '0');
     return {
       name,
-      color: ACI_HEX[Number(l.colorIndex ?? 7)] || '#94a3b8',
+      color: aciToHex(Number(l.colorIndex ?? 7)),
       on: l.on !== false,
       locked: Boolean(l.locked),
       frozen: Boolean(l.frozen),
       count: entities.filter(e => e.layer === name).length,
+    };
+  });
+  const rawBlocks = blkRes.ok && (blkRes.data as { simulated?: boolean })?.simulated !== true
+    ? ((blkRes.data as { blocks?: Record<string, unknown>[] }).blocks || [])
+    : [];
+  const blocks: LiveBlockRow[] = rawBlocks.map(b => {
+    const name = String(b.name || '');
+    const count = Number(b.count ?? entities.filter(e => e.block === name).length);
+    return {
+      handle: b.handle ? String(b.handle) : undefined,
+      name,
+      count,
+      attrs: entities.some(e => e.block === name && e.mark) ? 'MARK' : '—',
+      dyn: Boolean(b.isDynamic),
+      isXref: Boolean(b.isXref),
+      unused: b.unused !== undefined ? Boolean(b.unused) : count === 0,
     };
   });
   return {
@@ -417,7 +441,47 @@ export async function syncDocumentFromLiveBridge(
       },
       layers,
       entities,
+      blocks,
     },
+  };
+}
+
+export async function callStudioBridge<T extends Record<string, unknown> = Record<string, unknown>>(
+  settings: BridgeSettings,
+  method: 'GET' | 'POST',
+  path: string,
+  payload?: Record<string, unknown>,
+  timeoutMs = 15000,
+): Promise<{ ok: true; data: T; elapsedMs: number; source: 'live-direct' | 'live-flask' } | { ok: false; error: string; status: number }> {
+  const res = await callLiveEndpoint(
+    settings,
+    method,
+    path,
+    method === 'POST' ? JSON.stringify(payload ?? {}) : undefined,
+    Boolean(settings.viaFlask),
+    undefined,
+    timeoutMs,
+  );
+  const d = (res.data && typeof res.data === 'object' ? res.data : {}) as Record<string, unknown>;
+  if (!res.ok) {
+    const errObj = d.error && typeof d.error === 'object' ? (d.error as Record<string, unknown>) : null;
+    const msg = errObj ? `${errObj.code ? String(errObj.code) + ' : ' : ''}${String(errObj.message || '')}` : `HTTP ${res.status || 'UNREACHABLE'}`;
+    return { ok: false, error: msg, status: res.status };
+  }
+  if (d.simulated === true) {
+    return { ok: false, error: 'Réponse mock rejetée (simulated=true).', status: res.status };
+  }
+  const gotService = typeof d.service === 'string' ? d.service : '';
+  const gotAppId = typeof d.appId === 'string' ? d.appId : '';
+  if ((gotService && settings.bundleName && gotService !== settings.bundleName) ||
+      (gotAppId && settings.appId && gotAppId !== settings.appId)) {
+    return { ok: false, error: `Conflit de plugin : ${gotService || '?'} (${gotAppId || '?'}) au lieu de ${settings.bundleName}.`, status: 409 };
+  }
+  return {
+    ok: true,
+    data: d as T,
+    elapsedMs: res.elapsedMs,
+    source: res.source === 'live-flask' ? 'live-flask' : 'live-direct',
   };
 }
 

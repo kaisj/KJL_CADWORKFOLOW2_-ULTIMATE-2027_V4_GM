@@ -63,7 +63,12 @@ DEFAULT_UPGRADE_CODE = "{EDA3241E-EF22-4A2B-996F-1B42084C0171}"
 DEFAULT_APP_VERSION = "3.0.0"
 DEFAULT_BRIDGE_PORT = 5280
 API_AUTH_HEADER = DEFAULT_AUTH_HEADER
-DEFAULT_ALLOWED_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
+DEFAULT_ALLOWED_ORIGINS = (
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+)
 MAX_PROXY_RESPONSE_BYTES = 10 * 1024 * 1024
 _RUNTIME_LOCK = threading.Lock()
 _RUNTIME_STATE: dict[str, str] = {}
@@ -342,9 +347,15 @@ def run_pipeline():
         report = {}
         if os.path.exists(report_path) and os.path.getsize(report_path) > 0:
             report = json.loads(Path(report_path).read_text(encoding="utf-8-sig"))
+        err_msg = None
+        if proc.returncode not in (0, 2):
+            raw_err = (proc.stderr or proc.stdout or f"PowerShell termine avec le code {proc.returncode}").strip()
+            lines = [ln.strip() for ln in raw_err.splitlines() if ln.strip()]
+            err_msg = _redact_secrets(" | ".join(lines[-4:]) if lines else f"Code retour {proc.returncode}", bridge_token)
         return jsonify({
             "ok": proc.returncode == 0,
             "exitCode": proc.returncode,
+            "error": err_msg,
             "stdout": _redact_secrets(proc.stdout, bridge_token),
             "stderr": _redact_secrets(proc.stderr, bridge_token),
             "report": report,

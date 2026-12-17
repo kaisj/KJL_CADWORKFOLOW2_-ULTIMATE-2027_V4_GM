@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  KJL AutoCAD Automation Studio — Pipeline Build -> Verify (10 Gates + anti-conflit) -> Atomic Deploy
+  KJL AutoCAD Automation Studio - Pipeline Build -> Verify (10 Gates + anti-conflit) -> Atomic Deploy
   Compile, verifie strictement et deploie KJLAutomationStudioBridge.bundle (AutoCAD 2015 a 2027)
   dans %APPDATA%\Autodesk\ApplicationPlugins (ou %PROGRAMDATA% / chemin personnalise).
 
@@ -38,7 +38,7 @@ param(
   [string]$UpgradeCode = '{EDA3241E-EF22-4A2B-996F-1B42084C0171}',
   [string]$AppVersion = '3.0.0',
   [int]$Port = 5280,
-  [string]$AllowedOrigins = 'http://localhost:5173,http://127.0.0.1:5173',
+  [string]$AllowedOrigins = 'http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173',
   [string]$AuthToken = '',
   [switch]$RequireToken,
   [switch]$VerifyOnly,
@@ -247,7 +247,7 @@ $gates = @()
 function Add-Gate([string]$Id, [string]$Name, [bool]$Blocking, [string]$Status, [string]$Detail) {
   $script:gates += @{ id=$Id; name=$Name; blocking=$Blocking; status=$Status; detail=$Detail }
   $col = if ($Status -eq 'pass') { 'Green' } elseif ($Status -eq 'warn') { 'Yellow' } else { 'Red' }
-  Write-Step "GATE $Id" "$($Status.ToUpper()) — $Name : $Detail" $col
+  Write-Step "GATE $Id" "$($Status.ToUpper()) - $Name : $Detail" $col
 }
 
 $dotnet = Get-Command dotnet -ErrorAction SilentlyContinue
@@ -474,18 +474,18 @@ if (Test-Path $testProj) {
 if (-not $csTestOk) {
   Add-Gate 'G09' 'Tests reels TCP/HTTP & Smoke-test' $true 'fail' $csTestMsg
 } elseif ($SkipLivePing) {
-  Add-Gate 'G09' 'Tests reels TCP/HTTP & Smoke-test' $true 'warn' "$csTestMsg · ping port $Port ignore (-SkipLivePing)"
+  Add-Gate 'G09' 'Tests reels TCP/HTTP & Smoke-test' $true 'warn' "$csTestMsg | ping port $Port ignore (-SkipLivePing)"
 } else {
   $portFree = $true
   try { $tl = New-Object System.Net.Sockets.TcpListener([System.Net.IPAddress]::Loopback, $Port); $tl.Start(); $tl.Stop() } catch { $portFree = $false }
   if ($portFree) {
-    Add-Gate 'G09' 'Tests reels TCP/HTTP & Smoke-test' $true 'pass' "$csTestMsg · port 127.0.0.1:$Port libre (lancez ${CommandPrefix}SELFTEST apres redemarrage AutoCAD)"
+    Add-Gate 'G09' 'Tests reels TCP/HTTP & Smoke-test' $true 'pass' "$csTestMsg | port 127.0.0.1:$Port libre (lancez ${CommandPrefix}SELFTEST apres redemarrage AutoCAD)"
   } else {
     try {
       $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/health" -TimeoutSec 3
       if ($resp.simulated -eq $true) { throw 'Reponse simulee detectee (mock rejete)' }
       if ($resp.appId -and $resp.appId -ne $AppId) { throw "Conflit de port : autre plugin detecte ($($resp.service) / $($resp.appId))" }
-      Add-Gate 'G09' 'Tests reels TCP/HTTP & Smoke-test' $true 'pass' "$csTestMsg · bridge reel actif $($resp.service) v$($resp.version) PID=$($resp.pid)"
+      Add-Gate 'G09' 'Tests reels TCP/HTTP & Smoke-test' $true 'pass' "$csTestMsg | bridge reel actif $($resp.service) v$($resp.version) PID=$($resp.pid)"
     } catch {
       Add-Gate 'G09' 'Tests reels TCP/HTTP & Smoke-test' $true 'fail' "Port $Port occupe ou conflit de plugin : $($_.Exception.Message)"
     }
@@ -545,7 +545,7 @@ if ($failedBlocking.Count -gt 0) {
     $deployed = $true
     Write-Step 'DEPLOYE' "$BundleName v$AppVersion (id=$AppId) deploye et verifie dans $TargetBundle" 'Green'
   } catch {
-    Write-Step 'ROLLBACK' "Erreur deploiement : $($_.Exception.Message) — restauration automatique..." 'Red'
+    Write-Step 'ROLLBACK' "Erreur deploiement : $($_.Exception.Message) - restauration automatique..." 'Red'
     if (Test-Path $sameVolStage) { Remove-Item $sameVolStage -Recurse -Force -ErrorAction SilentlyContinue }
     if (Test-Path $TargetBundle) { Remove-Item $TargetBundle -Recurse -Force -ErrorAction SilentlyContinue }
     if ($backupCreated -and (Test-Path $backupCreated)) {

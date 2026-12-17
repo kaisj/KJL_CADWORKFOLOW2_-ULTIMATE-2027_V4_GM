@@ -1,16 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
-  Play, Square, Bug, Save, Undo2, Redo2, Download, Upload, Search, Plus, Trash2, Copy, X,
-  ChevronDown, ChevronRight, Eye, EyeOff, Maximize2, Minimize2, Crosshair,
+  Play, Square, Bug, Save, Undo2, Redo2, Upload, Search, Plus, Trash2, Copy, X,
+  ChevronDown, ChevronRight, Eye, Maximize2, Minimize2, Crosshair,
   Layers, Box, Shapes, Wrench, Type, Braces, Code, Cpu, FileSpreadsheet, ShieldCheck, FolderOpen,
-  File, Network, Workflow, Terminal, History, BarChart3, CheckCircle2, AlertTriangle, XCircle,
-  Clock, Zap, Loader2, PlugZap, Server, Database, Filter, Sparkles, Info, Lock, Unlock, Snowflake,
+  File, Network, Workflow, Terminal, History, BarChart3, CheckCircle2,
+  Clock, Zap, Loader2, PlugZap, Server, Database, Sparkles, Info,
   FileText, GitBranch, Blocks, RefreshCw, Palette, PanelLeftClose, PanelLeftOpen, PanelRightClose,
   PanelRightOpen, FolderKanban, FilePlus2, Broom,
 } from 'lucide-react';
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import {
-  NODE_CATALOG, CATEGORIES, TYPE_COLORS, DOCUMENT, INITIAL_ENTITIES, INITIAL_LAYERS, BLOCK_ROWS,
+  NODE_CATALOG, CATEGORIES, TYPE_COLORS, DOCUMENT, INITIAL_ENTITIES, INITIAL_LAYERS,
   CadEnt, LayerRow, NodeDef, catColor, catLabel, nodeDef, fmtVal,
 } from './catalog';
 import {
@@ -21,9 +21,13 @@ import { NlpAssistant } from './components/NlpAssistant';
 import { buildWorkflow, type NlpStep } from './nlp/nlpEngine';
 import { BrickInspector } from './components/BrickInspector';
 import { PipelineModal } from './components/PipelineModal';
+import {
+  ArchStudio, BatchStudio, BlockStudio, ExcelStudio, GeometryStudio, LayerStudio,
+  PythonStudio, QaStudio, SelectionStudio, computeLocalQaIssues,
+} from './components/Studios';
 import { BridgeStudio } from './bridge/BridgeStudio';
 import { ACAD_RELEASES, BridgeSettings, migrateLegacyBridgeSettings, resolveEnvPluginsRoot } from './bridge/acadMatrix';
-import { LiveDwgSnapshot, callFlaskDeployer, callLiveEndpoint, downloadXlsxFromBackend, syncDocumentFromLiveBridge } from './bridge/bridgeClient';
+import { LiveBlockRow, LiveDwgSnapshot, callLiveEndpoint, syncDocumentFromLiveBridge } from './bridge/bridgeClient';
 import { workspacePrefs, DEFAULT_WORKSPACE_PREFS } from './design/WorkspacePrefs';
 import { edgeRouter } from './design/EdgeRouter';
 import { dialogService } from './design/DialogService';
@@ -62,37 +66,11 @@ function nodeHeight(n: WNode): number {
   const bricksH = bCount === 0 ? 18 : (n.bricksCollapsed ? 22 : 20 + Math.min(bCount, 4) * 19 + (bCount > 4 ? 14 : 0));
   return 34 + 10 + rows * 20 + chips + bricksH + 28;
 }
-function computeQaIssues(ents: CadEnt[]) {
-  const issues: { rule: string; handle: string; msg: string; severity: string; expected: string; actual: string; fix: string }[] = [];
-  ents.forEach(e => {
-    if (e.layer === 'DEFPOINTS') issues.push({ rule: 'QA-01', handle: e.handle, msg: 'Entité sur DEFPOINTS', severity: 'Majeure', expected: 'Calque métier', actual: 'DEFPOINTS', fix: 'Déplacer vers STRUCTURE' });
-    if (e.layer === '0' && e.type === 'LWPOLYLINE') issues.push({ rule: 'QA-02', handle: e.handle, msg: 'Zone dessinée sur le calque 0', severity: 'Majeure', expected: 'ELECTRICITE', actual: '0', fix: 'Changer de calque' });
-    if (e.type === 'TEXT' && !e.text) issues.push({ rule: 'QA-03', handle: e.handle, msg: 'Texte vide', severity: 'Mineure', expected: 'Contenu texte', actual: '(vide)', fix: 'Compléter ou supprimer' });
-    if (e.type === 'LINE' && e.length === 0) issues.push({ rule: 'QA-04', handle: e.handle, msg: 'Entité de longueur nulle', severity: 'Majeure', expected: '> 0', actual: '0', fix: 'Supprimer' });
-    if (e.type === 'INSERT' && !e.mark) issues.push({ rule: 'QA-05', handle: e.handle, msg: 'Attribut MARK manquant', severity: 'Majeure', expected: 'MARK renseigné', actual: '(manquant)', fix: 'Compléter l’attribut' });
-    if (e.type === 'TEXT' && e.text && (e.hText || 25) < 15) issues.push({ rule: 'QA-07', handle: e.handle, msg: 'Hauteur de texte hors standard', severity: 'Mineure', expected: '25 mm', actual: `${e.hText} mm`, fix: 'Ajuster la hauteur' });
-  });
-  return issues;
-}
 function downloadFile(name: string, content: string, mime = 'application/json') {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([content], { type: mime }));
   a.download = name; a.click(); URL.revokeObjectURL(a.href);
 }
-const csvSafeCell = (v: unknown): string => {
-  if (typeof v === 'number') return Number.isFinite(v) ? String(v) : '""';
-  const s = String(v ?? '');
-  const safe = /^[\t\r ]*[=+\-@]|^[\t\r]/.test(s) ? `'${s}` : s;
-  return `"${safe.replace(/"/g, '""')}"`;
-};
-const toCsv = (rows: Record<string, string | number>[]) => {
-  if (!rows.length) return '';
-  const keys = Object.keys(rows[0]);
-  return [
-    keys.map(k => csvSafeCell(k)).join(';'),
-    ...rows.map(r => keys.map(k => csvSafeCell(r[k])).join(';')),
-  ].join('\n');
-};
 const UNSAFE_JSON_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 function sanitizeWorkflowParams(raw: unknown): Record<string, string | number | boolean> {
   const out: Record<string, string | number | boolean> = {};
@@ -321,416 +299,10 @@ function CadPreview({ entities, highlighted, isLight, tall }: { entities: CadEnt
   );
 }
 
-/* ---------------- STUDIOS (Mode A — mêmes services que les nœuds) ---------------- */
-function StudioShell({ icon: Icon, title, sub, children, right }: { icon: typeof File; title: string; sub: string; children: React.ReactNode; right?: React.ReactNode }) {
-  return (
-    <div className="flex-1 min-h-0 flex flex-col bg-[#0a101d] slide-up">
-      <div className="flex flex-wrap items-center gap-3 px-4 py-3 border-b border-slate-800/90 bg-[#0d1526]">
-        <div className="w-9 h-9 rounded-xl bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 flex items-center justify-center shrink-0"><Icon size={18} /></div>
-        <div className="flex-1 min-w-0"><div className="font-display font-bold text-sm text-slate-50 tracking-tight">{title}</div><div className="text-[11px] text-slate-400 truncate">{sub}</div></div>
-        <div className="flex flex-wrap items-center gap-2">{right}</div>
-      </div>
-      <div className="flex-1 min-h-0 overflow-auto p-4">{children}</div>
-    </div>
-  );
-}
+/* ---------------- UI SHARED CLASSES ---------------- */
 const inpCls = 'kjl-input';
 const btnPrimary = 'kjl-btn kjl-btn-primary';
 const btnGhost = 'kjl-btn kjl-btn-ghost';
-
-function SelectionStudio({ entities, onApply, log }: { entities: CadEnt[]; onApply: (h: string[], msg: string) => void; log: (m: string, k?: LogKind) => void }) {
-  const [layer, setLayer] = useState('STRUCTURE'); const [etype, setEtype] = useState('INSERT');
-  const [blockP, setBlockP] = useState('PT-'); const [mark, setMark] = useState('PT');
-  const [xMin, setXMin] = useState('100'); const [xMax, setXMax] = useState('500'); const [zMin, setZMin] = useState('');
-  const [logic, setLogic] = useState<'AND' | 'OR'>('AND'); const [saved, setSaved] = useState<string[]>(['PT-STRUCT · INSERT · MARK∋PT']);
-  const filtered = useMemo(() => entities.filter(e => {
-    const c: boolean[] = [];
-    if (layer) c.push(e.layer === layer); if (etype) c.push(e.type === etype);
-    if (blockP) c.push((e.block || '').startsWith(blockP)); if (mark) c.push((e.mark || '').includes(mark));
-    if (xMin !== '') c.push(e.x >= Number(xMin)); if (xMax !== '') c.push(e.x <= Number(xMax)); if (zMin !== '') c.push(e.z > Number(zMin));
-    return !c.length ? true : logic === 'AND' ? c.every(Boolean) : c.some(Boolean);
-  }), [entities, layer, etype, blockP, mark, xMin, xMax, zMin, logic]);
-  const F = (label: string, val: string, set: (v: string) => void, opts?: string[]) => (
-    <label className="block"><span className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold">{label}</span>
-      {opts ? <select className={inpCls + ' mt-1'} value={val} onChange={e => set(e.target.value)}><option value="">— tous —</option>{opts.map(o => <option key={o}>{o}</option>)}</select>
-        : <input className={inpCls + ' mt-1'} value={val} onChange={e => set(e.target.value)} placeholder="—" />}</label>);
-  return (
-    <StudioShell icon={Crosshair} title="Selection Studio" sub="Filtre visuel avancé — le même service que le nœud Selection.FilterBuilder" right={<>
-      <span className="text-[11px] px-2 py-1 rounded bg-[#0b1220] border border-slate-700/70 text-slate-400">Logique</span>
-      <div className="flex rounded-md overflow-hidden border border-slate-700/70 text-xs font-bold">
-        {(['AND', 'OR'] as const).map(l => <button key={l} onClick={() => setLogic(l)} className={`px-3 py-1.5 ${logic === l ? 'bg-cyan-500 text-slate-950' : 'bg-slate-800 text-slate-300'}`}>{l}</button>)}
-      </div></>}>
-      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3">
-        {F('Calque =', layer, setLayer, ['STRUCTURE', 'ARCHI', 'PLOMBERIE', 'ELECTRICITE', 'PT-STRUCT', '0', 'DEFPOINTS'])}
-        {F('Type =', etype, setEtype, ['INSERT', 'LINE', 'TEXT', 'LWPOLYLINE', 'CIRCLE', 'DIMENSION', 'MTEXT'])}
-        {F('Bloc commence par', blockP, setBlockP)}
-        {F('Attribut MARK contient', mark, setMark)}
-        {F('X ≥', xMin, setXMin)}{F('X ≤', xMax, setXMax)}{F('Z >', zMin, setZMin)}
-        <div className="flex items-end gap-2">
-          <button className={btnPrimary} onClick={() => { onApply(filtered.map(e => e.handle), `Selection Studio : ${filtered.length} entités mises en surbrillance dans AutoCAD`); log(`Sélection appliquée : ${filtered.length} entité(s) — logique ${logic}`, 'success'); }}><Eye size={13} /> Appliquer & surligner</button>
-          <button className={btnGhost} onClick={() => { setLayer(''); setEtype(''); setBlockP(''); setMark(''); setXMin(''); setXMax(''); setZMin(''); }}>Reset</button>
-        </div>
-      </div>
-      <div className="mt-4 flex flex-wrap items-center gap-3">
-        <div className="px-4 py-2 rounded-lg bg-cyan-500/10 border border-cyan-500/30"><span className="text-2xl font-black text-cyan-300">{filtered.length}</span> <span className="text-xs text-cyan-200/80">entités · preview temps réel</span></div>
-        <p className="text-xs text-slate-400 font-mono flex-1 min-w-[240px]">{`Layer=${layer || '*'} ∧ Type=${etype || '*'} ∧ Block^${blockP || '*'} ∧ MARK∋${mark || '*'} ∧ X∈[${xMin || '−∞'},${xMax || '+∞'}] ∧ Z>${zMin || '−∞'}`}</p>
-        <button className={btnGhost} onClick={() => { setSaved(s => [`${layer || '*'} · ${etype || '*'} · MARK∋${mark || '*'} (${logic})`, ...s]); log('Filtre de sélection enregistré dans la bibliothèque', 'success'); }}><Save size={13} /> Enregistrer le filtre</button>
-      </div>
-      <div className="mt-4 grid lg:grid-cols-[1fr_300px] gap-4">
-        <div className="rounded-lg border border-slate-800 overflow-hidden">
-          <table className="w-full text-xs"><thead className="bg-slate-800/70 text-slate-400"><tr>{['Handle', 'Type', 'Calque', 'Bloc', 'MARK', 'X', 'Y', 'Z'].map(h => <th key={h} className="text-left px-3 py-2 font-semibold">{h}</th>)}</tr></thead>
-            <tbody>{filtered.slice(0, 12).map(e => <tr key={e.handle} className="border-t border-slate-800/60 hover:bg-cyan-500/5"><td className="px-3 py-1.5 font-mono text-cyan-300">{e.handle}</td><td className="px-3 py-1.5">{e.type}</td><td className="px-3 py-1.5">{e.layer}</td><td className="px-3 py-1.5">{e.block || '—'}</td><td className="px-3 py-1.5">{e.mark || '—'}</td><td className="px-3 py-1.5 font-mono">{Math.round(e.x)}</td><td className="px-3 py-1.5 font-mono">{Math.round(e.y)}</td><td className="px-3 py-1.5 font-mono">{e.z}</td></tr>)}{!filtered.length && <tr><td colSpan={8} className="px-3 py-6 text-center text-slate-500">Aucun résultat pour ces critères.</td></tr>}</tbody></table>
-        </div>
-        <div className="rounded-lg border border-slate-800 bg-[#0d1526] p-3">
-          <div className="text-xs font-bold text-slate-300 flex items-center gap-1.5"><Filter size={13} className="text-cyan-300" /> Filtres enregistrés</div>
-          <div className="mt-2 space-y-1.5">{saved.map((s, i) => <button key={i} onClick={() => log(`Filtre chargé : ${s}`)} className="w-full text-left text-[11px] font-mono px-2 py-1.5 rounded bg-slate-800/60 hover:bg-slate-700/70 text-slate-300">{s}</button>)}</div>
-          <p className="mt-3 text-[11px] text-slate-500 leading-relaxed">La sélection interactive passe par une requête non-bloquante au bridge : l’UI React ne se fige jamais en attente d’un clic AutoCAD.</p>
-        </div>
-      </div>
-    </StudioShell>
-  );
-}
-
-function LayerStudio({ layers, setLayers, entities, log }: { layers: LayerRow[]; setLayers: React.Dispatch<React.SetStateAction<LayerRow[]>>; entities: CadEnt[]; log: (m: string, k?: LogKind) => void }) {
-  const [newName, setNewName] = useState(''); const [issues, setIssues] = useState<string[]>([]);
-  const toggle = (name: string, key: 'on' | 'locked' | 'frozen') => setLayers(ls => ls.map(l => l.name === name ? { ...l, [key]: !l[key] } : l));
-  return (
-    <StudioShell icon={Layers} title="Layer Manager" sub="Standards configurables — profils nommés, jamais de standard imposé" right={<button className={btnGhost} onClick={() => { const iss = computeQaIssues(entities).filter(i => i.rule.startsWith('QA-0') && (i.rule === 'QA-01' || i.rule === 'QA-02')); setIssues(iss.map(i => `${i.rule} · ${i.handle} — ${i.msg} (attendu : ${i.expected})`)); log(`Audit des calques : ${iss.length} non-conformité(s)`, iss.length ? 'warn' : 'success'); }}><ShieldCheck size={13} /> Auditer les standards</button>}>
-      <div className="flex gap-2 max-w-xl mb-4">
-        <input className={inpCls} value={newName} onChange={e => setNewName(e.target.value)} placeholder="Nom du nouveau calque (ex. PT-NOUVEAU)…" />
-        <button className={btnPrimary} onClick={() => { if (!newName.trim()) return; setLayers(ls => [...ls, { name: newName.trim().toUpperCase(), color: '#22d3ee', on: true, locked: false, frozen: false, count: 0 }]); log(`Calque créé : ${newName.toUpperCase()} (transaction C#)`, 'success'); setNewName(''); }}><Plus size={13} /> Créer</button>
-      </div>
-      <div className="rounded-lg border border-slate-800 overflow-hidden">
-        <table className="w-full text-xs"><thead className="bg-slate-800/70 text-slate-400"><tr>{['Calque', 'Entités', 'Visible', 'Verrouillé', 'Gelé', 'Actions'].map(h => <th key={h} className="text-left px-3 py-2 font-semibold">{h}</th>)}</tr></thead>
-          <tbody>{layers.map(l => { const count = entities.filter(e => e.layer === l.name).length; return (
-            <tr key={l.name} className="border-t border-slate-800/60 hover:bg-slate-800/30">
-              <td className="px-3 py-2"><span className="inline-flex items-center gap-2 font-semibold text-slate-200"><span className="w-3 h-3 rounded-sm" style={{ background: l.color }} />{l.name}</span></td>
-              <td className="px-3 py-2 font-mono">{count}</td>
-              <td className="px-3 py-2"><button title="On/Off" onClick={() => toggle(l.name, 'on')} className={l.on ? 'text-emerald-300' : 'text-slate-600'}>{l.on ? <Eye size={15} /> : <EyeOff size={15} />}</button></td>
-              <td className="px-3 py-2"><button title="Lock/Unlock" onClick={() => toggle(l.name, 'locked')} className={l.locked ? 'text-amber-300' : 'text-slate-500'}>{l.locked ? <Lock size={15} /> : <Unlock size={15} />}</button></td>
-              <td className="px-3 py-2"><button title="Freeze/Thaw" onClick={() => toggle(l.name, 'frozen')} className={l.frozen ? 'text-sky-300' : 'text-slate-500'}><Snowflake size={15} /></button></td>
-              <td className="px-3 py-2"><span className="text-slate-600 text-[11px]">Renommer · Mapper · Exporter…</span></td>
-            </tr>); })}</tbody></table>
-      </div>
-      {issues.length > 0 && <div className="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">{issues.map((s, i) => <div key={i} className="text-xs text-amber-200 py-0.5 flex gap-2"><AlertTriangle size={13} className="shrink-0 mt-0.5" />{s}</div>)}</div>}
-    </StudioShell>
-  );
-}
-
-function BlockStudio({ entities, log }: { entities: CadEnt[]; log: (m: string, k?: LogKind) => void }) {
-  const rows = BLOCK_ROWS.map(b => ({ ...b, live: entities.filter(e => e.block === b.name).length }));
-  return (
-    <StudioShell icon={Box} title="Block Manager" sub="Inventaire des définitions, blocs dynamiques, attributs et blocs inutilisés" right={<button className={btnPrimary} onClick={() => { downloadFile('schedule_blocs.csv', toCsv(rows.map(r => ({ Bloc: r.name, Occurrences: r.live, Attributs: r.attrs, Dynamique: r.dyn ? 'Oui' : 'Non', Inutilisé: r.unused ? 'Oui' : 'Non' }))), 'text/csv'); log('Block Schedule exporté en CSV', 'success'); }}><Download size={13} /> Exporter le schedule</button>}>
-      <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-3">
-        {rows.map(b => (
-          <div key={b.name} className={`rounded-lg border p-3 bg-[#0d1526] ${b.unused ? 'border-rose-500/40' : 'border-slate-800'}`}>
-            <div className="flex items-center gap-2"><div className="w-8 h-8 rounded bg-pink-500/15 text-pink-300 flex items-center justify-center"><Box size={15} /></div>
-              <div className="flex-1"><div className="font-bold text-sm font-mono">{b.name}</div><div className="text-[10px] text-slate-500">{b.dyn ? 'Bloc dynamique' : 'Bloc statique'} · Attributs : {b.attrs}</div></div>
-              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${b.unused ? 'bg-rose-500/20 text-rose-300' : 'bg-emerald-500/20 text-emerald-300'}`}>{b.unused ? 'INUTILISÉ' : 'EN USAGE'}</span></div>
-            <div className="mt-3 flex items-end justify-between"><span className="text-[11px] text-slate-500">Occurrences dans le DWG</span><span className="text-2xl font-black text-slate-100">{b.live}</span></div>
-            <div className="mt-2 h-1.5 rounded bg-slate-800"><div className="h-full rounded bg-pink-400" style={{ width: `${Math.min(100, b.live * 14)}%` }} /></div>
-          </div>))}
-      </div>
-      <p className="mt-4 text-xs text-slate-500">Le nœud <span className="font-mono text-pink-300">Block.FindUnused</span> et <span className="font-mono text-pink-300">Block.ExtractAttributes</span> consomment exactement ce service.</p>
-    </StudioShell>
-  );
-}
-
-function GeometryStudio({ entities, log }: { entities: CadEnt[]; log: (m: string, k?: LogKind) => void }) {
-  const [ax, setAx] = useState(120), [ay, setAy] = useState(120), [bx, setBx] = useState(420), [by, setBy] = useState(300);
-  const dist = Math.hypot(bx - ax, by - ay);
-  const ang = ((Math.atan2(by - ay, bx - ax) * 180 / Math.PI) + 360) % 360;
-  const poly = [{ x: 90, y: 320 }, { x: 240, y: 330 }, { x: 330, y: 250 }, { x: 210, y: 180 }, { x: 100, y: 230 }];
-  const area = Math.abs(poly.reduce((s, p, i) => { const q = poly[(i + 1) % poly.length]; return s + p.x * q.y - q.x * p.y; }, 0)) / 2;
-  const perim = poly.reduce((s, p, i) => { const q = poly[(i + 1) % poly.length]; return s + Math.hypot(q.x - p.x, q.y - p.y); }, 0);
-  const Slider = ({ label, val, set }: { label: string; val: number; set: (n: number) => void }) => (
-    <label className="block"><span className="flex justify-between text-[11px] text-slate-400"><span>{label}</span><span className="font-mono text-cyan-300">{val} mm</span></span>
-      <input type="range" min={0} max={600} value={val} onChange={e => set(Number(e.target.value))} className="w-full mt-1" /></label>);
-  return (
-    <StudioShell icon={Shapes} title="Geometry Studio" sub="Points, distances, polygones — tolérance et système de coordonnées explicites" right={<button className={btnGhost} onClick={() => log(`Calcul géométrique : A(${ax},${ay}) → B(${bx},${by}) · d=${dist.toFixed(1)} mm`)}><Plus size={13} /> Journaliser le calcul</button>}>
-      <div className="grid lg:grid-cols-[340px_1fr] gap-4">
-        <div className="space-y-3 rounded-lg border border-slate-800 bg-[#0d1526] p-4">
-          <div className="text-xs font-bold text-violet-300">POINT A</div><Slider label="A.x" val={ax} set={setAx} /><Slider label="A.y" val={ay} set={setAy} />
-          <div className="text-xs font-bold text-violet-300 pt-1">POINT B</div><Slider label="B.x" val={bx} set={setBx} /><Slider label="B.y" val={by} set={setBy} />
-          <div className="grid grid-cols-2 gap-2 pt-2">
-            {[['Distance', `${dist.toFixed(1)} mm`], ['Angle', `${ang.toFixed(1)}°`], ['Milieu', `${Math.round((ax + bx) / 2)}, ${Math.round((ay + by) / 2)}`], ['ΔX / ΔY', `${bx - ax} / ${by - ay}`]].map(([k, v]) => (
-              <div key={k} className="rounded bg-[#0b1220] border border-slate-800 px-2 py-2"><div className="text-[10px] text-slate-500 uppercase">{k}</div><div className="font-mono font-bold text-sm text-slate-100">{v}</div></div>))}
-          </div>
-          <div className="text-[11px] text-slate-400 leading-relaxed pt-1">Polygone de contrôle : <span className="text-violet-200 font-mono">Surface = {area.toFixed(0)} mm² · Périmètre = {perim.toFixed(0)} mm</span> · {entities.filter(e => e.type === 'LWPOLYLINE').length} polylignes fermées dans le DWG.</div>
-        </div>
-        <div className="rounded-lg border border-slate-800 bg-[#08101e] p-2">
-          <svg viewBox="0 0 620 420" className="w-full h-[360px]">
-            <defs><pattern id="gg" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0H0V40" fill="none" stroke="var(--kjl-cad-grid)" /></pattern></defs>
-            <rect width="620" height="420" fill="var(--kjl-cad-bg)" />
-            <rect width="620" height="420" fill="url(#gg)" />
-            <polygon points={poly.map(p => `${p.x},${420 - p.y}`).join(' ')} fill="rgba(168,85,247,.14)" stroke="#a855f7" strokeWidth="2" />
-            <line x1={ax} y1={420 - ay} x2={bx} y2={420 - by} stroke="var(--kjl-accent)" strokeWidth="2.5" strokeDasharray="7 4" />
-            <circle cx={ax} cy={420 - ay} r="6" fill="var(--kjl-accent)" /><circle cx={bx} cy={420 - by} r="6" fill="var(--kjl-accent-2)" />
-            <text x={ax + 10} y={420 - ay - 8} fill="var(--kjl-accent)" fontSize="12" fontFamily="monospace">A ({ax},{ay})</text>
-            <text x={bx + 10} y={420 - by - 8} fill="var(--kjl-accent-2)" fontSize="12" fontFamily="monospace">B ({bx},{by})</text>
-            <text x={(ax + bx) / 2 - 30} y={420 - (ay + by) / 2 - 10} fill="var(--kjl-text-strong)" fontSize="13" fontFamily="monospace">{dist.toFixed(0)} mm</text>
-          </svg>
-        </div>
-      </div>
-    </StudioShell>
-  );
-}
-
-const PY_TEMPLATES = [
-  { name: 'Filtrer la sélection par calque', code: "# Entrées déclarées : entities (CadEntityCollection)\nresult = [e for e in entities if e['layer'] == 'STRUCTURE']\nprint(f\"Sélection : {len(result)} entités\")" },
-  { name: 'Somme des longueurs (linéique)', code: "# Entrées déclarées : entities\ntotal = sum(e['length'] for e in entities)\nresult = total  # mm\nprint(f\"Linéique total : {total:.0f} mm\")" },
-  { name: 'Centroïde de la sélection', code: "# Entrées déclarées : entities\nn = len(entities)\nresult = {\n    'x': sum(e['x'] for e in entities) / n,\n    'y': sum(e['y'] for e in entities) / n,\n    'z': 0.0,\n}" },
-];
-function PythonStudio({ entities, settings, log }: { entities: CadEnt[]; settings: BridgeSettings; log: (m: string, k?: LogKind) => void }) {
-  const [tpl, setTpl] = useState(0); const [code, setCode] = useState(PY_TEMPLATES[0].code);
-  const [out, setOut] = useState<string[]>(['Worker Python local prêt — processus isolé, timeout 10 s, imports contrôlés.', 'Modules autorisés : math, statistics, json, re, datetime, collections, itertools, functools.']);
-  const [running, setRunning] = useState(false);
-  const run = async () => {
-    setRunning(true);
-    const t0 = performance.now();
-    const res = await callFlaskDeployer(settings, '/api/bridge/python/execute', 'POST', { code, entities }, 15000);
-    const ms = Math.max(1, Math.round(performance.now() - t0));
-    const data = res.data as { result?: unknown; stdout?: string; error?: unknown };
-    const lines: string[] = [`$ python worker --timeout 10s script.py  (${ms} ms)`];
-    if (data.stdout) lines.push(...data.stdout.trimEnd().split(/\r?\n/));
-    if (res.ok) {
-      lines.push(`result → ${JSON.stringify(data.result ?? null)}`, '✓ script Python réel terminé · sortie JSON validée');
-      setOut(lines); setRunning(false); log(`Script Python réel exécuté dans le worker (${ms} ms)`, 'success');
-      return;
-    }
-    const rawError = data.error as { message?: string; code?: string } | string | undefined;
-    const message = typeof rawError === 'string' ? rawError : rawError?.message || `HTTP ${res.status || 'worker injoignable'}`;
-    const codeError = typeof rawError === 'object' && rawError?.code ? ` [${rawError.code}]` : '';
-    lines.push(`✗ ${message}${codeError}`);
-    setOut(lines); setRunning(false); log(`Python Studio : ${message}`, 'error');
-  };
-  return (
-    <StudioShell icon={Code} title="Python Script Studio" sub="Exécution Python réelle · processus isolé · timeout et imports contrôlés · sortie JSON validée" right={<button className={btnPrimary} disabled={running} onClick={run}>{running ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />} Tester l’exécution</button>}>
-      <div className="grid lg:grid-cols-[1fr_300px] gap-4 h-full">
-        <div className="flex flex-col rounded-lg border border-slate-800 overflow-hidden min-h-[380px]">
-          <div className="flex items-center gap-2 px-3 py-2 bg-slate-800/60 border-b border-slate-800">
-            <span className="flex gap-1.5"><span className="w-2.5 h-2.5 rounded-full bg-rose-500" /><span className="w-2.5 h-2.5 rounded-full bg-amber-400" /><span className="w-2.5 h-2.5 rounded-full bg-emerald-400" /></span>
-            <select className="bg-transparent text-xs text-slate-300 outline-none font-mono ml-2" value={tpl} onChange={e => { setTpl(Number(e.target.value)); setCode(PY_TEMPLATES[Number(e.target.value)].code); }}>
-              {PY_TEMPLATES.map((t, i) => <option key={t.name} value={i}>{t.name}</option>)}
-            </select>
-            <span className="ml-auto text-[10px] font-mono text-slate-500">script.py · Python 3.12</span>
-          </div>
-          <div className="flex flex-1 min-h-0 bg-[#08101e]">
-            <div className="py-3 px-2 text-right font-mono text-[11px] leading-5 text-slate-600 select-none border-r border-slate-800/80">{code.split('\n').map((_, i) => <div key={i}>{i + 1}</div>)}</div>
-            <textarea value={code} onChange={e => setCode(e.target.value)} spellCheck={false} className="flex-1 bg-transparent outline-none resize-none p-3 font-mono text-[12.5px] leading-5 text-sky-100 placeholder:text-slate-600" />
-          </div>
-          <div className="border-t border-slate-800 bg-black/40 px-3 py-2 font-mono text-[11px] leading-relaxed max-h-36 overflow-auto">
-            {out.map((l, i) => <div key={i} className={l.startsWith('✓') ? 'text-emerald-300' : l.startsWith('$') ? 'text-slate-500' : 'text-slate-300'}>{l}</div>)}
-          </div>
-        </div>
-        <div className="space-y-3">
-          <div className="rounded-lg border border-slate-800 bg-[#0d1526] p-3">
-            <div className="text-xs font-bold text-slate-200">Entrées déclarées</div>
-            <table className="w-full text-[11px] mt-2"><tbody>
-              <tr className="border-b border-slate-800"><td className="py-1.5 font-mono text-cyan-300">entities</td><td className="text-slate-400">CadEntityCollection</td><td className="text-right text-slate-500">requis</td></tr>
-            </tbody></table>
-            <div className="text-xs font-bold text-slate-200 mt-3">Sortie déclarée</div>
-            <table className="w-full text-[11px] mt-2"><tbody>
-              <tr><td className="py-1.5 font-mono text-cyan-300">result</td><td className="text-slate-400">Any (validé au runtime)</td></tr>
-            </tbody></table>
-            <p className="text-[11px] text-slate-500 mt-2 leading-relaxed">Le script ne reçoit que les entrées déclarées ; la sortie est validée contre le schéma du nœud avant retour au graphe.</p>
-          </div>
-          <div className="rounded-lg border border-slate-800 bg-[#0d1526] p-3 text-[11px] text-slate-400 leading-relaxed">
-            <div className="text-xs font-bold text-slate-200 mb-1">Bibliothèque standard</div>
-            Variables · listes/dicts · maths · trigonométrie · stats · tri/filtre · JSON · regex · dates · collections — imports réseau, fichiers et processus interdits.
-          </div>
-        </div>
-      </div>
-    </StudioShell>
-  );
-}
-
-function ExcelStudio({ entities, settings, log }: { entities: CadEnt[]; settings: BridgeSettings; log: (m: string, k?: LogKind) => void }) {
-  const [sheet, setSheet] = useState(0); const [cell, setCell] = useState('B4');
-  const [exporting, setExporting] = useState(false);
-  const sheets: { name: string; rows: Record<string, string | number>[] }[] = useMemo(() => {
-    const inv = entities.map(e => ({ Handle: e.handle, Type: e.type, Layer: e.layer, Bloc: e.block || '', MARK: e.mark || '', X: Math.round(e.x), Y: Math.round(e.y), Z: e.z, Length: Math.round(e.length), Area: Math.round(e.area) }));
-    const byLayer: Record<string, { n: number; len: number; area: number }> = {};
-    entities.forEach(e => { byLayer[e.layer] = byLayer[e.layer] || { n: 0, len: 0, area: 0 }; byLayer[e.layer].n++; byLayer[e.layer].len += e.length; byLayer[e.layer].area += e.area; });
-    const met = Object.entries(byLayer).map(([layer, v]) => ({ Layer: layer, Count: v.n, 'Length_mm': Math.round(v.len), 'Area_mm2': Math.round(v.area) }));
-    const attrs = entities.filter(e => e.block).map(e => ({ Handle: e.handle, Bloc: e.block || '', MARK: e.mark || '', Layer: e.layer, X: Math.round(e.x), Y: Math.round(e.y) }));
-    return [{ name: 'Inventaire', rows: inv }, { name: 'Métré par calque', rows: met }, { name: 'Attributs blocs', rows: attrs }];
-  }, [entities]);
-  const rows = sheets[sheet].rows;
-  const keys = rows.length ? Object.keys(rows[0]) : [];
-  const colIdx = Math.max(0, keys.indexOf(cell.replace(/\d+$/, '')));
-  const rowIdx = Math.max(0, Number(cell.replace(/^[A-Z]+/, '')) - 2);
-  const cellVal = rows[rowIdx] ? String(rows[rowIdx][keys[colIdx]] ?? '') : '';
-  const exportXlsx = async () => {
-    setExporting(true);
-    const result = await downloadXlsxFromBackend(settings, sheets, 'kjl_inventaire_R+2.xlsx');
-    setExporting(false);
-    if (result.ok) log(`Classeur XLSX réel généré via OpenPyXL : kjl_inventaire_R+2.xlsx — ${result.rows} lignes, ${sheets.length} feuilles`, 'success');
-    else log(`Export XLSX impossible : ${result.error}`, 'error');
-  };
-  return (
-    <StudioShell icon={FileSpreadsheet} title="Excel Studio" sub="Export XLSX réel via OpenPyXL · fichier généré en mémoire · protection contre l’injection de formules" right={<>
-      <button className={btnGhost} onClick={() => { downloadFile(`kjl_${sheets[sheet].name.replace(/\s+/g, '_')}.csv`, toCsv(rows as Record<string, string | number>[]), 'text/csv'); log(`Feuille « ${sheets[sheet].name} » exportée en CSV (${rows.length} lignes)`, 'success'); }}><Download size={13} /> CSV</button>
-      <button className={btnPrimary} disabled={exporting} onClick={exportXlsx}>{exporting ? <Loader2 size={13} className="animate-spin" /> : <FileSpreadsheet size={13} />} {exporting ? 'Génération…' : 'Exporter XLSX'}</button></>}>
-      <div className="rounded-lg border border-slate-800 bg-[#0d1526] overflow-hidden">
-        <div className="flex items-center gap-2 px-3 py-2 border-b border-slate-800">
-          <span className="font-mono text-xs bg-slate-800 rounded px-2 py-1 text-cyan-300 w-16 text-center">{cell}</span>
-          <span className="font-mono text-xs text-slate-400 flex-1 truncate">fx&nbsp;&nbsp;{cellVal ? `="${cellVal}"` : '— feuille lisible, suivre le modèle OpenPyXL'}</span>
-          <span className="text-[10px] text-slate-500 font-mono">inventaire_R+2.xlsx</span>
-        </div>
-        <div className="overflow-auto max-h-[380px]">
-          <table className="w-full text-xs"><thead className="bg-slate-800/70 text-slate-400 sticky top-0"><tr><th className="px-2 py-1.5 text-slate-600 font-mono w-10"></th>{keys.map((k, ci) => <th key={k} onClick={() => setCell(`${String.fromCharCode(65 + ci)}${rowIdx + 2}`)} className={`text-left px-3 py-1.5 font-mono cursor-pointer ${ci === colIdx ? 'text-emerald-300 bg-emerald-500/10' : ''}`}>{k}</th>)}</tr></thead>
-            <tbody>{rows.slice(0, 40).map((r, ri) => <tr key={ri} className="border-t border-slate-800/50">{keys.map((k, ci) => <td key={k} onClick={() => setCell(`${String.fromCharCode(65 + ci)}${ri + 2}`)} className={`px-3 py-1 font-mono cursor-cell ${ci === colIdx && ri === rowIdx ? 'outline outline-1 outline-emerald-400 bg-emerald-500/10 text-emerald-200' : 'text-slate-300'}`}>{String(r[k] ?? '')}</td>)}</tr>)}</tbody></table>
-        </div>
-        <div className="flex items-center gap-1 px-2 py-1.5 border-t border-slate-800 bg-slate-900/60">
-          {sheets.map((s, i) => <button key={s.name} onClick={() => setSheet(i)} className={`text-xs px-3 py-1 rounded ${sheet === i ? 'bg-emerald-500/25 text-emerald-200 font-bold' : 'text-slate-400 hover:bg-slate-800'}`}>{s.name}</button>)}
-          <span className="ml-auto text-[11px] text-slate-500">{rows.length} lignes · cliquez une cellule</span>
-        </div>
-      </div>
-    </StudioShell>
-  );
-}
-
-function QaStudio({ entities, setEntities, log }: { entities: CadEnt[]; setEntities: React.Dispatch<React.SetStateAction<CadEnt[]>>; log: (m: string, k?: LogKind) => void }) {
-  const [ran, setRan] = useState(false); const [fixed, setFixed] = useState<Set<string>>(new Set());
-  const issues = useMemo(() => computeQaIssues(entities), [entities]);
-  const score = Math.max(0, 100 - issues.filter(i => !fixed.has(i.handle + i.rule)).length * 9);
-  const sevColor = (s: string) => s === 'Critique' ? 'bg-rose-500/20 text-rose-300' : s === 'Majeure' ? 'bg-amber-500/20 text-amber-300' : 'bg-sky-500/20 text-sky-300';
-  const canFix = (rule: string) => rule === 'QA-01' || rule === 'QA-02';
-  return (
-    <StudioShell icon={ShieldCheck} title="QA/QC Studio" sub="Règles configurables — correction automatique uniquement pour les règles explicitement supportées" right={<>
-      <div className="flex items-center gap-2 text-xs"><span className="text-slate-500">Score conformité</span><span className={`text-lg font-black ${score >= 80 ? 'text-emerald-300' : score >= 55 ? 'text-amber-300' : 'text-rose-300'}`}>{score}/100</span></div>
-      <button className={btnPrimary} onClick={() => { setRan(true); log(`QA/QC : ${issues.length} anomalie(s) détectée(s) — score ${score}/100`, issues.length ? 'warn' : 'success'); }}><Play size={13} /> Lancer les contrôles</button></>}>
-      <div className="rounded-lg border border-slate-800 overflow-hidden">
-        <table className="w-full text-xs"><thead className="bg-slate-800/70 text-slate-400"><tr>{['Règle', 'Handle', 'Description', 'Sévérité', 'Attendu', 'Réel', 'Correction suggérée', ''].map(h => <th key={h} className="text-left px-3 py-2 font-semibold">{h}</th>)}</tr></thead>
-          <tbody>
-            {(ran ? issues : issues.slice(0, 3)).map((i, ix) => { const key = i.handle + i.rule; const isFixed = fixed.has(key); return (
-              <tr key={ix} className={`border-t border-slate-800/60 ${isFixed ? 'opacity-50' : ''}`}>
-                <td className="px-3 py-2 font-mono text-rose-300">{i.rule}</td><td className="px-3 py-2 font-mono text-cyan-300">{i.handle}</td>
-                <td className="px-3 py-2 text-slate-200">{i.msg}</td><td className="px-3 py-2"><span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${sevColor(i.severity)}`}>{i.severity}</span></td>
-                <td className="px-3 py-2 text-slate-400">{i.expected}</td><td className="px-3 py-2 font-mono text-amber-200">{i.actual}</td><td className="px-3 py-2 text-slate-400">{i.fix}</td>
-                <td className="px-3 py-2">{isFixed ? <span className="text-emerald-300 text-[11px] font-bold">CORRIGÉ</span> : canFix(i.rule) ? <button className="text-[11px] font-bold px-2 py-1 rounded bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/35" onClick={() => { setEntities(es => es.map(e => e.handle === i.handle ? { ...e, layer: i.rule === 'QA-01' ? 'STRUCTURE' : 'ELECTRICITE' } : e)); setFixed(s => new Set(s).add(key)); log(`Correction locale ${i.rule} sur ${i.handle} — aucune transaction AutoCAD`, 'success'); }}>Corriger</button> : <span className="text-slate-600 text-[11px]">manuel</span>}</td>
-              </tr>); })}
-            {!issues.length && <tr><td colSpan={8} className="px-3 py-8 text-center text-emerald-300">✓ Aucune anomalie — dessin conforme aux règles actives.</td></tr>}
-          </tbody></table>
-      </div>
-      {!ran && issues.length > 0 && <p className="mt-3 text-xs text-slate-500">Aperçu : {issues.length} anomalies au total. Lancez les contrôles pour le rapport complet (Rule ID, handles, attendu/réel, correction).</p>}
-    </StudioShell>
-  );
-}
-
-function BatchStudio({ log }: { log: (m: string, k?: LogKind) => void }) {
-  const folders = ['C:\\KJL\\Projets\\Tour Horizon\\R+2', 'C:\\KJL\\Projets\\Tour Horizon\\R+3', 'C:\\KJL\\Exports\\Archive_2025'];
-  const allFiles = [
-    { name: 'PLAN_ETAGE_R+2.dwg', size: '4,2 Mo', status: 'En attente' }, { name: 'PLAN_ETAGE_R+3.dwg', size: '3,8 Mo', status: 'En attente' },
-    { name: 'COUPE_A-A.dwg', size: '2,1 Mo', status: 'En attente' }, { name: 'FAUX_PLAFOND.dwg', size: '1,4 Mo', status: 'En attente' },
-    { name: 'PLAN_MASSE.dwg', size: '6,9 Mo', status: 'En attente' }, { name: 'DETAIL_PT.dwg', size: '0,8 Mo', status: 'En attente' },
-  ];
-  const [folder, setFolder] = useState(0);
-  const [files, setFiles] = useState(allFiles);
-  const [sel, setSel] = useState<Set<number>>(new Set(allFiles.map((_, i) => i)));
-  const [running, setRunning] = useState(false); const [done, setDone] = useState(false);
-  const toggle = (i: number) => setSel(s => { const n = new Set(s); if (n.has(i)) n.delete(i); else n.add(i); return n; });
-  const run = async () => {
-    setRunning(true); setDone(false); setFiles(allFiles);
-    log(`Simulation batch : ${sel.size} DWG fictifs dans ${folders[folder]} — aucun accès disque`, 'node');
-    for (let i = 0; i < allFiles.length; i++) {
-      if (!sel.has(i)) continue;
-      setFiles(fs => fs.map((f, ix) => ix === i ? { ...f, status: 'Traitement…' } : f));
-      await sleep(750);
-      const fail = i === 2;
-      setFiles(fs => fs.map((f, ix) => ix === i ? { ...f, status: fail ? 'Échec — XREF manquante (repris/isolé)' : 'OK — workflow appliqué' } : f));
-      log(fail ? `Batch : ${allFiles[i].name} en échec (XREF) — les autres documents continuent` : `Batch : ${allFiles[i].name} OK`, fail ? 'error' : 'success');
-    }
-    setRunning(false); setDone(true);
-    log('Simulation batch terminée — aucun fichier réel traité', 'success');
-  };
-  const progress = files.filter(f => f.status.startsWith('OK') || f.status.startsWith('Échec')).length / Math.max(1, sel.size);
-  return (
-    <StudioShell icon={FolderOpen} title="Batch Processing Studio — DÉMONSTRATION" sub="Maquette avec fichiers fictifs · aucun DWG réel n’est ouvert ni modifié" right={<button className={btnPrimary} disabled={running} onClick={run}>{running ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />} Simuler le batch</button>}>
-      <div className="flex flex-wrap items-center gap-2 mb-4">
-        <FolderOpen size={15} className="text-slate-400" />
-        <select className="bg-[#0b1220] border border-slate-700/70 rounded-md px-2 py-1.5 text-xs font-mono text-slate-200" value={folder} onChange={e => { setFolder(Number(e.target.value)); setFiles(allFiles); setDone(false); }}>
-          {folders.map((f, i) => <option key={f} value={i}>{f}</option>)}
-        </select>
-        <span className="text-xs text-slate-500">6 fichiers DWG · {sel.size} sélectionné(s)</span>
-        <button className={btnGhost} onClick={() => setSel(new Set(allFiles.map((_, i) => i)))}>Tout cocher</button>
-        {done && <button className={btnGhost} onClick={() => { downloadFile('rapport_batch.json', JSON.stringify({ folder: folders[folder], files: files.filter((_, i) => sel.has(i)) }, null, 2)); log('Rapport consolidé batch téléchargé (JSON)', 'success'); }}><Download size={13} /> Rapport consolidé</button>}
-      </div>
-      <div className="h-2 rounded-full bg-slate-800 mb-4 overflow-hidden"><div className="h-full bg-gradient-to-r from-cyan-500 to-emerald-400 transition-all" style={{ width: `${progress * 100}%` }} /></div>
-      <div className="rounded-lg border border-slate-800 overflow-hidden">
-        <table className="w-full text-xs"><thead className="bg-slate-800/70 text-slate-400"><tr><th className="px-3 py-2 w-8"></th><th className="text-left px-3 py-2 font-semibold">Fichier DWG</th><th className="text-left px-3 py-2 font-semibold">Taille</th><th className="text-left px-3 py-2 font-semibold">Statut</th></tr></thead>
-          <tbody>{files.map((f, i) => (
-            <tr key={f.name} className="border-t border-slate-800/60">
-              <td className="px-3 py-2"><input type="checkbox" checked={sel.has(i)} onChange={() => toggle(i)} className="accent-cyan-400" /></td>
-              <td className="px-3 py-2 font-mono text-slate-200 flex items-center gap-2"><File size={13} className="text-slate-500" />{f.name}</td>
-              <td className="px-3 py-2 text-slate-400">{f.size}</td>
-              <td className="px-3 py-2">{f.status.startsWith('OK') ? <span className="text-emerald-300 inline-flex items-center gap-1"><CheckCircle2 size={13} />{f.status}</span> : f.status.startsWith('Échec') ? <span className="text-rose-300 inline-flex items-center gap-1"><XCircle size={13} />{f.status}</span> : f.status.includes('Traitement') ? <span className="text-cyan-300 inline-flex items-center gap-1"><Loader2 size={13} className="animate-spin" />{f.status}</span> : <span className="text-slate-500">{f.status}</span>}</td>
-            </tr>))}</tbody></table>
-      </div>
-    </StudioShell>
-  );
-}
-
-function ArchStudio({ log }: { log: (m: string, k?: LogKind) => void }) {
-  const stack = [
-    ['Présentation', 'React 19 · TypeScript strict · Vite · build HTML autonome', '#22d3ee'],
-    ['Application', 'WorkflowEngine · ExecutionScheduler · ValidationService · cas d’usage · orchestration', '#a78bfa'],
-    ['Domaine', 'WorkflowGraph · WorkflowNode · types de données · interfaces IConnector / INodeExecutor / INodeRegistry…', '#34d399'],
-    ['Infrastructure', 'Flask · worker Python isolé · OpenPyXL · bridge HTTP local authentifié', '#fb923c'],
-    ['Moteur CAD', 'Plugin C# AutoCAD .NET (2025/2026) · transactions · DTO sérialisables · jamais d’ObjectId persistant', '#f87171'],
-  ];
-  const phases: [string, number, string][] = [
-    ['Phase 0 — Audit & architecture', 100, 'Inventaire Workflows Studio, bridge, CADService, endpoints, risques'],
-    ['Phase 1 — Fondation', 100, 'Shell React/Vite + Flask, schémas partagés, logging'],
-    ['Phase 2 — Moteur de workflow', 92, 'Registry, DAG, types, sérialisation, debug, historique ← cette UI'],
-    ['Phase 3 — Connecteur AutoCAD', 95, 'KJLAutomationStudioBridge C# 2015–2027 (id unique, port 5280, net45→net10), 10 gates anti-conflit'],
-    ['Phase 4 — Bibliothèque AutoCAD', 88, `${NODE_CATALOG.length} nœuds catalogués : sélection, lecture, géométrie, calques, blocs, bridge C#…`],
-    ['Phase 5 — Python Studio', 70, 'Script Node + worker isolé (UI complète ici, runtime côté Flask)'],
-    ['Phase 6 — C# Extension Studio', 82, 'Éditeur C#, créateur [CommandMethod], PackageContents.xml, Kit .ZIP & rollback'],
-    ['Phase 7 — CAD/BIM Manager', 66, 'Standards, QA/QC, batch, métré, registres de plans'],
-    ['Phase 8 — Connecteur Excel', 60, 'OpenPyXL + COM optionnel isolé, transferts AutoCAD ⇄ Excel'],
-    ['Phase 9 — Finalisation', 30, 'Perf, packaging Electron, installeur Windows, documentation'],
-  ];
-  const exportAudit = () => {
-    const markdown = [
-      '# KJL AutoCAD Automation Studio — Audit architecture', '',
-      '## Chaîne d’exécution',
-      ...stack.map(([title, detail]) => `- **${title}** : ${detail}`), '',
-      '## Roadmap',
-      ...phases.map(([title, progress, detail]) => `- **${title} — ${progress}%** : ${detail}`), '',
-    ].join('\n');
-    downloadFile('ARCHITECTURE.md', markdown, 'text/markdown;charset=utf-8');
-    log('Audit Phase 0 téléchargé : ARCHITECTURE.md', 'success');
-  };
-  return (
-    <StudioShell icon={Network} title="Architecture & Phase 0 — Audit technique" sub="Clean / Hexagonal · OOP · plugin-based — un moteur, plusieurs outils, zéro logique dupliquée" right={<button className={btnGhost} onClick={exportAudit}><Download size={13} /> Journal d’audit</button>}>
-      <div className="grid lg:grid-cols-2 gap-4">
-        <div className="space-y-2">
-          <div className="text-xs font-bold uppercase tracking-wide text-slate-400">Chaîne d’exécution (préservée)</div>
-          {stack.map(([t, d, c], i) => (
-            <div key={t}><div className="rounded-lg border p-3 bg-[#0d1526]" style={{ borderColor: c + '55' }}>
-              <div className="flex items-center gap-2"><span className="w-2.5 h-2.5 rounded-full" style={{ background: c }} /><span className="font-bold text-sm" style={{ color: c }}>{t}</span></div>
-              <div className="text-[11.5px] text-slate-400 mt-1 leading-relaxed">{d}</div></div>
-              {i < stack.length - 1 && <div className="text-center text-slate-600 text-xs py-0.5">↓</div>}</div>))}
-          <p className="text-[11.5px] text-slate-500 leading-relaxed pt-1">React UI → Workflow Engine → Connector Manager → Adaptateur AutoCAD → Flask CADService → Bridge HTTP local → Plugin C# → AutoCAD .NET → Base DWG.</p>
-        </div>
-        <div className="space-y-2">
-          <div className="text-xs font-bold uppercase tracking-wide text-slate-400">Roadmap incrémentale (phases vérifiables)</div>
-          {phases.map(([t, p, d]) => (
-            <div key={t} className="rounded-lg border border-slate-800 bg-[#0d1526] px-3 py-2">
-              <div className="flex justify-between text-xs"><span className="font-semibold text-slate-200">{t}</span><span className="font-mono text-cyan-300">{p}%</span></div>
-              <div className="text-[11px] text-slate-500 mt-0.5">{d}</div>
-              <div className="h-1.5 rounded bg-slate-800 mt-1.5"><div className="h-full rounded bg-gradient-to-r from-cyan-500 to-violet-400" style={{ width: `${p}%` }} /></div>
-            </div>))}
-        </div>
-      </div>
-      <div className="mt-4 rounded-lg border border-slate-800 bg-[#08101e] p-4 font-mono text-[11px] leading-relaxed text-slate-400 overflow-auto">
-        <span className="text-slate-200 font-bold">KJL_AUTOCAD_AUTOMATION_STUDIO/</span>{'\n'}├── frontend/src/{'{ app · workspace · workflow-editor · node-catalog · inspectors · debugger · studios/{selection,geometry,layers,blocks,standards,qaqc,batch,python,excel} · stores · services · themes }'}{'\n'}├── backend/app/{'{ domain/{workflows,nodes,data_types,connectors} · application/{workflow_engine,execution,validation,use_cases} · infrastructure/{api,persistence,logging,events} · connectors/{autocad,excel,dxf,filesystem} · node_libraries · plugins }'}{'\n'}├── autocad_plugin/KJLAutomationStudioBridge/{'{ Commands · Services · Transactions · Geometry · Entities · DTOs · Extensions }'}{'\n'}├── sdk/{'{ python · dotnet · node_schemas }'} · shared/{'{ contracts · schemas · serialization }'} · electron/{'{ main · preload · packaging }'}{'\n'}└── tests/{'{ unit · integration · autocad · excel · regression }'} · docs/ · examples/ · templates/
-      </div>
-    </StudioShell>
-  );
-}
 
 /* ---------------- APP ---------------- */
 export default function App() {
@@ -818,6 +390,7 @@ export default function App() {
   };
   const [entities, setEntities] = useState<CadEnt[]>(INITIAL_ENTITIES);
   const [layers, setLayers] = useState<LayerRow[]>(INITIAL_LAYERS);
+  const [blocks, setBlocks] = useState<LiveBlockRow[]>([]);
   const [highlighted, setHighlighted] = useState<Set<string>>(new Set());
   const [excelRows, setExcelRows] = useState<Record<string, string | number>[]>([]);
   const [executions, setExecutions] = useState<ExecRecord[]>([]);
@@ -879,11 +452,12 @@ export default function App() {
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
   }, []);
-  // Surveillance du bridge réel (lecture seule). Suspendue dans le studio Bridge pour ne pas fausser ses compteurs de test.
+  // Surveillance du bridge réel (lecture seule + sync automatique du DWG à la connexion ou au changement de DWG).
   useEffect(() => {
     if (bridgeSettings.runMode !== 'live' || mode === 'bridge') return;
     let alive = true;
     let prev = '';
+    let lastSyncedKey = '';
     const probe = async () => {
       if (typeof document !== 'undefined' && document.hidden) return;
       const viaFlask = Boolean(bridgeSettings.viaFlask);
@@ -892,27 +466,53 @@ export default function App() {
       const identityOk = (!hd.service || hd.service === bridgeSettings.bundleName) && (!hd.appId || hd.appId === bridgeSettings.appId);
       const ok = h.ok && hd.simulated !== true && identityOk;
       let doc: string | null = null;
+      let docIdentity = '';
+      let authFailed = false;
       if (ok) {
         const d = await callLiveEndpoint(bridgeSettings, 'GET', '/api/v1/document/active', undefined, viaFlask, undefined, 2500);
-        const dd = (d.data && typeof d.data === 'object' ? d.data : {}) as { document?: { name?: string } };
-        if (d.ok) doc = dd.document?.name ?? null;
+        const dd = (d.data && typeof d.data === 'object' ? d.data : {}) as { document?: { name?: string; identity?: string } };
+        if (d.ok) {
+          doc = dd.document?.name ?? null;
+          docIdentity = dd.document?.identity ?? '';
+        } else if (d.status === 401) {
+          authFailed = true;
+        }
       }
       if (!alive) return;
-      setConnected(ok);
-      setLiveDocName(ok ? doc : null);
-      const key = ok ? `up:${doc ?? '-'}` : 'down';
+      const liveReady = ok && !authFailed;
+      setConnected(liveReady);
+      setLiveDocName(liveReady ? doc : null);
+      const key = authFailed ? 'auth-401' : ok ? `up:${doc ?? '-'}` : 'down';
       if (key !== prev) {
         prev = key;
-        if (ok) log(`${hd.service ?? bridgeSettings.bundleName} détecté (v${hd.version ?? '?'} · PID ${hd.pid ?? '?'}) — ${doc ? `document actif : ${doc}` : 'aucun DWG ouvert'}`, 'info');
-        else if (h.ok && !identityOk) log(`Conflit de plugin sur :${bridgeSettings.port} — ${hd.service ?? '?'} (${hd.appId ?? '?'}) détecté au lieu de ${bridgeSettings.bundleName} !`, 'error');
-        else log(`Bridge dédié injoignable sur 127.0.0.1:${bridgeSettings.port} (surveillance toutes les 5 s)`, 'warn');
+        if (authFailed) {
+          log(`${hd.service ?? bridgeSettings.bundleName} détecté (v${hd.version ?? '?'} · PID ${hd.pid ?? '?'}) mais jeton ${bridgeSettings.authHeader || 'X-KJL-Studio-Token'} refusé (401 UNAUTHORIZED) — relancez « npm run dev » pour synchroniser le jeton ou redéployez le plugin puis tapez ${bridgeSettings.commandPrefix || 'KJLASTUDIO_'}RESTART dans AutoCAD.`, 'error');
+        } else if (ok) {
+          log(`${hd.service ?? bridgeSettings.bundleName} détecté (v${hd.version ?? '?'} · PID ${hd.pid ?? '?'}) — ${doc ? `document actif : ${doc}` : 'aucun DWG ouvert'}`, 'info');
+        } else if (h.ok && !identityOk) {
+          log(`Conflit de plugin sur :${bridgeSettings.port} — ${hd.service ?? '?'} (${hd.appId ?? '?'}) détecté au lieu de ${bridgeSettings.bundleName} !`, 'error');
+        } else {
+          log(`Bridge dédié injoignable sur 127.0.0.1:${bridgeSettings.port} (surveillance toutes les 5 s)`, 'warn');
+        }
+      }
+      const syncKey = `${doc ?? ''}|${docIdentity}`;
+      if (liveReady && doc && syncKey !== lastSyncedKey) {
+        const snapRes = await syncDocumentFromLiveBridge(bridgeSettings, viaFlask);
+        if (alive && snapRes.ok) {
+          lastSyncedKey = syncKey;
+          setEntities(snapRes.snapshot.entities);
+          setLayers(snapRes.snapshot.layers);
+          setBlocks(snapRes.snapshot.blocks);
+          setActiveDoc({ ...snapRes.snapshot.document, isLive: true });
+          log(`DWG actif synchronisé automatiquement : ${snapRes.snapshot.document.name} (${snapRes.snapshot.entities.length} ent., ${snapRes.snapshot.layers.length} calques, ${snapRes.snapshot.blocks.length} blocs)`, 'success');
+        }
       }
     };
     void probe();
     const t = window.setInterval(() => { void probe(); }, 5000);
     return () => { alive = false; window.clearInterval(t); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bridgeSettings.runMode, bridgeSettings.port, bridgeSettings.viaFlask, bridgeSettings.flaskPort, mode]);
+  }, [bridgeSettings.runMode, bridgeSettings.port, bridgeSettings.viaFlask, bridgeSettings.flaskPort, bridgeSettings.authToken, bridgeSettings.authHeader, bridgeSettings.bundleName, bridgeSettings.appId, mode]);
   useEffect(() => {
     const t = window.setTimeout(() => {
       try { localStorage.setItem('kjl-workflow-v1', JSON.stringify({ name: workflowName, nodes, edges })); setSavedAt('Enregistré · ' + new Date().toLocaleTimeString('fr-FR', { hour12: false })); } catch { /* stockage plein */ }
@@ -963,8 +563,32 @@ export default function App() {
   const applyLiveDwgSnapshot = (snap: LiveDwgSnapshot) => {
     setEntities(snap.entities);
     setLayers(snap.layers);
+    setBlocks(snap.blocks);
+    setLiveDocName(snap.document.name);
     setActiveDoc({ ...snap.document, isLive: true });
     setConnected(true);
+  };
+  const syncLiveDwg = async (opts: { silent?: boolean } = {}) => {
+    if (bridgeSettings.runMode !== 'live') return false;
+    const r = await syncDocumentFromLiveBridge(bridgeSettings, Boolean(bridgeSettings.viaFlask));
+    if (r.ok) {
+      applyLiveDwgSnapshot(r.snapshot);
+      if (!opts.silent) {
+        log(`DWG réel synchronisé : ${r.snapshot.document.name} (${r.snapshot.entities.length} ent., ${r.snapshot.layers.length} calques, ${r.snapshot.blocks.length} blocs)`, 'success');
+      }
+      return true;
+    }
+    if (!opts.silent) log(r.error, 'error');
+    return false;
+  };
+  const restoreDemoDwg = () => {
+    setEntities(INITIAL_ENTITIES);
+    setLayers(INITIAL_LAYERS);
+    setBlocks([]);
+    setLiveDocName(null);
+    setActiveDoc({
+      name: DOCUMENT.name, path: DOCUMENT.path, identity: 'DEMO-9F3C-LOCAL', units: DOCUMENT.units, layout: DOCUMENT.layout, isLive: false,
+    });
   };
   const disconnect = (edgeId: string) => {
     pushHistory();
@@ -1299,6 +923,9 @@ export default function App() {
     const totalMs = Math.round(performance.now() - t0);
     if (explicitHighlight) setHighlighted(new Set(explicitHighlight));
     else applyResults(working);
+    if (isLive && ok > 0) {
+      void syncLiveDwg({ silent: true });
+    }
     setExecutions(ex => [{ id: uid(), time: new Date().toLocaleTimeString('fr-FR', { hour12: false }), mode: `${isLive ? 'LIVE' : 'Démo'} · ${simulation ? 'Dry-run' : 'Écriture'} · ${kind}`, ok, fail, ms: totalMs }, ...ex].slice(0, 20));
     setRunProgress(100);
     log(`Exécution terminée : ${ok} succès, ${fail} erreur(s) en ${(totalMs / 1000).toFixed(2)} s (${transportLabel})`, fail ? 'error' : 'success');
@@ -1405,7 +1032,7 @@ export default function App() {
   const pipelineNode = pipelineNodeId ? (nodes.find(n => n.id === pipelineNodeId) || null) : null;
   const isLiveMode = bridgeSettings.runMode === 'live';
   const successCount = nodes.filter(n => n.state === 'success' || n.state === 'warning').length;
-  const qaTotal = computeQaIssues(entities).length;
+  const qaTotal = computeLocalQaIssues(entities).length;
   const inboundEdges = selected ? edges.filter(e => e.to === selected.id) : [];
   const outboundEdges = selected ? edges.filter(e => e.from === selected.id) : [];
 
@@ -1602,7 +1229,7 @@ export default function App() {
               )}
             </button>))}
           <div className="flex-1" />
-          <div className="text-[7.5px] text-slate-500 font-mono text-center leading-tight px-1 py-1 opacity-75">v2.9<br />OOP</div>
+          <div className="text-[7.5px] text-slate-500 font-mono text-center leading-tight px-1 py-1 opacity-75">v3.0<br />OOP</div>
         </nav>
 
         {/* library */}
@@ -1979,6 +1606,11 @@ export default function App() {
                       <div className="text-[9px] text-slate-500 truncate tabular-nums">{activeDoc.units} · {activeDoc.isLive ? 'DWG RÉEL' : 'démo locale'} · {entities.length} ent.</div>
                     </div>
                     <span className={`text-[8.5px] font-black px-1.5 py-0.5 rounded-full tabular-nums ${highlighted.size ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/35' : 'bg-slate-800 text-slate-400'}`}>{highlighted.size ? `${highlighted.size} sel.` : 'DWG'}</span>
+                    {isLiveMode && (
+                      <button onClick={() => void syncLiveDwg()} className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-cyan-300" title="Synchroniser le DWG actif depuis AutoCAD">
+                        <RefreshCw size={11} />
+                      </button>
+                    )}
                     <button onClick={() => setCadExpanded(v => !v)} className="p-1 rounded hover:bg-slate-800 text-slate-400 hover:text-slate-100" title={cadExpanded ? 'Réduire' : 'Agrandir'}>
                       {cadExpanded ? <Minimize2 size={11} /> : <Maximize2 size={11} />}
                     </button>
@@ -2035,14 +1667,14 @@ export default function App() {
               )}
             </div>
           ) : mode === 'bridge' ? null
-            : mode === 'selection' ? <SelectionStudio entities={entities} log={log} onApply={(h, m) => { setHighlighted(new Set(h)); setMode('workflow'); log(m, 'success'); }} />
-            : mode === 'layers' ? <LayerStudio layers={layers} setLayers={setLayers} entities={entities} log={log} />
-            : mode === 'blocks' ? <BlockStudio entities={entities} log={log} />
-            : mode === 'geometry' ? <GeometryStudio entities={entities} log={log} />
-            : mode === 'python' ? <PythonStudio entities={entities} settings={bridgeSettings} log={log} />
-            : mode === 'excel' ? <ExcelStudio entities={entities} settings={bridgeSettings} log={log} />
-            : mode === 'qaqc' ? <QaStudio entities={entities} setEntities={setEntities} log={log} />
-            : mode === 'batch' ? <BatchStudio log={log} />
+            : mode === 'selection' ? <SelectionStudio entities={entities} layers={layers} settings={bridgeSettings} connected={connected} onSyncLiveDwg={async () => { await syncLiveDwg(); }} log={log} onApply={(h, m) => { setHighlighted(new Set(h)); setMode('workflow'); log(m, 'success'); }} />
+            : mode === 'layers' ? <LayerStudio layers={layers} setLayers={setLayers} entities={entities} settings={bridgeSettings} connected={connected} simulation={simulation} onToggleSimulation={() => setSimulation(s => !s)} onRefreshLiveDwg={async () => { await syncLiveDwg({ silent: true }); }} onSelectLayerEntities={(h, m) => { setHighlighted(new Set(h)); setMode('workflow'); log(m, 'success'); }} log={log} />
+            : mode === 'blocks' ? <BlockStudio entities={entities} setEntities={setEntities} blocks={blocks} settings={bridgeSettings} connected={connected} simulation={simulation} onToggleSimulation={() => setSimulation(s => !s)} onRefreshLiveDwg={async () => { await syncLiveDwg({ silent: true }); }} onHighlightHandles={(h, m) => { setHighlighted(new Set(h)); setMode('workflow'); log(m, 'success'); }} log={log} />
+            : mode === 'geometry' ? <GeometryStudio entities={entities} settings={bridgeSettings} connected={connected} simulation={simulation} onToggleSimulation={() => setSimulation(s => !s)} onRefreshLiveDwg={async () => { await syncLiveDwg({ silent: true }); }} log={log} />
+            : mode === 'python' ? <PythonStudio entities={entities} settings={bridgeSettings} connected={connected} isDocLive={activeDoc.isLive} onRefreshLiveDwg={async () => { await syncLiveDwg(); }} log={log} />
+            : mode === 'excel' ? <ExcelStudio entities={entities} activeDocName={activeDoc.name} isDocLive={activeDoc.isLive} settings={bridgeSettings} connected={connected} onRefreshLiveDwg={async () => { await syncLiveDwg(); }} log={log} />
+            : mode === 'qaqc' ? <QaStudio entities={entities} setEntities={setEntities} layers={layers} settings={bridgeSettings} connected={connected} simulation={simulation} onToggleSimulation={() => setSimulation(s => !s)} onRefreshLiveDwg={async () => { await syncLiveDwg({ silent: true }); }} onHighlightHandles={(h, m) => { setHighlighted(new Set(h)); setMode('workflow'); log(m, 'success'); }} log={log} />
+            : mode === 'batch' ? <BatchStudio settings={bridgeSettings} connected={connected} simulation={simulation} onToggleSimulation={() => setSimulation(s => !s)} log={log} />
             : <ArchStudio log={log} />}
 
           {(bridgeMounted || mode === 'bridge') && (
@@ -2337,7 +1969,7 @@ export default function App() {
           <span className="w-2 h-2 rounded-full" style={{ background: theme.swatches[2] }} />
           {theme.name}
         </button>
-        <span className="hidden lg:inline">Contrat v1.2 · KJL Studio 2.9.1</span>
+        <span className="hidden lg:inline">Contrat v1.3 · KJL Studio 3.0.0</span>
       </footer>
 
       {/* ---------- CONNECTOR MODAL ---------- */}
@@ -2351,7 +1983,7 @@ export default function App() {
             </div>
             <div className="p-4 space-y-2.5">
               <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[#070d19] border border-slate-800 text-xs font-bold">
-                <button onClick={() => { setBridgeSettings(s => ({ ...s, runMode: 'simulation' })); log('Transport : Démo locale (données d’exemple).', 'info'); }} className={`py-1.5 rounded-md ${!isLiveMode ? 'bg-amber-500/25 text-amber-200' : 'text-slate-400 hover:text-slate-200'}`}>
+                <button onClick={() => { setBridgeSettings(s => ({ ...s, runMode: 'simulation' })); restoreDemoDwg(); log('Transport : Démo locale (données d’exemple restaurées).', 'info'); }} className={`py-1.5 rounded-md ${!isLiveMode ? 'bg-amber-500/25 text-amber-200' : 'text-slate-400 hover:text-slate-200'}`}>
                   Démo hors-ligne
                 </button>
                 <button onClick={() => { setBridgeSettings(s => ({ ...s, runMode: 'live' })); log(`Transport : Bridge RÉEL HTTP 127.0.0.1:${bridgeSettings.port} (zéro fallback mock).`, 'node'); }} className={`py-1.5 rounded-md ${isLiveMode ? 'bg-emerald-500/25 text-emerald-200' : 'text-slate-400 hover:text-slate-200'}`}>

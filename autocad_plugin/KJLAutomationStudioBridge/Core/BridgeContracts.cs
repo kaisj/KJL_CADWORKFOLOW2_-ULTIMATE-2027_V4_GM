@@ -51,7 +51,7 @@ namespace KJL.AutomationStudio.Bridge.Core
         public bool AutoStart { get; set; } = true;
         public bool RequireToken { get; set; } = true;
         public string AuthToken { get; set; } = "";
-        public string[] AllowedOrigins { get; set; } = new[] { "http://localhost:5173", "http://127.0.0.1:5173" };
+        public string[] AllowedOrigins { get; set; } = new[] { "http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:5173", "http://127.0.0.1:5173" };
         public int RequestTimeoutMs { get; set; } = 15000;
         public int MaxPayloadBytes { get; set; } = 10 * 1024 * 1024;
 

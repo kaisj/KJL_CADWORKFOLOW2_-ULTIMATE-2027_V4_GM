@@ -154,6 +154,26 @@ namespace KJL.AutomationStudio.Bridge
             }
         }
 
+        public bool ReloadAndRestartSafe()
+        {
+            lock (SyncRoot)
+            {
+                StopServerSafe();
+                Config = BridgeConfig.LoadNearAssembly();
+                BridgeRuntimeInfo.AppId = Config.AppId;
+                BridgeRuntimeInfo.ServiceName = Config.BundleName;
+                BridgeRuntimeInfo.BundleName = Config.BundleName;
+                BridgeRuntimeInfo.ProductCode = Config.ProductCode;
+                BridgeRuntimeInfo.CommandPrefix = Config.CommandPrefix;
+                BridgeRuntimeInfo.AuthHeader = Config.AuthHeader;
+                if (Dispatcher != null && CadService != null)
+                {
+                    Server = new LoopbackHttpServer(Config, Dispatcher, CadService);
+                }
+                return StartServerSafe();
+            }
+        }
+
         public static void WriteLine(string message)
         {
             try

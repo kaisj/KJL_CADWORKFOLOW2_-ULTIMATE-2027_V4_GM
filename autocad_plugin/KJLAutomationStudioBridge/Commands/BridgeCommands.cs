@@ -42,10 +42,9 @@ namespace KJL.AutomationStudio.Bridge.Commands
         {
             var plugin = BridgePlugin.Instance;
             if (plugin == null) return;
-            plugin.StopServerSafe();
-            if (plugin.StartServerSafe())
+            if (plugin.ReloadAndRestartSafe())
             {
-                BridgePlugin.WriteLine("[KJL-AUTOSTUDIO] Serveur redemarre sur http://127.0.0.1:" + plugin.Server.BoundPort);
+                BridgePlugin.WriteLine("[KJL-AUTOSTUDIO] Configuration rechargee et serveur redemarre sur http://127.0.0.1:" + plugin.Server.BoundPort);
             }
         }
 

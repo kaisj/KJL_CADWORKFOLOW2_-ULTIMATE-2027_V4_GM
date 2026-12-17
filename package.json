@@ -7,7 +7,7 @@
     "node": ">=20"
   },
   "scripts": {
-    "dev": "vite --host 0.0.0.0 --port 3000",
+    "dev": "node scripts/dev-orchestrator.mjs",
     "dev:orchestrator": "node scripts/dev-orchestrator.mjs",
     "dev:frontend": "vite --host 0.0.0.0 --port 3000",
     "dev:backend": "node scripts/dev-orchestrator.mjs --backend-only",

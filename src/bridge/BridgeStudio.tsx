@@ -299,11 +299,12 @@ export function BridgeStudio({
       setDeployedVersion(settings.appVersion);
       log(`Déploiement RÉEL réussi dans ${report.targetBundle || bundlePath}`, 'success');
     } else if (!res.ok) {
+      const detailTail = [stderr, stdout].map(s => s.split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(-2).join(' | ')).filter(Boolean)[0];
       const message = failedGateDetails.length
         ? `Pipeline refusé par ${failedGateDetails.length} gate(s) : ${failedGateDetails.join(' · ')}`
         : res.status === 0
           ? 'Backend Flask injoignable : vérifiez que npm run dev est lancé.'
-          : String(res.data.error || `Pipeline Live en échec (HTTP ${res.status}).`);
+          : String(res.data.error || detailTail || `Pipeline Live en échec (HTTP ${res.status}).`);
       log(message, 'error');
     } else {
       log('Vérification Live réussie (10/10 gates).', 'success');

@@ -108,6 +108,15 @@ class TestBridgeApiSecurity(unittest.TestCase):
         forbidden = self.client.options("/api/bridge/environment", headers={"Origin": "http://localhost.evil.example"})
         self.assertEqual(forbidden.status_code, 403)
 
+        with mock.patch.dict(os.environ, {"KJL_ALLOWED_ORIGINS": ""}, clear=False):
+            for default_origin in ("http://localhost:3000", "http://127.0.0.1:3000"):
+                opt_3000 = self.client.options("/api/bridge/pipeline", headers={
+                    "Origin": default_origin,
+                    "Access-Control-Request-Headers": "content-type, x-kjl-studio-token",
+                })
+                self.assertEqual(opt_3000.status_code, 200)
+                self.assertEqual(opt_3000.headers.get("Access-Control-Allow-Origin"), default_origin)
+
     def test_proxy_refuse_autres_ports_et_routes(self):
         with mock.patch.object(bd.urllib.request, "urlopen") as urlopen:
             other_port = self.client.get("/api/bridge/proxy/health?port=5173", headers=self.auth_headers())
