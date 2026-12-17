@@ -179,6 +179,10 @@ try {
     const viteConfig = fs.readFileSync('vite.config.ts', 'utf8');
     assert.ok(viteConfig.includes('"**/obj/**"'), 'Vite doit ignorer les artefacts .NET obj');
     assert.ok(viteConfig.includes('"**/*.assets.cache"'), 'Vite doit ignorer les caches MSBuild verrouillés');
+    assert.ok(viteConfig.includes('allowedHosts: ["localhost", "127.0.0.1", ".e2b.app"]'), 'Vite doit restreindre les hosts autorisés');
+    assert.ok(!viteConfig.includes('allowedHosts: true'), 'Vite ne doit pas accepter tous les Host headers');
+    const packageJson = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+    assert.equal(packageJson.devDependencies.vite, '7.3.8', 'Vite doit rester sur la version corrigée');
   });
 
   await test('Inspecteur binaire PE32+ / CLR / SHA-256 réel', async () => {

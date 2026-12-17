@@ -12,9 +12,9 @@ const __dirname = path.dirname(__filename);
 export default defineConfig({
   plugins: [react(), tailwindcss(), viteSingleFile()],
   server: {
-    host: "0.0.0.0",
+    host: process.env.VITE_HOST || "127.0.0.1",
     port: 3000,
-    allowedHosts: true,
+    allowedHosts: ["localhost", "127.0.0.1", ".e2b.app"],
     watch: {
       // Les artefacts .NET sont supprimés/reconstruits pendant le pipeline et peuvent être verrouillés sous Windows.
       ignored: [

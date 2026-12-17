@@ -1732,7 +1732,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                 var piv = new PlotInfoValidator { MediaMatchingPolicy = MatchingPolicy.MatchEnabled };
                 piv.Validate(pi);
 
-                using (PlotEngine pe = PlotFactory.CreatePlotEngine(PreviewEngineFlags.Plot))
+                using (PlotEngine pe = PlotFactory.CreatePublishEngine())
                 {
                     pe.BeginPlot(null, null);
                     pe.BeginDocument(pi, doc.Name, null, 1, true, outPath);
