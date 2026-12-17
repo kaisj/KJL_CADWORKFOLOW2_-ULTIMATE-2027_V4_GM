@@ -39,7 +39,7 @@ const opt = (f, d) => {
 
 const FLASK_PORT = Number(opt('--flask-port', '') || process.env.FLASK_PORT || 5000);
 const VITE_PORT = Number(opt('--vite-port', '') || opt('--port', '') || process.env.VITE_PORT || 3000);
-const VITE_HOST = opt('--host', '') || process.env.VITE_HOST || '0.0.0.0';
+const VITE_HOST = opt('--host', '') || process.env.VITE_HOST || '127.0.0.1';
 const BACKEND_ONLY = flag('--backend-only');
 const FRONTEND_ONLY = flag('--frontend-only') || process.env.KJL_FRONTEND_ONLY === '1';
 const EXIT_ON_READY = flag('--exit-on-ready');

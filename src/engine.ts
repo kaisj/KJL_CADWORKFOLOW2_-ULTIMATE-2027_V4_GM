@@ -525,6 +525,15 @@ async function tryExecuteLive(
   return null;
 }
 
+/** Vrai pour les nœuds de calcul local légitime, même en mode Bridge Réel. */
+function isPureCoreNode(node: WNode): boolean {
+  const def = nodeDef(node.defId);
+  const id = def.id;
+  return def.engine === 'Core' || def.cat === 'reader' || def.cat === 'geometry' || def.cat === 'excel'
+    || id === 'file.quantity' || id === 'layer.groupBy' || id === 'block.groupBy'
+    || id === 'block.attributes' || id === 'block.count' || id === 'aux.overkill' || id === 'aux.flatten';
+}
+
 function executeCoreLocal(
   node: WNode,
   inp: Record<string, unknown>,
@@ -569,7 +578,7 @@ function executeCoreLocal(
 
   const firstEntInput = (): CadEnt[] => rawFirst;
   const out: Record<string, unknown> = {};
-  const isPureCore = def.engine === 'Core' || def.cat === 'reader' || def.cat === 'geometry' || def.cat === 'excel' || id === 'file.quantity' || id === 'layer.groupBy' || id === 'block.groupBy' || id === 'block.attributes' || id === 'block.count' || id === 'aux.overkill' || id === 'aux.flatten';
+  const isPureCore = isPureCoreNode(node);
 
   const applyRegexOpt = (list: CadEnt[]) => {
     if (!bOpts.regex) return list;
@@ -1037,6 +1046,16 @@ export async function executeNodeAsync(
       let firstEnts: CadEnt[] = [];
       for (const k of Object.keys(inp)) { const l = asEnts(inp[k]); if (l.length) { firstEnts = l; break; } }
       const live = await tryExecuteLive(node, inp, firstEnts, bricks, ctx);
+      if (!live) {
+        if (!isPureCoreNode(node)) {
+          throw new Error(`Mode Bridge Réel : le nœud ${def.code} n’est pas pris en charge par le bridge. Repli démo interdit.`);
+        }
+        const core = executeCoreLocal(node, inp, ctx, bricks);
+        return {
+          outputs: core.outputs, inputs: inp, brickTraces: core.traces, hasWarning: core.hasWarning,
+          execSource: 'local-core', lastPrompt, highlightHandles: core.highlightHandles, zoomRequested: core.zoomRequested,
+        };
+      }
       if (live) {
         let outputs = live.outputs;
         const traces: BrickTrace[] = live.traces ? [...live.traces] : [...optionTraces(bricks)];
