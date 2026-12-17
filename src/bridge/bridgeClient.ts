@@ -126,7 +126,37 @@ export const BRIDGE_ENDPOINTS: BridgeEndpointSpec[] = [
     desc: 'Exporte la base courante en DXF via Database.DxfOut.',
     sampleBody: JSON.stringify({ outputPath: 'C:\\Exports\\PLAN_R+2.dxf', simulation: true }, null, 2),
   },
+  {
+    id: 'sessionFocus', method: 'POST', path: '/api/v1/session/focus', label: 'Activer fenêtre AutoCAD',
+    desc: 'Met au premier plan la session AutoCAD ciblée.', sampleBody: '{}',
+  },
 ];
+
+export const BRIDGE_PORT_SPAN = 16;
+
+export interface LiveOpenDoc {
+  name: string;
+  path: string;
+  identity: string;
+  isReadOnly: boolean;
+  isActive: boolean;
+}
+
+export interface LiveCadSession {
+  port: number;
+  pid: number;
+  appId: string;
+  service: string;
+  version: string;
+  target: string;
+  year: number | null;
+  isForeground: boolean;
+  lastActivityUtcMs: number;
+  authFailed: boolean;
+  activeDocument: string | null;
+  activeIdentity: string;
+  documents: LiveOpenDoc[];
+}
 
 export interface BridgeCallResult {
   ok: boolean;
@@ -485,6 +515,176 @@ export async function callStudioBridge<T extends Record<string, unknown> = Recor
   };
 }
 
+export function extractAcadYearFromTarget(target: string): number | null {
+  const m = /\b(201[5-9]|202[0-7])\b/.exec(target || '');
+  return m ? Number(m[1]) : null;
+}
+
+async function probeDirectSessionPort(
+  settings: BridgeSettings,
+  port: number,
+  timeoutMs: number,
+): Promise<{ session?: LiveCadSession; conflict?: { port: number; service: string; appId: string } }> {
+  const scoped: BridgeSettings = { ...settings, port };
+  const h = await callLiveEndpoint(scoped, 'GET', '/health', undefined, false, '', timeoutMs);
+  if (!h.ok || !h.data || typeof h.data !== 'object') return {};
+  const hd = h.data as Record<string, unknown>;
+  if (hd.ok !== true || hd.simulated === true) return {};
+
+  const gotService = typeof hd.service === 'string' ? hd.service : '';
+  const gotAppId = typeof hd.appId === 'string' ? hd.appId : '';
+  if ((gotService && settings.bundleName && gotService !== settings.bundleName) ||
+      (gotAppId && settings.appId && gotAppId !== settings.appId)) {
+    return { conflict: { port, service: gotService, appId: gotAppId } };
+  }
+
+  const target = String(hd.target || '');
+  const session: LiveCadSession = {
+    port: Number(hd.port || port),
+    pid: Number(hd.pid || 0),
+    appId: gotAppId || settings.appId,
+    service: gotService || settings.bundleName,
+    version: String(hd.version || ''),
+    target,
+    year: extractAcadYearFromTarget(target),
+    isForeground: Boolean(hd.isForeground),
+    lastActivityUtcMs: Number(hd.lastActivityUtcMs || 0),
+    authFailed: false,
+    activeDocument: null,
+    activeIdentity: '',
+    documents: [],
+  };
+
+  const dRes = await callLiveEndpoint(scoped, 'GET', '/api/v1/documents', undefined, false, undefined, Math.max(timeoutMs, 1500));
+  if (dRes.status === 401) {
+    session.authFailed = true;
+    return { session };
+  }
+  if (dRes.ok && dRes.data && typeof dRes.data === 'object') {
+    const dd = dRes.data as Record<string, unknown>;
+    if (dd.simulated !== true) {
+      const rawDocs = Array.isArray(dd.documents) ? (dd.documents as Record<string, unknown>[]) : [];
+      const docs: LiveOpenDoc[] = rawDocs.map(item => ({
+        name: String(item.name || ''),
+        path: String(item.path || ''),
+        identity: String(item.identity || ''),
+        isReadOnly: Boolean(item.isReadOnly),
+        isActive: Boolean(item.isActive),
+      }));
+      const activeEntry = docs.find(d => d.isActive);
+      session.documents = docs;
+      session.activeDocument = (typeof dd.activeDocument === 'string' && dd.activeDocument)
+        ? dd.activeDocument
+        : (activeEntry?.name || null);
+      session.activeIdentity = (typeof dd.activeIdentity === 'string' && dd.activeIdentity)
+        ? dd.activeIdentity
+        : (activeEntry?.identity || '');
+      if (typeof dd.isForeground === 'boolean') session.isForeground = dd.isForeground;
+      if (Number(dd.lastActivityUtcMs || 0) > 0) session.lastActivityUtcMs = Number(dd.lastActivityUtcMs);
+    }
+  }
+  return { session };
+}
+
+/**
+ * Découvre toutes les sessions AutoCAD actives hébergeant KJLAutomationStudioBridge
+ * sur la plage de ports loopback (basePort..basePort+15) en mode direct ou via Flask `/api/bridge/sessions`.
+ */
+export async function discoverLiveSessions(
+  settings: BridgeSettings,
+  viaFlask = Boolean(settings.viaFlask),
+  opts: { basePort?: number; ports?: number[]; timeoutMs?: number } = {},
+): Promise<{ ok: boolean; sessions: LiveCadSession[]; conflicts: { port: number; service: string; appId: string }[] }> {
+  const timeoutMs = opts.timeoutMs ?? 1200;
+  if (viaFlask) {
+    const qs = `expectedAppId=${encodeURIComponent(settings.appId)}&expectedService=${encodeURIComponent(settings.bundleName)}`;
+    const url = `http://127.0.0.1:${settings.flaskPort}/api/bridge/sessions?${qs}`;
+    const ctrl = new AbortController();
+    const timer = globalThis.setTimeout(() => ctrl.abort(), Math.max(timeoutMs, 2500));
+    try {
+      const headers: Record<string, string> = {};
+      if (settings.authToken) {
+        headers[DEFAULT_AUTH_HEADER] = settings.authToken;
+        if (settings.authHeader) headers[settings.authHeader] = settings.authToken;
+      }
+      const resp = await fetch(url, { method: 'GET', headers, signal: ctrl.signal, cache: 'no-store' });
+      if (resp.ok) {
+        const payload = await resp.json() as {
+          ok?: boolean; simulated?: boolean;
+          sessions?: LiveCadSession[];
+          conflicts?: { port: number; service: string; appId: string }[];
+        };
+        if (payload.ok && payload.simulated !== true && Array.isArray(payload.sessions)) {
+          return {
+            ok: true,
+            sessions: payload.sessions,
+            conflicts: Array.isArray(payload.conflicts) ? payload.conflicts : [],
+          };
+        }
+      }
+    } catch {
+      // Flask injoignable : on bascule sur la sonde directe des ports connus/actifs
+    } finally {
+      globalThis.clearTimeout(timer);
+    }
+  }
+
+  const basePort = opts.basePort ?? settings.port ?? 5280;
+  const ports = (opts.ports && opts.ports.length)
+    ? Array.from(new Set(opts.ports.filter(p => Number.isInteger(p) && p >= 1024 && p <= 65535)))
+    : Array.from({ length: BRIDGE_PORT_SPAN }, (_, i) => basePort + i).filter(p => p <= 65535);
+
+  const probes = await Promise.all(ports.map(p => probeDirectSessionPort(settings, p, timeoutMs)));
+  const sessions: LiveCadSession[] = [];
+  const conflicts: { port: number; service: string; appId: string }[] = [];
+  for (const res of probes) {
+    if (res.session) sessions.push(res.session);
+    if (res.conflict) conflicts.push(res.conflict);
+  }
+  sessions.sort((a, b) => {
+    if (a.isForeground !== b.isForeground) return a.isForeground ? -1 : 1;
+    if (b.lastActivityUtcMs !== a.lastActivityUtcMs) return b.lastActivityUtcMs - a.lastActivityUtcMs;
+    return a.port - b.port;
+  });
+  return { ok: true, sessions, conflicts };
+}
+
+/** Bascule en temps réel vers une session AutoCAD (port) et/ou un document DWG ouvert dans cette session. */
+export async function switchLiveSessionDocument(
+  settings: BridgeSettings,
+  targetPort: number,
+  doc?: { name?: string; path?: string; identity?: string },
+  viaFlask = Boolean(settings.viaFlask),
+): Promise<{ ok: boolean; error?: string; switchedDoc?: string; focused?: boolean }> {
+  const scoped: BridgeSettings = { ...settings, port: targetPort, viaFlask };
+  if (doc && (doc.identity || doc.path || doc.name)) {
+    const res = await callStudioBridge<{ document?: { name?: string }; focused?: boolean }>(
+      scoped,
+      'POST',
+      '/api/v1/document/switch',
+      {
+        ...(doc.identity ? { identity: doc.identity } : {}),
+        ...(doc.path ? { path: doc.path } : {}),
+        ...(doc.name ? { name: doc.name } : {}),
+        simulation: false,
+        focusWindow: true,
+      },
+      8000,
+    );
+    if (!res.ok) return { ok: false, error: res.error };
+    return { ok: true, switchedDoc: res.data.document?.name || doc.name, focused: Boolean(res.data.focused) };
+  }
+  const focusRes = await callStudioBridge<{ activeDocument?: string; focused?: boolean }>(
+    scoped,
+    'POST',
+    '/api/v1/session/focus',
+    {},
+    5000,
+  );
+  if (!focusRes.ok) return { ok: false, error: focusRes.error };
+  return { ok: true, switchedDoc: focusRes.data.activeDocument || undefined, focused: Boolean(focusRes.data.focused) };
+}
+
 /**
  * Apercu hors-ligne de contrat UNIQUEMENT (clairement marque simulated: true / source: 'offline-demo').
  * N'est JAMAIS appele par la suite de verification reelle ni par le mode Live du workflow.
@@ -583,6 +783,9 @@ export function simulateBridgeCall(
     case '/api/v1/document/switch':
     case '/api/v1/document/open':
       data = { ok: true, simulated: true, simulation: true, document: { name: String(req.name || DOCUMENT.name), path: String(req.path || DOCUMENT.path), identity: 'DEMO-9F3C' }, elapsedMs };
+      break;
+    case '/api/v1/session/focus':
+      data = { ok: true, simulated: true, focused: false, activeDocument: DOCUMENT.name, elapsedMs };
       break;
     case '/api/v1/selection/interactive':
     case '/api/v1/selection/previous':

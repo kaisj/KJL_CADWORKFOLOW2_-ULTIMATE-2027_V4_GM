@@ -22,6 +22,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from flask import Blueprint, Flask, Response, jsonify, request
@@ -62,6 +63,7 @@ DEFAULT_PRODUCT_CODE = "{0BA4B1BA-2CCD-44DE-80E8-77161DAF637E}"
 DEFAULT_UPGRADE_CODE = "{EDA3241E-EF22-4A2B-996F-1B42084C0171}"
 DEFAULT_APP_VERSION = "3.0.0"
 DEFAULT_BRIDGE_PORT = 5280
+BRIDGE_PORT_SPAN = 16
 API_AUTH_HEADER = DEFAULT_AUTH_HEADER
 DEFAULT_ALLOWED_ORIGINS = (
     "http://localhost:3000",
@@ -79,7 +81,7 @@ PROXY_ROUTES = {
         "/api/v1/documents", "/api/v1/layers", "/api/v1/blocks",
     },
     "POST": {
-        "/api/v1/selftest",
+        "/api/v1/selftest", "/api/v1/session/focus",
         "/api/v1/document/switch", "/api/v1/document/open",
         "/api/v1/document/export-pdf", "/api/v1/document/export-dxf",
         "/api/v1/layers", "/api/v1/layers/state", "/api/v1/layers/audit",
@@ -92,6 +94,15 @@ PROXY_ROUTES = {
         "/api/v1/pipeline/execute",
     },
 }
+
+
+def _is_allowed_bridge_port(port: int, bridge_port: int) -> bool:
+    return bridge_port <= port < min(65536, bridge_port + BRIDGE_PORT_SPAN)
+
+
+def _extract_acad_year(target: str) -> int | None:
+    match = re.search(r"\b(201[5-9]|202[0-7])\b", target or "")
+    return int(match.group(1)) if match else None
 
 
 def _is_local_origin(value: str) -> bool:
@@ -532,6 +543,136 @@ def _read_proxy_json(resp, path: str) -> bytes:
     return raw
 
 
+def _probe_session_port(
+    port: int,
+    expected_app_id: str,
+    expected_service: str,
+    forwarded_headers: dict[str, str],
+) -> tuple[dict | None, dict | None]:
+    health_url = f"http://127.0.0.1:{port}/health"
+    req_health = urllib.request.Request(health_url, method="GET")
+    try:
+        with urllib.request.urlopen(req_health, timeout=0.45) as resp:
+            ctype = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                return None, None
+            raw = resp.read(MAX_PROXY_RESPONSE_BYTES + 1)
+            if len(raw) > MAX_PROXY_RESPONSE_BYTES:
+                return None, None
+            hd = json.loads(raw.decode("utf-8"))
+            if not isinstance(hd, dict) or hd.get("simulated") is True:
+                return None, None
+    except Exception:  # noqa: BLE001
+        return None, None
+
+    got_app_id = str(hd.get("appId") or "")
+    got_service = str(hd.get("service") or "")
+    if got_app_id != expected_app_id or got_service != expected_service:
+        return None, {"port": port, "appId": got_app_id, "service": got_service}
+
+    target = str(hd.get("target") or "")
+    session = {
+        "port": int(hd.get("port") or port),
+        "pid": int(hd.get("pid") or 0),
+        "appId": got_app_id,
+        "service": got_service,
+        "version": str(hd.get("version") or ""),
+        "target": target,
+        "year": _extract_acad_year(target),
+        "isForeground": bool(hd.get("isForeground")),
+        "lastActivityUtcMs": int(hd.get("lastActivityUtcMs") or 0),
+        "authFailed": False,
+        "activeDocument": None,
+        "activeIdentity": "",
+        "documents": [],
+    }
+
+    docs_req = urllib.request.Request(
+        f"http://127.0.0.1:{port}/api/v1/documents",
+        headers=forwarded_headers,
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(docs_req, timeout=0.75) as dresp:
+            if dresp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() == "application/json":
+                draw = dresp.read(MAX_PROXY_RESPONSE_BYTES + 1)
+                if len(draw) <= MAX_PROXY_RESPONSE_BYTES:
+                    dd = json.loads(draw.decode("utf-8"))
+                    if isinstance(dd, dict) and dd.get("simulated") is not True:
+                        raw_docs = dd.get("documents") if isinstance(dd.get("documents"), list) else []
+                        docs = []
+                        active_doc = str(dd.get("activeDocument") or "") or None
+                        active_identity = str(dd.get("activeIdentity") or "")
+                        for item in raw_docs:
+                            if not isinstance(item, dict):
+                                continue
+                            is_active = bool(item.get("isActive"))
+                            name = str(item.get("name") or "")
+                            ident = str(item.get("identity") or "")
+                            if is_active and not active_doc and name:
+                                active_doc = name
+                            if is_active and not active_identity and ident:
+                                active_identity = ident
+                            docs.append({
+                                "name": name,
+                                "path": str(item.get("path") or ""),
+                                "identity": ident,
+                                "isReadOnly": bool(item.get("isReadOnly")),
+                                "isActive": is_active,
+                            })
+                        session["documents"] = docs
+                        session["activeDocument"] = active_doc
+                        session["activeIdentity"] = active_identity
+                        if "isForeground" in dd:
+                            session["isForeground"] = bool(dd["isForeground"])
+                        if dd.get("lastActivityUtcMs"):
+                            session["lastActivityUtcMs"] = int(dd["lastActivityUtcMs"])
+    except urllib.error.HTTPError as err:
+        if err.code == 401:
+            session["authFailed"] = True
+    except Exception:  # noqa: BLE001
+        pass
+
+    return session, None
+
+
+@bridge_bp.get("/sessions")
+def discover_bridge_sessions():
+    try:
+        bridge_port = int(_get_runtime_cfg("port", "KJL_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT)))
+    except ValueError:
+        return jsonify({"ok": False, "error": "Port bridge invalide"}), 400
+    expected_app_id = request.args.get("expectedAppId", _get_runtime_cfg("app_id", "KJL_APP_ID", DEFAULT_APP_ID))
+    expected_service = request.args.get("expectedService", _get_runtime_cfg("bundle_name", "KJL_BUNDLE_NAME", DEFAULT_BUNDLE_NAME))
+    forwarded_headers = {"Content-Type": "application/json"}
+    for hdr_name, hdr_val in request.headers.items():
+        if re.match(r"^X-KJL-[A-Za-z0-9-]{2,40}$", hdr_name, re.IGNORECASE) and hdr_name.lower() != "x-kjl-token":
+            forwarded_headers[hdr_name] = hdr_val
+
+    ports = list(range(bridge_port, min(65536, bridge_port + BRIDGE_PORT_SPAN)))
+    sessions = []
+    conflicts = []
+    with ThreadPoolExecutor(max_workers=min(8, len(ports) or 1)) as pool:
+        for sess, conflict in pool.map(
+            lambda p: _probe_session_port(p, expected_app_id, expected_service, forwarded_headers),
+            ports,
+        ):
+            if sess is not None:
+                sessions.append(sess)
+            elif conflict is not None:
+                conflicts.append(conflict)
+
+    sessions.sort(key=lambda s: (not s["isForeground"], -s["lastActivityUtcMs"], s["port"]))
+    return jsonify({
+        "ok": True,
+        "simulated": False,
+        "basePort": bridge_port,
+        "portSpan": BRIDGE_PORT_SPAN,
+        "sessions": sessions,
+        "conflicts": conflicts,
+    })
+
+
 @bridge_bp.route("/proxy/<path:subpath>", methods=["GET", "POST"])
 def proxy_to_autocad(subpath: str):
     try:
@@ -539,8 +680,9 @@ def proxy_to_autocad(subpath: str):
         bridge_port = int(_get_runtime_cfg("port", "KJL_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT)))
     except ValueError:
         return jsonify({"ok": False, "error": "Port invalide"}), 400
-    if port != bridge_port:
-        return jsonify({"ok": False, "error": f"Proxy limité au port bridge configuré ({bridge_port})."}), 403
+    if not _is_allowed_bridge_port(port, bridge_port):
+        end_port = min(65535, bridge_port + BRIDGE_PORT_SPAN - 1)
+        return jsonify({"ok": False, "error": f"Proxy limité à la plage bridge configurée ({bridge_port}..{end_port})."}), 403
     path = ("/" + subpath.lstrip("/")).rstrip("/") or "/"
     if path not in PROXY_ROUTES.get(request.method or "", set()):
         return jsonify({"ok": False, "error": "Route bridge non autorisée.", "code": "PROXY_ROUTE_FORBIDDEN"}), 404

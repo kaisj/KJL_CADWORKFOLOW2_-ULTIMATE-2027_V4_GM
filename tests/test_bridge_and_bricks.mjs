@@ -36,7 +36,7 @@ const { NODE_CATALOG, INITIAL_ENTITIES, INITIAL_LAYERS } = await imp('catalog.js
 const { BRICK_CATALOG, makeBrick, applyBricksToEntities, compileBricksToBridgeOptions, compileBricksToPipelinePayload, formatAcadPrompt, getRecommendedBricks } = await imp('bricks.js');
 const { executeNodeAsync, topoSort } = await imp('engine.js');
 const { ACAD_RELEASES, DEFAULT_BRIDGE_SETTINGS, DEFAULT_APP_ID, DEFAULT_BUNDLE_NAME, DEFAULT_AUTH_HEADER, migrateLegacyBridgeSettings, resolveBuildUnits, generatePackageContentsXml, generateBridgeConfigJson, DEFAULT_COMMANDS } = await imp('bridge/acadMatrix.js');
-const { syncDocumentFromLiveBridge, callStudioBridge } = await imp('bridge/bridgeClient.js');
+const { discoverLiveSessions, switchLiveSessionDocument, syncDocumentFromLiveBridge, callStudioBridge } = await imp('bridge/bridgeClient.js');
 const { inspectPeBinary } = await imp('bridge/peInspector.js');
 const { runRealBridgeTestSuite } = await imp('bridge/realBridgeVerifier.js');
 const { analyzeSources, runVerificationGates, EMPTY_FAULTS, sha256Hex } = await imp('bridge/verifier.js');
@@ -500,6 +500,96 @@ try {
         else process.env[k] = v;
       }
       fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  await test('Découverte multi-sessions AutoCAD et bascule session + DWG sur ports consécutifs', async () => {
+    const startMultiSession = (targetStr, initialDocs, isFg) => new Promise((resolve, reject) => {
+      let docs = initialDocs.map(d => ({ ...d }));
+      let focused = isFg;
+      let lastActivity = isFg ? 2000 : 1000;
+      const srv = http.createServer((req, res) => {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        const p = u.pathname.replace(/\/+$/, '') || '/';
+        let raw = '';
+        req.on('data', c => { raw += c; });
+        req.on('end', () => {
+          const send = (code, obj) => {
+            const b = JSON.stringify(obj);
+            res.writeHead(code, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(b), Connection: 'close' });
+            res.end(b);
+          };
+          if (p !== '/health' && req.headers[DEFAULT_AUTH_HEADER.toLowerCase()] !== 'kjl_multi_secret_123') {
+            return send(401, { ok: false, error: { code: 'UNAUTHORIZED', message: 'bad token' } });
+          }
+          if (req.method === 'GET' && p === '/health') {
+            return send(200, {
+              ok: true, simulated: false, appId: DEFAULT_APP_ID, service: DEFAULT_BUNDLE_NAME,
+              version: '3.0.0', target: targetStr, host: '127.0.0.1', port: srv.address().port,
+              pid: srv.address().port, isForeground: focused, lastActivityUtcMs: lastActivity,
+            });
+          }
+          if (req.method === 'GET' && p === '/api/v1/documents') {
+            const active = docs.find(d => d.isActive) || docs[0];
+            return send(200, {
+              ok: true, simulated: false, pid: srv.address().port, target: targetStr,
+              isForeground: focused, lastActivityUtcMs: lastActivity,
+              activeDocument: active ? active.name : '', activeIdentity: active ? active.identity : '',
+              count: docs.length, names: docs.map(d => d.name), documents: docs,
+            });
+          }
+          if (req.method === 'POST' && p === '/api/v1/document/switch') {
+            const body = raw.trim() ? JSON.parse(raw) : {};
+            const target = docs.find(d => (body.identity && d.identity === body.identity) || (body.name && d.name === body.name));
+            if (!target) return send(400, { ok: false, error: { code: 'NOT_FOUND', message: 'doc absent' } });
+            docs = docs.map(d => ({ ...d, isActive: d.name === target.name }));
+            if (body.focusWindow) focused = true;
+            lastActivity = Date.now();
+            return send(200, { ok: true, simulated: false, switched: true, focused, document: target });
+          }
+          if (req.method === 'POST' && p === '/api/v1/session/focus') {
+            focused = true;
+            lastActivity = Date.now();
+            const active = docs.find(d => d.isActive);
+            return send(200, { ok: true, simulated: false, focused: true, activeDocument: active ? active.name : '' });
+          }
+          return send(404, { ok: false, error: { code: 'NOT_FOUND', message: p } });
+        });
+      });
+      srv.on('error', reject);
+      srv.listen(0, '127.0.0.1', () => resolve({
+        port: srv.address().port,
+        getActive: () => docs.find(d => d.isActive)?.name,
+        close: () => new Promise(r => srv.close(r)),
+      }));
+    });
+
+    const s2025 = await startMultiSession('R25.0 (2025 / net8.0-windows)', [
+      { name: 'PLAN_2025_A.dwg', path: 'C:\\CAD\\PLAN_2025_A.dwg', identity: '{2025-A}', isReadOnly: false, isActive: true },
+      { name: 'COUPES_2025.dwg', path: 'C:\\CAD\\COUPES_2025.dwg', identity: '{2025-B}', isReadOnly: true, isActive: false },
+    ], false);
+    const s2027 = await startMultiSession('R26.0 (2027 / net10.0-windows)', [
+      { name: 'PROJET_2027.dwg', path: 'C:\\CAD\\PROJET_2027.dwg', identity: '{2027-A}', isReadOnly: false, isActive: true },
+    ], true);
+
+    try {
+      const cfg = { ...DEFAULT_BRIDGE_SETTINGS, runMode: 'live', port: s2025.port, authToken: 'kjl_multi_secret_123' };
+      const disc = await discoverLiveSessions(cfg, false, { ports: [s2025.port, s2027.port], timeoutMs: 1200 });
+      assert.equal(disc.sessions.length, 2);
+      assert.equal(disc.sessions[0].year, 2027);
+      assert.equal(disc.sessions[1].year, 2025);
+      assert.equal(disc.sessions[1].documents.length, 2);
+
+      const swDoc = await switchLiveSessionDocument(cfg, s2025.port, { name: 'COUPES_2025.dwg', identity: '{2025-B}' }, false);
+      assert.equal(swDoc.ok, true);
+      assert.equal(swDoc.switchedDoc, 'COUPES_2025.dwg');
+      assert.equal(s2025.getActive(), 'COUPES_2025.dwg');
+
+      const focusOnly = await switchLiveSessionDocument(cfg, s2027.port, undefined, false);
+      assert.equal(focusOnly.ok, true);
+      assert.equal(focusOnly.focused, true);
+    } finally {
+      await Promise.all([s2025.close(), s2027.close()]);
     }
   });
 

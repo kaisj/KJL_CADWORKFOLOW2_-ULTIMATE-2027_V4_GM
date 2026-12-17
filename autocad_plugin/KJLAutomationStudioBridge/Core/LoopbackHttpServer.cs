@@ -49,9 +49,8 @@ namespace KJL.AutomationStudio.Bridge.Core
                 throw new InvalidOperationException("Bridge refuse de demarrer : AuthToken de 16 caracteres minimum requis quand RequireToken est actif.");
             _cts = new CancellationTokenSource();
             // Liaison stricte sur IPAddress.Loopback (127.0.0.1). Port 0 autorise uniquement pour tests ephemeres.
-            _listener = new TcpListener(IPAddress.Loopback, _config.Port);
-            _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, false);
-            _listener.Start(64);
+            // Si le port principal est deja occupe par une autre session AutoCAD, bascule automatiquement sur la plage 5280..5295.
+            _listener = StartListenerWithFallback(_config.Port, BridgeRuntimeInfo.PortRangeSpan);
             var ep = _listener.LocalEndpoint as IPEndPoint;
             _boundPort = ep != null ? ep.Port : _config.Port;
             BridgeRuntimeInfo.AuthHeader = !string.IsNullOrEmpty(_config.AuthHeader) ? _config.AuthHeader : BridgeRuntimeInfo.DefaultAuthHeader;
@@ -59,6 +58,44 @@ namespace KJL.AutomationStudio.Bridge.Core
 
             CancellationToken token = _cts.Token;
             Task.Run(() => AcceptLoopAsync(token));
+        }
+
+        private static TcpListener StartListenerWithFallback(int basePort, int span)
+        {
+            if (basePort == 0)
+            {
+                var ephemeral = new TcpListener(IPAddress.Loopback, 0);
+                ephemeral.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, false);
+                ephemeral.Start(64);
+                return ephemeral;
+            }
+            int maxAttempts = Math.Max(1, span);
+            SocketException lastEx = null;
+            for (int offset = 0; offset < maxAttempts; offset++)
+            {
+                int candidate = basePort + offset;
+                if (candidate > 65535) break;
+                var candidateListener = new TcpListener(IPAddress.Loopback, candidate);
+                try
+                {
+                    candidateListener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, false);
+                    candidateListener.Start(64);
+                    return candidateListener;
+                }
+                catch (SocketException ex)
+                {
+                    lastEx = ex;
+                    try { candidateListener.Stop(); } catch { }
+                    if (ex.SocketErrorCode != SocketError.AddressAlreadyInUse && ex.SocketErrorCode != SocketError.AccessDenied)
+                    {
+                        throw;
+                    }
+                }
+            }
+            int endPort = Math.Min(65535, basePort + maxAttempts - 1);
+            throw new InvalidOperationException(
+                "Aucun port loopback disponible dans la plage " + basePort + "-" + endPort +
+                (lastEx != null ? " (" + lastEx.SocketErrorCode + ")" : "."));
         }
 
         public void Stop()
@@ -259,6 +296,8 @@ namespace KJL.AutomationStudio.Bridge.Core
                     { "host", "127.0.0.1" },
                     { "port", BoundPort },
                     { "pid", Process.GetCurrentProcess().Id },
+                    { "isForeground", BridgeWindowHelper.IsCurrentProcessForeground() },
+                    { "lastActivityUtcMs", BridgeRuntimeInfo.LastActivityUtcMs },
                     { "mainThreadId", _dispatcher.MainThreadId },
                     { "pendingQueue", _dispatcher.PendingCount },
                     { "totalRequests", TotalRequests },
@@ -304,6 +343,7 @@ namespace KJL.AutomationStudio.Bridge.Core
                     { "endpoints", new[] {
                         "GET /health", "GET /api/v1/ping", "GET /api/v1/capabilities", "POST /api/v1/selftest",
                         "GET /api/v1/document/active", "GET /api/v1/documents", "POST /api/v1/document/switch", "POST /api/v1/document/open",
+                        "POST /api/v1/session/focus",
                         "POST /api/v1/document/export-pdf", "POST /api/v1/document/export-dxf",
                         "GET /api/v1/layers", "POST /api/v1/layers", "POST /api/v1/layers/state", "POST /api/v1/layers/audit",
                         "GET /api/v1/blocks", "POST /api/v1/blocks/replace",
@@ -327,6 +367,8 @@ namespace KJL.AutomationStudio.Bridge.Core
 
             if (m == "POST" && path == "/api/v1/selftest")
                 return await _dispatcher.InvokeAsync(() => _cad.RunSelfTest(), timeout).ConfigureAwait(false);
+            if (m == "POST" && path == "/api/v1/session/focus")
+                return await _dispatcher.InvokeAsync(() => _cad.FocusSession(req), timeout).ConfigureAwait(false);
             if (m == "GET" && path == "/api/v1/document/active")
                 return await _dispatcher.InvokeAsync(() => _cad.GetActiveDocument(), timeout).ConfigureAwait(false);
             if (m == "GET" && path == "/api/v1/documents")

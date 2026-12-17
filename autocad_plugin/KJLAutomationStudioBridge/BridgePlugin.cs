@@ -19,6 +19,7 @@ namespace KJL.AutomationStudio.Bridge
     public sealed class BridgePlugin : IExtensionApplication
     {
         private static readonly object SyncRoot = new object();
+        private bool _docEventsHooked;
         public static BridgePlugin Instance { get; private set; }
 
         public BridgeConfig Config { get; private set; }
@@ -106,6 +107,16 @@ namespace KJL.AutomationStudio.Bridge
                     StartServerSafe();
                 }
 
+                try
+                {
+                    AcadApp.DocumentManager.DocumentActivated += OnDocumentCollectionChanged;
+                    AcadApp.DocumentManager.DocumentCreated += OnDocumentCollectionChanged;
+                    AcadApp.DocumentManager.DocumentDestroyed += OnDocumentDestroyed;
+                    _docEventsHooked = true;
+                }
+                catch { }
+                BridgeRuntimeInfo.TouchActivity();
+
                 WriteLine(string.Format(
                     "[KJL-AUTOSTUDIO] {0} v{1} (id={2}, contrat {3}) — {4} — {5}",
                     Config.BundleName,
@@ -121,10 +132,31 @@ namespace KJL.AutomationStudio.Bridge
         {
             lock (SyncRoot)
             {
+                if (_docEventsHooked)
+                {
+                    try
+                    {
+                        AcadApp.DocumentManager.DocumentActivated -= OnDocumentCollectionChanged;
+                        AcadApp.DocumentManager.DocumentCreated -= OnDocumentCollectionChanged;
+                        AcadApp.DocumentManager.DocumentDestroyed -= OnDocumentDestroyed;
+                    }
+                    catch { }
+                    _docEventsHooked = false;
+                }
                 try { if (Server != null) Server.Stop(); } catch { }
                 try { if (Dispatcher != null) Dispatcher.Detach(); } catch { }
                 Instance = null;
             }
+        }
+
+        private static void OnDocumentCollectionChanged(object sender, Autodesk.AutoCAD.ApplicationServices.DocumentCollectionEventArgs e)
+        {
+            BridgeRuntimeInfo.TouchActivity();
+        }
+
+        private static void OnDocumentDestroyed(object sender, Autodesk.AutoCAD.ApplicationServices.DocumentDestroyedEventArgs e)
+        {
+            BridgeRuntimeInfo.TouchActivity();
         }
 
         public bool StartServerSafe()

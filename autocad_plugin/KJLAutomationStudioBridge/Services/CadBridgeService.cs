@@ -1164,13 +1164,24 @@ namespace KJL.AutomationStudio.Bridge.Services
             }
             return new Dictionary<string, object>
             {
-                { "ok", true }, { "simulated", false }, { "count", docs.Count }, { "names", names }, { "documents", docs }
+                { "ok", true },
+                { "simulated", false },
+                { "pid", Process.GetCurrentProcess().Id },
+                { "target", BridgeRuntimeInfo.TargetSeries },
+                { "isForeground", BridgeWindowHelper.IsCurrentProcessForeground() },
+                { "lastActivityUtcMs", BridgeRuntimeInfo.LastActivityUtcMs },
+                { "activeDocument", active != null ? Path.GetFileName(active.Name) : "" },
+                { "activeIdentity", active != null && active.Database != null ? active.Database.FingerprintGuid : "" },
+                { "count", docs.Count },
+                { "names", names },
+                { "documents", docs }
             };
         }
 
         public Dictionary<string, object> SwitchDocument(Dictionary<string, object> req)
         {
             bool simulation = GetBool(req, "simulation", true);
+            bool focusWindow = GetBool(req, "focusWindow", !simulation);
             string targetIdentity = GetString(req, "identity", "").Trim();
             string targetPath = GetString(req, "path", "").Trim();
             string targetName = GetString(req, "name", "").Trim();
@@ -1203,17 +1214,52 @@ namespace KJL.AutomationStudio.Bridge.Services
                 }
             }
             if (found == null) throw new ArgumentException("Document ouvert introuvable dans la session AutoCAD.");
-            if (!simulation) AcadApp.DocumentManager.MdiActiveDocument = found;
+            bool focused = false;
+            if (!simulation)
+            {
+                AcadApp.DocumentManager.MdiActiveDocument = found;
+                BridgeRuntimeInfo.TouchActivity();
+                if (focusWindow) focused = FocusAutocadMainWindow();
+            }
 
             return new Dictionary<string, object>
             {
-                { "ok", true }, { "simulated", false }, { "simulation", simulation }, { "switched", !simulation },
+                { "ok", true }, { "simulated", false }, { "simulation", simulation }, { "switched", !simulation }, { "focused", focused },
                 { "document", new Dictionary<string, object> {
                     { "name", Path.GetFileName(found.Name) },
                     { "path", found.Name },
                     { "identity", found.Database != null ? found.Database.FingerprintGuid : "" }
                 }}
             };
+        }
+
+        public Dictionary<string, object> FocusSession(Dictionary<string, object> req)
+        {
+            bool focused = FocusAutocadMainWindow();
+            BridgeRuntimeInfo.TouchActivity();
+            Document active = AcadApp.DocumentManager.MdiActiveDocument;
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "simulated", false },
+                { "focused", focused },
+                { "pid", Process.GetCurrentProcess().Id },
+                { "target", BridgeRuntimeInfo.TargetSeries },
+                { "activeDocument", active != null ? Path.GetFileName(active.Name) : "" },
+                { "activeIdentity", active != null && active.Database != null ? active.Database.FingerprintGuid : "" },
+                { "lastActivityUtcMs", BridgeRuntimeInfo.LastActivityUtcMs }
+            };
+        }
+
+        private static bool FocusAutocadMainWindow()
+        {
+            IntPtr handle = IntPtr.Zero;
+            try
+            {
+                if (AcadApp.MainWindow != null) handle = AcadApp.MainWindow.Handle;
+            }
+            catch { }
+            return BridgeWindowHelper.FocusMainWindow(handle);
         }
 
         public Dictionary<string, object> OpenDocument(Dictionary<string, object> req)

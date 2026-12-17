@@ -69,6 +69,7 @@ namespace KJL.AutomationStudio.Bridge.Tests
             public Dictionary<string, object> ProcessBatchDwgs(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "count", 0 }, { "rows", new object[0] } }; }
             public Dictionary<string, object> ExportPdf(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "path", "probe.pdf" } }; }
             public Dictionary<string, object> ExportDxf(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "path", "probe.dxf" } }; }
+            public Dictionary<string, object> FocusSession(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "focused", true } }; }
         }
 
         private static int Main(string[] args)
@@ -248,6 +249,33 @@ namespace KJL.AutomationStudio.Bridge.Tests
                 var probe = new TcpListener(IPAddress.Loopback, port);
                 probe.Start();
                 probe.Stop();
+            });
+
+            run("TCP_MultiInstance_Fallback_Port", () =>
+            {
+                var probePort = new TcpListener(IPAddress.Loopback, 0);
+                probePort.Start();
+                int basePort = ((IPEndPoint)probePort.LocalEndpoint).Port;
+                probePort.Stop();
+
+                var s1 = new LoopbackHttpServer(new BridgeConfig { Port = basePort, RequireToken = true, AuthToken = "secret_kjl_12345" }, disp, new ProbeCadService());
+                var s2 = new LoopbackHttpServer(new BridgeConfig { Port = basePort, RequireToken = true, AuthToken = "secret_kjl_12345" }, disp, new ProbeCadService());
+                try
+                {
+                    s1.Start();
+                    s2.Start();
+                    Assert(s1.BoundPort == basePort, "Premier serveur attendu sur " + basePort + ", obtenu " + s1.BoundPort);
+                    Assert(s2.BoundPort > basePort && s2.BoundPort < basePort + BridgeRuntimeInfo.PortRangeSpan, "Second serveur attendu sur port repli, obtenu " + s2.BoundPort);
+                    var h2 = RawHttp(s2.BoundPort, "GET", "/health", null, null);
+                    Assert(h2.Item1 == 200, "Health second serveur HTTP " + h2.Item1);
+                    var d2 = BridgeJson.ParseObject(h2.Item3);
+                    Assert(Convert.ToInt32(d2["port"]) == s2.BoundPort, "Port health != BoundPort");
+                }
+                finally
+                {
+                    s2.Stop();
+                    s1.Stop();
+                }
             });
 
             var summary = new Dictionary<string, object>

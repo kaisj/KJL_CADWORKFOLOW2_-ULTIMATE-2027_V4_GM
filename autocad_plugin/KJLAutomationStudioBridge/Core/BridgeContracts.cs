@@ -23,6 +23,10 @@ namespace KJL.AutomationStudio.Bridge.Core
         public const string DefaultCommandPrefix = "KJLASTUDIO_";
         public const string DefaultAuthHeader = "X-KJL-Studio-Token";
         public const int DefaultPort = 5280;
+        public const int PortRangeSpan = 16;
+
+        private static readonly DateTime UnixEpochUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        private static long _lastActivityUtcMs = CurrentUnixMs();
 
         public static string AppId = DefaultAppId;
         public static string ServiceName = DefaultServiceName;
@@ -34,6 +38,78 @@ namespace KJL.AutomationStudio.Bridge.Core
         public static string TargetSeries = "R25.1 (2026 / net8.0-windows)";
         public static DateTime StartedAtUtc = DateTime.UtcNow;
         public static bool IsRealAutoCadHost = false;
+
+        public static long CurrentUnixMs()
+        {
+            return (long)(DateTime.UtcNow - UnixEpochUtc).TotalMilliseconds;
+        }
+
+        public static long LastActivityUtcMs
+        {
+            get { return System.Threading.Interlocked.Read(ref _lastActivityUtcMs); }
+        }
+
+        public static void TouchActivity()
+        {
+            System.Threading.Interlocked.Exchange(ref _lastActivityUtcMs, CurrentUnixMs());
+        }
+    }
+
+    /// <summary>
+    /// Detection et mise au premier plan de la fenetre AutoCAD courante (loopback multi-sessions).
+    /// </summary>
+    public static class BridgeWindowHelper
+    {
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr GetForegroundWindow();
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        public static bool IsCurrentProcessForeground()
+        {
+            try
+            {
+                IntPtr fg = GetForegroundWindow();
+                if (fg == IntPtr.Zero) return false;
+                uint pid;
+                GetWindowThreadProcessId(fg, out pid);
+                return pid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        public static bool FocusMainWindow(IntPtr preferredHandle)
+        {
+            try
+            {
+                IntPtr hwnd = preferredHandle != IntPtr.Zero
+                    ? preferredHandle
+                    : System.Diagnostics.Process.GetCurrentProcess().MainWindowHandle;
+                if (hwnd == IntPtr.Zero) return false;
+                if (IsIconic(hwnd)) ShowWindow(hwnd, 9);
+                return SetForegroundWindow(hwnd);
+            }
+            catch
+            {
+                return false;
+            }
+        }
     }
 
     /// <summary>
@@ -166,5 +242,6 @@ namespace KJL.AutomationStudio.Bridge.Core
         Dictionary<string, object> ProcessBatchDwgs(Dictionary<string, object> req);
         Dictionary<string, object> ExportPdf(Dictionary<string, object> req);
         Dictionary<string, object> ExportDxf(Dictionary<string, object> req);
+        Dictionary<string, object> FocusSession(Dictionary<string, object> req);
     }
 }

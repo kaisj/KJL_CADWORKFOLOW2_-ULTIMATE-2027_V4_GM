@@ -26,8 +26,12 @@ import {
   PythonStudio, QaStudio, SelectionStudio, computeLocalQaIssues,
 } from './components/Studios';
 import { BridgeStudio } from './bridge/BridgeStudio';
-import { ACAD_RELEASES, BridgeSettings, migrateLegacyBridgeSettings, resolveEnvPluginsRoot } from './bridge/acadMatrix';
-import { LiveBlockRow, LiveDwgSnapshot, callLiveEndpoint, syncDocumentFromLiveBridge } from './bridge/bridgeClient';
+import { ACAD_RELEASES, BridgeSettings, DEFAULT_BRIDGE_PORT, migrateLegacyBridgeSettings, resolveEnvPluginsRoot } from './bridge/acadMatrix';
+import {
+  BRIDGE_PORT_SPAN, LiveBlockRow, LiveCadSession, LiveDwgSnapshot, LiveOpenDoc,
+  callLiveEndpoint, discoverLiveSessions, switchLiveSessionDocument, syncDocumentFromLiveBridge,
+} from './bridge/bridgeClient';
+import { CadSessionSwitcher } from './components/CadSessionSwitcher';
 import { workspacePrefs, DEFAULT_WORKSPACE_PREFS } from './design/WorkspacePrefs';
 import { edgeRouter } from './design/EdgeRouter';
 import { dialogService } from './design/DialogService';
@@ -347,6 +351,9 @@ export default function App() {
   const [brickDropTarget, setBrickDropTarget] = useState<string | null>(null);
   const [showNlp, setShowNlp] = useState(false);
   const [liveDocName, setLiveDocName] = useState<string | null>(null);
+  const [liveSessions, setLiveSessions] = useState<LiveCadSession[]>([]);
+  const [scanningSessions, setScanningSessions] = useState(false);
+  const [switchingSessionKey, setSwitchingSessionKey] = useState<string | null>(null);
   const [catOpen, setCatOpen] = useState<Record<string, boolean>>({ document: true, selection: true, pipeline: true, reader: true, geometry: true, core: true });
   const [favorites, setFavorites] = useState<Set<string>>(new Set(['pipe.chain', 'sel.advanced', 'cs.bridgeVerify', 'xl.export', 'qa.audit']));
   const [simulation, setSimulation] = useState(true);
@@ -366,6 +373,18 @@ export default function App() {
     } catch { /* fallback */ }
     return migrateLegacyBridgeSettings({});
   });
+  const activePortRef = useRef(bridgeSettings.port);
+  activePortRef.current = bridgeSettings.port;
+  const discoveryBasePortRef = useRef(
+    bridgeSettings.port >= DEFAULT_BRIDGE_PORT && bridgeSettings.port < DEFAULT_BRIDGE_PORT + BRIDGE_PORT_SPAN
+      ? DEFAULT_BRIDGE_PORT
+      : bridgeSettings.port,
+  );
+  if (bridgeSettings.port < discoveryBasePortRef.current || bridgeSettings.port >= discoveryBasePortRef.current + BRIDGE_PORT_SPAN) {
+    discoveryBasePortRef.current = bridgeSettings.port;
+  }
+  const uiSwitchGraceUntilRef = useRef(0);
+  const refreshSessionsFnRef = useRef<((forceFull?: boolean) => void) | null>(null);
   const [bridgeSummary, setBridgeSummary] = useState<{ verified: boolean; liveVerified: boolean; deployedVersion: string | null; deployedCount: number }>({
     verified: false, liveVerified: false, deployedVersion: null, deployedCount: 0,
   });
@@ -452,67 +471,156 @@ export default function App() {
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
   }, []);
-  // Surveillance du bridge réel (lecture seule + sync automatique du DWG à la connexion ou au changement de DWG).
+  // Surveillance temps réel multi-sessions (détection AutoCAD ⇄ Studio + sync DWG automatique).
   useEffect(() => {
-    if (bridgeSettings.runMode !== 'live' || mode === 'bridge') return;
+    if (bridgeSettings.runMode !== 'live' || mode === 'bridge') {
+      if (bridgeSettings.runMode !== 'live') setLiveSessions([]);
+      refreshSessionsFnRef.current = null;
+      return;
+    }
     let alive = true;
-    let prev = '';
+    let inFlight = false;
+    let prevStatusKey = '';
     let lastSyncedKey = '';
-    const probe = async () => {
-      if (typeof document !== 'undefined' && document.hidden) return;
-      const viaFlask = Boolean(bridgeSettings.viaFlask);
-      const h = await callLiveEndpoint(bridgeSettings, 'GET', '/health', undefined, viaFlask, '', 2500);
-      const hd = (h.data && typeof h.data === 'object' ? h.data : {}) as { simulated?: boolean; service?: string; appId?: string; version?: string; pid?: number };
-      const identityOk = (!hd.service || hd.service === bridgeSettings.bundleName) && (!hd.appId || hd.appId === bridgeSettings.appId);
-      const ok = h.ok && hd.simulated !== true && identityOk;
-      let doc: string | null = null;
-      let docIdentity = '';
-      let authFailed = false;
-      if (ok) {
-        const d = await callLiveEndpoint(bridgeSettings, 'GET', '/api/v1/document/active', undefined, viaFlask, undefined, 2500);
-        const dd = (d.data && typeof d.data === 'object' ? d.data : {}) as { document?: { name?: string; identity?: string } };
-        if (d.ok) {
-          doc = dd.document?.name ?? null;
-          docIdentity = dd.document?.identity ?? '';
-        } else if (d.status === 401) {
-          authFailed = true;
+    let tickCount = 0;
+    let knownPorts: number[] = [];
+    const lastActivityByPort = new Map<number, number>();
+
+    const probe = async (forceFull = false) => {
+      if (!alive || inFlight) return;
+      if (!forceFull && typeof document !== 'undefined' && document.hidden) return;
+      inFlight = true;
+      if (forceFull) setScanningSessions(true);
+      try {
+        const viaFlask = Boolean(bridgeSettings.viaFlask);
+        const basePort = discoveryBasePortRef.current;
+        const doFull = forceFull || viaFlask || tickCount % 4 === 0 || knownPorts.length === 0;
+        tickCount++;
+        const ports = doFull
+          ? undefined
+          : Array.from(new Set([basePort, activePortRef.current, ...knownPorts]));
+
+        const disc = await discoverLiveSessions(bridgeSettings, viaFlask, {
+          basePort,
+          ports,
+          timeoutMs: forceFull ? 1600 : 1000,
+        });
+        if (!alive) return;
+
+        const sessions = disc.sessions;
+        knownPorts = sessions.map(s => s.port);
+        setLiveSessions(sessions);
+
+        if (sessions.length === 0) {
+          setConnected(false);
+          setLiveDocName(null);
+          const conflict = disc.conflicts[0];
+          const nextKey = conflict ? `conflict:${conflict.port}:${conflict.appId}` : 'down';
+          if (nextKey !== prevStatusKey) {
+            prevStatusKey = nextKey;
+            if (conflict) {
+              log(`Conflit de plugin sur :${conflict.port} — ${conflict.service || '?'} (${conflict.appId || '?'}) détecté au lieu de ${bridgeSettings.bundleName} !`, 'error');
+            } else {
+              log(`Bridge dédié injoignable sur 127.0.0.1:${basePort}–${Math.min(65535, basePort + BRIDGE_PORT_SPAN - 1)} (surveillance temps réel)`, 'warn');
+            }
+          }
+          return;
         }
-      }
-      if (!alive) return;
-      const liveReady = ok && !authFailed;
-      setConnected(liveReady);
-      setLiveDocName(liveReady ? doc : null);
-      const key = authFailed ? 'auth-401' : ok ? `up:${doc ?? '-'}` : 'down';
-      if (key !== prev) {
-        prev = key;
-        if (authFailed) {
-          log(`${hd.service ?? bridgeSettings.bundleName} détecté (v${hd.version ?? '?'} · PID ${hd.pid ?? '?'}) mais jeton ${bridgeSettings.authHeader || 'X-KJL-Studio-Token'} refusé (401 UNAUTHORIZED) — relancez « npm run dev » pour synchroniser le jeton ou redéployez le plugin puis tapez ${bridgeSettings.commandPrefix || 'KJLASTUDIO_'}RESTART dans AutoCAD.`, 'error');
-        } else if (ok) {
-          log(`${hd.service ?? bridgeSettings.bundleName} détecté (v${hd.version ?? '?'} · PID ${hd.pid ?? '?'}) — ${doc ? `document actif : ${doc}` : 'aucun DWG ouvert'}`, 'info');
-        } else if (h.ok && !identityOk) {
-          log(`Conflit de plugin sur :${bridgeSettings.port} — ${hd.service ?? '?'} (${hd.appId ?? '?'}) détecté au lieu de ${bridgeSettings.bundleName} !`, 'error');
-        } else {
-          log(`Bridge dédié injoignable sur 127.0.0.1:${bridgeSettings.port} (surveillance toutes les 5 s)`, 'warn');
+
+        const now = Date.now();
+        let currentPort = activePortRef.current;
+        let activeSess = sessions.find(s => s.port === currentPort);
+
+        if (now >= uiSwitchGraceUntilRef.current) {
+          // 1. Une autre session AutoCAD est passée au premier plan sous Windows
+          const fgOther = sessions.find(s => s.isForeground && s.port !== currentPort);
+          // 2. Ou une autre session vient d'enregistrer une activation de document plus récente
+          let recentOther: LiveCadSession | undefined;
+          let maxNewTs = -1;
+          for (const s of sessions) {
+            const prevTs = lastActivityByPort.get(s.port);
+            if (s.port !== currentPort && prevTs !== undefined && s.lastActivityUtcMs > prevTs && s.lastActivityUtcMs > maxNewTs) {
+              maxNewTs = s.lastActivityUtcMs;
+              recentOther = s;
+            }
+          }
+          const autoSwitchedTo = (!activeSess ? sessions[0] : (fgOther || recentOther));
+          if (autoSwitchedTo && autoSwitchedTo.port !== currentPort) {
+            activeSess = autoSwitchedTo;
+            currentPort = autoSwitchedTo.port;
+            activePortRef.current = currentPort;
+            setBridgeSettings(s => ({
+              ...s,
+              port: autoSwitchedTo.port,
+              ...(autoSwitchedTo.year ? { activeAcadYear: autoSwitchedTo.year } : {}),
+            }));
+            log(
+              `Bascule temps réel depuis AutoCAD → ${autoSwitchedTo.year ? `AutoCAD ${autoSwitchedTo.year}` : autoSwitchedTo.target} (PID ${autoSwitchedTo.pid} · :${autoSwitchedTo.port})${autoSwitchedTo.activeDocument ? ` · ${autoSwitchedTo.activeDocument}` : ''}`,
+              'info',
+            );
+          }
         }
-      }
-      const syncKey = `${doc ?? ''}|${docIdentity}`;
-      if (liveReady && doc && syncKey !== lastSyncedKey) {
-        const snapRes = await syncDocumentFromLiveBridge(bridgeSettings, viaFlask);
-        if (alive && snapRes.ok) {
-          lastSyncedKey = syncKey;
-          setEntities(snapRes.snapshot.entities);
-          setLayers(snapRes.snapshot.layers);
-          setBlocks(snapRes.snapshot.blocks);
-          setActiveDoc({ ...snapRes.snapshot.document, isLive: true });
-          log(`DWG actif synchronisé automatiquement : ${snapRes.snapshot.document.name} (${snapRes.snapshot.entities.length} ent., ${snapRes.snapshot.layers.length} calques, ${snapRes.snapshot.blocks.length} blocs)`, 'success');
+
+        for (const s of sessions) {
+          lastActivityByPort.set(s.port, s.lastActivityUtcMs);
         }
+
+        const chosen = activeSess || sessions[0];
+        const liveReady = !chosen.authFailed;
+        setConnected(liveReady);
+        setLiveDocName(liveReady ? chosen.activeDocument : null);
+
+        const statusKey = chosen.authFailed
+          ? `auth-401:${chosen.port}`
+          : `up:${chosen.port}:${chosen.activeDocument ?? '-'}`;
+        if (statusKey !== prevStatusKey) {
+          prevStatusKey = statusKey;
+          if (chosen.authFailed) {
+            log(`${chosen.service} détecté (v${chosen.version || '?'} · PID ${chosen.pid} · :${chosen.port}) mais jeton ${bridgeSettings.authHeader || 'X-KJL-Studio-Token'} refusé (401 UNAUTHORIZED) — relancez « npm run dev » ou tapez ${bridgeSettings.commandPrefix || 'KJLASTUDIO_'}RESTART dans AutoCAD.`, 'error');
+          } else {
+            log(`${chosen.service} v${chosen.version || '?'} (PID ${chosen.pid} · :${chosen.port}) — ${chosen.activeDocument ? `document actif : ${chosen.activeDocument}` : 'aucun DWG ouvert'}`, 'info');
+          }
+        }
+
+        const syncKey = `${chosen.port}|${chosen.activeDocument ?? ''}|${chosen.activeIdentity ?? ''}`;
+        if (liveReady && chosen.activeDocument && syncKey !== lastSyncedKey) {
+          const scopedSettings: BridgeSettings = { ...bridgeSettings, port: chosen.port };
+          const snapRes = await syncDocumentFromLiveBridge(scopedSettings, viaFlask);
+          if (alive && snapRes.ok) {
+            lastSyncedKey = syncKey;
+            setEntities(snapRes.snapshot.entities);
+            setLayers(snapRes.snapshot.layers);
+            setBlocks(snapRes.snapshot.blocks);
+            setActiveDoc({ ...snapRes.snapshot.document, isLive: true });
+            log(`DWG actif synchronisé (${chosen.year ? `AutoCAD ${chosen.year}` : `:${chosen.port}`}) : ${snapRes.snapshot.document.name} (${snapRes.snapshot.entities.length} ent., ${snapRes.snapshot.layers.length} calques, ${snapRes.snapshot.blocks.length} blocs)`, 'success');
+          }
+        }
+      } finally {
+        inFlight = false;
+        if (alive && forceFull) setScanningSessions(false);
       }
     };
-    void probe();
-    const t = window.setInterval(() => { void probe(); }, 5000);
-    return () => { alive = false; window.clearInterval(t); };
+
+    refreshSessionsFnRef.current = (forceFull = true) => { void probe(forceFull); };
+    const onWindowFocus = () => {
+      if (typeof document === 'undefined' || !document.hidden) {
+        void probe(true);
+      }
+    };
+    window.addEventListener('focus', onWindowFocus);
+    document.addEventListener('visibilitychange', onWindowFocus);
+
+    void probe(true);
+    const t = window.setInterval(() => { void probe(false); }, 1200);
+    return () => {
+      alive = false;
+      refreshSessionsFnRef.current = null;
+      window.removeEventListener('focus', onWindowFocus);
+      document.removeEventListener('visibilitychange', onWindowFocus);
+      window.clearInterval(t);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [bridgeSettings.runMode, bridgeSettings.port, bridgeSettings.viaFlask, bridgeSettings.flaskPort, bridgeSettings.authToken, bridgeSettings.authHeader, bridgeSettings.bundleName, bridgeSettings.appId, mode]);
+  }, [bridgeSettings.runMode, bridgeSettings.viaFlask, bridgeSettings.flaskPort, bridgeSettings.authToken, bridgeSettings.authHeader, bridgeSettings.bundleName, bridgeSettings.appId, mode]);
   useEffect(() => {
     const t = window.setTimeout(() => {
       try { localStorage.setItem('kjl-workflow-v1', JSON.stringify({ name: workflowName, nodes, edges })); setSavedAt('Enregistré · ' + new Date().toLocaleTimeString('fr-FR', { hour12: false })); } catch { /* stockage plein */ }
@@ -586,9 +694,74 @@ export default function App() {
     setLayers(INITIAL_LAYERS);
     setBlocks([]);
     setLiveDocName(null);
+    setLiveSessions([]);
     setActiveDoc({
       name: DOCUMENT.name, path: DOCUMENT.path, identity: 'DEMO-9F3C-LOCAL', units: DOCUMENT.units, layout: DOCUMENT.layout, isLive: false,
     });
+  };
+  const handleSelectSessionOrDoc = async (targetSession: LiveCadSession, doc?: LiveOpenDoc) => {
+    const key = doc ? `${targetSession.port}:${doc.identity || doc.name}` : `${targetSession.port}:session`;
+    if (switchingSessionKey !== null) return;
+    setSwitchingSessionKey(key);
+    uiSwitchGraceUntilRef.current = Date.now() + 2500;
+    try {
+      const sw = await switchLiveSessionDocument(
+        bridgeSettings,
+        targetSession.port,
+        doc ? { identity: doc.identity, path: doc.path, name: doc.name } : undefined,
+        Boolean(bridgeSettings.viaFlask),
+      );
+      if (!sw.ok) {
+        log(`Bascule impossible (${targetSession.year ? `AutoCAD ${targetSession.year}` : `:${targetSession.port}`}) : ${sw.error}`, 'error');
+        return;
+      }
+      activePortRef.current = targetSession.port;
+      setBridgeSettings(s => ({
+        ...s,
+        port: targetSession.port,
+        ...(targetSession.year ? { activeAcadYear: targetSession.year } : {}),
+      }));
+      setLiveSessions(prev => prev.map(s => {
+        if (s.port !== targetSession.port) return { ...s, isForeground: false };
+        const updatedDocs = doc
+          ? s.documents.map(d => ({
+              ...d,
+              isActive: (doc.identity && d.identity === doc.identity) || (doc.path && d.path === doc.path) || d.name === doc.name,
+            }))
+          : s.documents;
+        return {
+          ...s,
+          isForeground: true,
+          activeDocument: doc ? doc.name : s.activeDocument,
+          activeIdentity: doc ? doc.identity : s.activeIdentity,
+          documents: updatedDocs,
+        };
+      }));
+
+      const nextDocName = doc?.name || targetSession.activeDocument;
+      if (nextDocName) {
+        const snapRes = await syncDocumentFromLiveBridge(
+          { ...bridgeSettings, port: targetSession.port },
+          Boolean(bridgeSettings.viaFlask),
+        );
+        if (snapRes.ok) {
+          applyLiveDwgSnapshot(snapRes.snapshot);
+        } else {
+          setLiveDocName(nextDocName);
+          setConnected(true);
+        }
+      } else {
+        setLiveDocName(null);
+        setConnected(true);
+      }
+      log(
+        `Basculé en temps réel → ${targetSession.year ? `AutoCAD ${targetSession.year}` : targetSession.target} (PID ${targetSession.pid} · :${targetSession.port})${nextDocName ? ` · ${nextDocName}` : ''}`,
+        'success',
+      );
+      refreshSessionsFnRef.current?.(true);
+    } finally {
+      setSwitchingSessionKey(null);
+    }
   };
   const disconnect = (edgeId: string) => {
     pushHistory();
@@ -1153,6 +1326,29 @@ export default function App() {
           </div>
         )}
       </header>
+
+      {/* ---------- LIVE SESSIONS & OPEN DWG SWITCHER BAR ---------- */}
+      {mode !== 'bridge' && (
+        <CadSessionSwitcher
+          isLiveMode={isLiveMode}
+          connected={connected}
+          activePort={bridgeSettings.port}
+          basePort={discoveryBasePortRef.current}
+          activeYear={activeRelease.year}
+          demoDocName={activeDoc.name}
+          demoDocPath={activeDoc.path}
+          sessions={liveSessions}
+          scanning={scanningSessions}
+          switchingKey={switchingSessionKey}
+          onSelectSessionOrDoc={(sess, doc) => { void handleSelectSessionOrDoc(sess, doc); }}
+          onRefresh={() => refreshSessionsFnRef.current?.(true)}
+          onOpenConnector={() => setShowConnector(true)}
+          onEnableLive={() => {
+            setBridgeSettings(s => ({ ...s, runMode: 'live' }));
+            log(`Mode Bridge Réel activé — scan des sessions AutoCAD ouvertes (${discoveryBasePortRef.current}–${Math.min(65535, discoveryBasePortRef.current + BRIDGE_PORT_SPAN - 1)})`, 'node');
+          }}
+        />
+      )}
 
       {/* ---------- SUB BAR (workflow) ---------- */}
       {mode === 'workflow' && (

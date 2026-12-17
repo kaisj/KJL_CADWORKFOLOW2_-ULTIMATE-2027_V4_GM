@@ -121,9 +121,64 @@ class TestBridgeApiSecurity(unittest.TestCase):
         with mock.patch.object(bd.urllib.request, "urlopen") as urlopen:
             other_port = self.client.get("/api/bridge/proxy/health?port=5173", headers=self.auth_headers())
             self.assertEqual(other_port.status_code, 403)
+            out_of_span = self.client.get("/api/bridge/proxy/health?port=5296", headers=self.auth_headers())
+            self.assertEqual(out_of_span.status_code, 403)
             unknown = self.client.get("/api/bridge/proxy/index.html?port=5280", headers=self.auth_headers())
             self.assertEqual(unknown.status_code, 404)
             urlopen.assert_not_called()
+
+        sess2_health = FakeResponse(json.dumps({
+            "ok": True, "simulated": False, "appId": bd.DEFAULT_APP_ID, "service": bd.DEFAULT_BUNDLE_NAME,
+        }).encode())
+        with mock.patch.object(bd.urllib.request, "urlopen", return_value=sess2_health):
+            sess2 = self.client.get("/api/bridge/proxy/health?port=5281", headers=self.auth_headers())
+        self.assertEqual(sess2.status_code, 200)
+
+    def test_sessions_discovery_authentifiee_et_multi_versions(self):
+        unauth = self.client.get("/api/bridge/sessions", headers={"Origin": GOOD_ORIGIN})
+        self.assertEqual(unauth.status_code, 401)
+
+        def fake_urlopen(req, timeout=0):
+            url = req.full_url
+            if url == "http://127.0.0.1:5280/health":
+                return FakeResponse(json.dumps({
+                    "ok": True, "simulated": False, "appId": bd.DEFAULT_APP_ID, "service": bd.DEFAULT_BUNDLE_NAME,
+                    "version": "3.0.0", "target": "R25.1 (2026 / net8.0-windows)", "pid": 1001, "isForeground": False, "lastActivityUtcMs": 1000,
+                }).encode())
+            if url == "http://127.0.0.1:5280/api/v1/documents":
+                return FakeResponse(json.dumps({
+                    "ok": True, "simulated": False, "activeDocument": "PLAN_2026.dwg",
+                    "documents": [{"name": "PLAN_2026.dwg", "path": "C:\\P\\PLAN_2026.dwg", "identity": "ID26", "isActive": True}],
+                }).encode())
+            if url == "http://127.0.0.1:5281/health":
+                return FakeResponse(json.dumps({
+                    "ok": True, "simulated": False, "appId": bd.DEFAULT_APP_ID, "service": bd.DEFAULT_BUNDLE_NAME,
+                    "version": "3.0.0", "target": "R26.0 (2027 / net10.0-windows)", "pid": 2002, "isForeground": True, "lastActivityUtcMs": 2000,
+                }).encode())
+            if url == "http://127.0.0.1:5281/api/v1/documents":
+                return FakeResponse(json.dumps({
+                    "ok": True, "simulated": False, "activeDocument": "CHANTIER_2027.dwg",
+                    "documents": [{"name": "CHANTIER_2027.dwg", "path": "C:\\P\\CHANTIER_2027.dwg", "identity": "ID27", "isActive": True}],
+                }).encode())
+            if url == "http://127.0.0.1:5282/health":
+                return FakeResponse(json.dumps({
+                    "ok": True, "simulated": False, "appId": "autre-plugin", "service": "AutreBridge",
+                }).encode())
+            raise OSError("connection refused")
+
+        with mock.patch.object(bd.urllib.request, "urlopen", side_effect=fake_urlopen):
+            res = self.client.get("/api/bridge/sessions", headers=self.auth_headers())
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(len(body["sessions"]), 2)
+        self.assertEqual(body["sessions"][0]["port"], 5281)
+        self.assertEqual(body["sessions"][0]["year"], 2027)
+        self.assertEqual(body["sessions"][0]["activeDocument"], "CHANTIER_2027.dwg")
+        self.assertEqual(body["sessions"][1]["port"], 5280)
+        self.assertEqual(body["sessions"][1]["year"], 2026)
+        self.assertEqual(len(body["conflicts"]), 1)
+        self.assertEqual(body["conflicts"][0]["port"], 5282)
 
     def test_proxy_refuse_html_et_mauvaise_identite(self):
         html = FakeResponse(b"<html>secret local</html>", "text/html")
