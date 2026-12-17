@@ -582,7 +582,7 @@ export default function App() {
           }
         }
 
-        const syncKey = `${chosen.port}|${chosen.activeDocument ?? ''}|${chosen.activeIdentity ?? ''}`;
+        const syncKey = `${chosen.port}|${chosen.activeDocument ?? ''}|${chosen.activeIdentity ?? ''}|${chosen.activeDocRevision ?? ''}`;
         if (liveReady && chosen.activeDocument && syncKey !== lastSyncedKey) {
           const scopedSettings: BridgeSettings = { ...bridgeSettings, port: chosen.port };
           const snapRes = await syncDocumentFromLiveBridge(scopedSettings, viaFlask);

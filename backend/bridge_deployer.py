@@ -633,6 +633,43 @@ def _probe_session_port(
     except Exception:  # noqa: BLE001
         pass
 
+    # Repli pour les versions du plugin qui ne servent pas /api/v1/documents :
+    # /api/v1/document/active expose quand même le vrai DWG courant de la session.
+    if not session["documents"] and not session["authFailed"]:
+        try:
+            active_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/v1/document/active",
+                headers=forwarded_headers,
+                method="GET",
+            )
+            with urllib.request.urlopen(active_req, timeout=0.75) as aresp:
+                if aresp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() == "application/json":
+                    adraw = aresp.read(MAX_PROXY_RESPONSE_BYTES + 1)
+                    if len(adraw) <= MAX_PROXY_RESPONSE_BYTES:
+                        ad = json.loads(adraw.decode("utf-8"))
+                        doc = ad.get("document") if isinstance(ad, dict) and ad.get("simulated") is not True else None
+                        if isinstance(doc, dict):
+                            name = str(doc.get("name") or "").strip()
+                            if name:
+                                ident = str(doc.get("identity") or "")
+                                session["documents"] = [{
+                                    "name": name,
+                                    "path": str(doc.get("path") or ""),
+                                    "identity": ident,
+                                    "isReadOnly": bool(doc.get("isReadOnly")),
+                                    "isActive": True,
+                                }]
+                                session["activeDocument"] = name
+                                session["activeIdentity"] = ident
+                                session["activeDocRevision"] = (
+                                    f"{doc.get('versionGuid') or ''}|{doc.get('modelSpaceCount') or ''}"
+                                )
+        except urllib.error.HTTPError as err:
+            if err.code == 401:
+                session["authFailed"] = True
+        except Exception:  # noqa: BLE001
+            pass
+
     return session, None
 
 

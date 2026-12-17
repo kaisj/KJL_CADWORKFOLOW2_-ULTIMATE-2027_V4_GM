@@ -155,6 +155,8 @@ export interface LiveCadSession {
   authFailed: boolean;
   activeDocument: string | null;
   activeIdentity: string;
+  /** Signature légère du document actif (version GUID + nombre d’entités) pour la sync temps réel. */
+  activeDocRevision?: string;
   documents: LiveOpenDoc[];
 }
 
@@ -581,6 +583,34 @@ async function probeDirectSessionPort(
         : (activeEntry?.identity || '');
       if (typeof dd.isForeground === 'boolean') session.isForeground = dd.isForeground;
       if (Number(dd.lastActivityUtcMs || 0) > 0) session.lastActivityUtcMs = Number(dd.lastActivityUtcMs);
+    }
+  }
+
+  // Repli pour les versions du plugin qui ne servent pas /api/v1/documents :
+  // /api/v1/document/active reste disponible et expose le vrai DWG courant.
+  if (session.documents.length === 0) {
+    const aRes = await callLiveEndpoint(
+      scoped, 'GET', '/api/v1/document/active', undefined, false, undefined, Math.max(timeoutMs, 1500),
+    );
+    if (aRes.ok && aRes.data && typeof aRes.data === 'object') {
+      const ad = aRes.data as { simulated?: boolean; document?: Record<string, unknown> };
+      const doc = ad.simulated !== true && ad.document && typeof ad.document === 'object'
+        ? ad.document as Record<string, unknown>
+        : null;
+      const name = doc ? String(doc.name || '').trim() : '';
+      if (doc && name) {
+        const identity = String(doc.identity || '');
+        session.documents = [{
+          name,
+          path: String(doc.path || ''),
+          identity,
+          isReadOnly: Boolean(doc.isReadOnly),
+          isActive: true,
+        }];
+        session.activeDocument = name;
+        session.activeIdentity = identity;
+        session.activeDocRevision = `${String(doc.versionGuid || '')}|${String(doc.modelSpaceCount ?? '')}`;
+      }
     }
   }
   return { session };

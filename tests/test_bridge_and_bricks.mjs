@@ -66,7 +66,7 @@ function makePe({ machine = 0x8664, pe32Plus = true, clrRva = 0x2008, clrSize = 
   return buf;
 }
 
-function startServer({ simulated = false, requireToken = true, token = 'kjl_test_secret_123', service = DEFAULT_BUNDLE_NAME, appId = DEFAULT_APP_ID, authHeader = DEFAULT_AUTH_HEADER } = {}) {
+function startServer({ simulated = false, requireToken = true, token = 'kjl_test_secret_123', service = DEFAULT_BUNDLE_NAME, appId = DEFAULT_APP_ID, authHeader = DEFAULT_AUTH_HEADER, noDocumentsRoute = false } = {}) {
   let count = 0;
   const received = [];
   const srv = http.createServer((req, res) => {
@@ -104,6 +104,7 @@ function startServer({ simulated = false, requireToken = true, token = 'kjl_test
         return send(200, { ok: true, simulated, count: 1, blocks: [{ handle: '3C', name: 'PT-A1', count: 2, isDynamic: true, unused: false }] });
       }
       if (req.method === 'GET' && p === '/api/v1/documents') {
+        if (noDocumentsRoute) return send(404, { ok: false, error: { code: 'NOT_FOUND', message: 'route absente' } });
         return send(200, { ok: true, simulated, count: 2, names: ['REAL_SITE.dwg', 'XREF_SITE.dwg'], documents: [{ name: 'REAL_SITE.dwg', path: 'C:\\CAD\\REAL_SITE.dwg', identity: '{AAAAAAAA}', isActive: true }, { name: 'XREF_SITE.dwg', path: 'C:\\CAD\\XREF_SITE.dwg', identity: '{BBBBBBBB}', isActive: false }] });
       }
       if (req.method === 'POST') {
@@ -590,6 +591,24 @@ try {
       assert.equal(focusOnly.focused, true);
     } finally {
       await Promise.all([s2025.close(), s2027.close()]);
+    }
+  });
+
+  await test('Repli détection DWG quand /api/v1/documents est absent (plugin antérieur)', async () => {
+    const legacy = await startServer({ noDocumentsRoute: true });
+    try {
+      const cfg = { ...DEFAULT_BRIDGE_SETTINGS, runMode: 'live', port: legacy.port, requireToken: true, authToken: 'kjl_test_secret_123' };
+      const disc = await discoverLiveSessions(cfg, false, { ports: [legacy.port], timeoutMs: 1200 });
+      assert.equal(disc.sessions.length, 1);
+      const s = disc.sessions[0];
+      assert.equal(s.authFailed, false);
+      assert.equal(s.activeDocument, 'REAL_SITE.dwg');
+      assert.equal(s.activeIdentity, '{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}');
+      assert.equal(s.documents.length, 1);
+      assert.equal(s.documents[0].isActive, true);
+      assert.equal(s.documents[0].path, 'C:\\CAD\\REAL_SITE.dwg');
+    } finally {
+      await legacy.close();
     }
   });
 
