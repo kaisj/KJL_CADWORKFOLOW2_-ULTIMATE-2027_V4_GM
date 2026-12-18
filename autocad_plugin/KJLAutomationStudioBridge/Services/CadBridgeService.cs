@@ -146,13 +146,17 @@ namespace KJL.AutomationStudio.Bridge.Services
                 }
                 tr.Commit();
 
+                string docPath = ResolveDocPath(doc);
+                string docName = ResolveDocName(doc);
+                SyncSessionCacheNow();
+
                 return new Dictionary<string, object>
                 {
                     { "ok", true },
                     { "simulated", false },
                     { "document", new Dictionary<string, object> {
-                        { "name", Path.GetFileName(doc.Name) },
-                        { "path", doc.Name },
+                        { "name", docName },
+                        { "path", docPath },
                         { "identity", db.FingerprintGuid },
                         { "versionGuid", db.VersionGuid },
                         { "units", db.Insunits.ToString() },
@@ -1143,6 +1147,68 @@ namespace KJL.AutomationStudio.Bridge.Services
             };
         }
 
+        private static string ResolveDocPath(Document d)
+        {
+            if (d == null) return "";
+            try
+            {
+                if (d.Database != null && !string.IsNullOrEmpty(d.Database.Filename))
+                    return d.Database.Filename;
+            }
+            catch { }
+            return d.Name ?? "";
+        }
+
+        private static string ResolveDocName(Document d)
+        {
+            if (d == null) return "";
+            string raw = ResolveDocPath(d);
+            if (string.IsNullOrEmpty(raw)) return d.Name ?? "";
+            try
+            {
+                string fn = Path.GetFileName(raw);
+                return !string.IsNullOrEmpty(fn) ? fn : raw;
+            }
+            catch
+            {
+                return raw;
+            }
+        }
+
+        public void SyncSessionCacheNow()
+        {
+            try
+            {
+                Document active = AcadApp.DocumentManager.MdiActiveDocument;
+                var docs = new List<Dictionary<string, object>>();
+                foreach (Document d in AcadApp.DocumentManager)
+                {
+                    if (d == null) continue;
+                    string path = ResolveDocPath(d);
+                    string name = ResolveDocName(d);
+                    string identity = "";
+                    try { identity = d.Database != null ? (d.Database.FingerprintGuid ?? "") : ""; } catch { }
+                    bool isActive = active != null && d == active;
+                    docs.Add(new Dictionary<string, object>
+                    {
+                        { "name", name },
+                        { "path", path },
+                        { "identity", identity },
+                        { "isReadOnly", d.IsReadOnly },
+                        { "isActive", isActive }
+                    });
+                }
+                string activeName = active != null ? ResolveDocName(active) : "";
+                string activeId = "";
+                try { activeId = (active != null && active.Database != null) ? (active.Database.FingerprintGuid ?? "") : ""; } catch { }
+                BridgeSessionCache.Update(activeName, activeId, docs);
+            }
+            catch
+            {
+                // Ignore transient DocumentManager state during startup/shutdown.
+            }
+        }
+
         public Dictionary<string, object> ListDocuments()
         {
             Document active = AcadApp.DocumentManager.MdiActiveDocument;
@@ -1151,27 +1217,37 @@ namespace KJL.AutomationStudio.Bridge.Services
             foreach (Document d in AcadApp.DocumentManager)
             {
                 if (d == null) continue;
-                string name = Path.GetFileName(d.Name);
+                string path = ResolveDocPath(d);
+                string name = ResolveDocName(d);
+                string identity = "";
+                try { identity = d.Database != null ? (d.Database.FingerprintGuid ?? "") : ""; } catch { }
                 names.Add(name);
                 docs.Add(new Dictionary<string, object>
                 {
                     { "name", name },
-                    { "path", d.Name },
-                    { "identity", d.Database != null ? d.Database.FingerprintGuid : "" },
+                    { "path", path },
+                    { "identity", identity },
                     { "isReadOnly", d.IsReadOnly },
                     { "isActive", active != null && d == active }
                 });
             }
+            string activeName = active != null ? ResolveDocName(active) : "";
+            string activeIdentity = "";
+            try { activeIdentity = (active != null && active.Database != null) ? (active.Database.FingerprintGuid ?? "") : ""; } catch { }
+            BridgeSessionCache.Update(activeName, activeIdentity, docs);
+
             return new Dictionary<string, object>
             {
                 { "ok", true },
                 { "simulated", false },
+                { "cached", false },
                 { "pid", Process.GetCurrentProcess().Id },
                 { "target", BridgeRuntimeInfo.TargetSeries },
+                { "exePath", BridgeRuntimeInfo.ExePath },
                 { "isForeground", BridgeWindowHelper.IsCurrentProcessForeground() },
                 { "lastActivityUtcMs", BridgeRuntimeInfo.LastActivityUtcMs },
-                { "activeDocument", active != null ? Path.GetFileName(active.Name) : "" },
-                { "activeIdentity", active != null && active.Database != null ? active.Database.FingerprintGuid : "" },
+                { "activeDocument", activeName },
+                { "activeIdentity", activeIdentity },
                 { "count", docs.Count },
                 { "names", names },
                 { "documents", docs }
@@ -1199,16 +1275,19 @@ namespace KJL.AutomationStudio.Bridge.Services
             foreach (Document d in AcadApp.DocumentManager)
             {
                 if (d == null) continue;
+                string dPath = ResolveDocPath(d);
+                string dName = ResolveDocName(d);
                 if (!string.IsNullOrEmpty(targetIdentity) && d.Database != null &&
                     string.Equals(d.Database.FingerprintGuid, targetIdentity, StringComparison.OrdinalIgnoreCase))
                 {
                     found = d; break;
                 }
-                if (!string.IsNullOrEmpty(targetPath) && string.Equals(d.Name, targetPath, StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrEmpty(targetPath) &&
+                    (string.Equals(dPath, targetPath, StringComparison.OrdinalIgnoreCase) || string.Equals(d.Name, targetPath, StringComparison.OrdinalIgnoreCase)))
                 {
                     found = d; break;
                 }
-                if (!string.IsNullOrEmpty(targetName) && string.Equals(Path.GetFileName(d.Name), targetName, StringComparison.OrdinalIgnoreCase))
+                if (!string.IsNullOrEmpty(targetName) && string.Equals(dName, targetName, StringComparison.OrdinalIgnoreCase))
                 {
                     found = d; break;
                 }
@@ -1217,17 +1296,21 @@ namespace KJL.AutomationStudio.Bridge.Services
             bool focused = false;
             if (!simulation)
             {
-                AcadApp.DocumentManager.MdiActiveDocument = found;
+                if (AcadApp.DocumentManager.MdiActiveDocument != found)
+                {
+                    AcadApp.DocumentManager.MdiActiveDocument = found;
+                }
                 BridgeRuntimeInfo.TouchActivity();
                 if (focusWindow) focused = FocusAutocadMainWindow();
+                SyncSessionCacheNow();
             }
 
             return new Dictionary<string, object>
             {
                 { "ok", true }, { "simulated", false }, { "simulation", simulation }, { "switched", !simulation }, { "focused", focused },
                 { "document", new Dictionary<string, object> {
-                    { "name", Path.GetFileName(found.Name) },
-                    { "path", found.Name },
+                    { "name", ResolveDocName(found) },
+                    { "path", ResolveDocPath(found) },
                     { "identity", found.Database != null ? found.Database.FingerprintGuid : "" }
                 }}
             };
@@ -1237,6 +1320,7 @@ namespace KJL.AutomationStudio.Bridge.Services
         {
             bool focused = FocusAutocadMainWindow();
             BridgeRuntimeInfo.TouchActivity();
+            SyncSessionCacheNow();
             Document active = AcadApp.DocumentManager.MdiActiveDocument;
             return new Dictionary<string, object>
             {
@@ -1245,7 +1329,8 @@ namespace KJL.AutomationStudio.Bridge.Services
                 { "focused", focused },
                 { "pid", Process.GetCurrentProcess().Id },
                 { "target", BridgeRuntimeInfo.TargetSeries },
-                { "activeDocument", active != null ? Path.GetFileName(active.Name) : "" },
+                { "exePath", BridgeRuntimeInfo.ExePath },
+                { "activeDocument", active != null ? ResolveDocName(active) : "" },
                 { "activeIdentity", active != null && active.Database != null ? active.Database.FingerprintGuid : "" },
                 { "lastActivityUtcMs", BridgeRuntimeInfo.LastActivityUtcMs }
             };
@@ -1303,12 +1388,14 @@ namespace KJL.AutomationStudio.Bridge.Services
             }
 
             Document opened = AcadApp.DocumentManager.Open(fullPath, readOnly);
+            BridgeRuntimeInfo.TouchActivity();
+            SyncSessionCacheNow();
             return new Dictionary<string, object>
             {
                 { "ok", true }, { "simulated", false }, { "simulation", false }, { "opened", true },
                 { "document", new Dictionary<string, object> {
-                    { "name", Path.GetFileName(opened.Name) },
-                    { "path", opened.Name },
+                    { "name", ResolveDocName(opened) },
+                    { "path", ResolveDocPath(opened) },
                     { "identity", opened.Database != null ? opened.Database.FingerprintGuid : "" }
                 }}
             };
@@ -1460,6 +1547,174 @@ namespace KJL.AutomationStudio.Bridge.Services
             return new Dictionary<string, object>
             {
                 { "ok", true }, { "simulated", false }, { "simulation", simulation }, { "count", count }, { "newBlock", newBlock }
+            };
+        }
+
+        private static readonly char[] ForbiddenSymbolChars = new[] { '<', '>', '/', '\\', '"', ':', ';', '?', '*', ',', '=', '`', '|' };
+
+        private static bool IsValidAcadBlockName(string name, out string error)
+        {
+            error = null;
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                error = "Le nom de bloc ne peut pas etre vide.";
+                return false;
+            }
+            if (name != name.Trim())
+            {
+                error = "Espaces de debut/fin interdits dans le nom du bloc.";
+                return false;
+            }
+            if (name.Length > 255)
+            {
+                error = "Nom de bloc trop long (> 255 caracteres).";
+                return false;
+            }
+            if (name.StartsWith("*", StringComparison.Ordinal))
+            {
+                error = "Prefixe '*' reserve aux blocs systeme/anonymes.";
+                return false;
+            }
+            for (int i = 0; i < name.Length; i++)
+            {
+                char ch = name[i];
+                if (ch < 32 || Array.IndexOf(ForbiddenSymbolChars, ch) >= 0)
+                {
+                    error = "Caractere interdit AutoCAD dans '" + name + "' : '" + ch + "'";
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        public Dictionary<string, object> RenameBlocks(Dictionary<string, object> req)
+        {
+            bool simulation = GetBool(req, "simulation", true);
+            var pairs = new List<KeyValuePair<string, string>>();
+            var rawList = req.ContainsKey("renames") ? req["renames"] as List<object> : null;
+            if (rawList != null)
+            {
+                for (int i = 0; i < rawList.Count; i++)
+                {
+                    var item = rawList[i] as Dictionary<string, object>;
+                    if (item == null) continue;
+                    string o = GetString(item, "oldName", "").Trim();
+                    string n = GetString(item, "newName", "").Trim();
+                    if (!string.IsNullOrEmpty(o)) pairs.Add(new KeyValuePair<string, string>(o, n));
+                }
+            }
+            else
+            {
+                string oldSingle = GetString(req, "oldName", "").Trim();
+                string newSingle = GetString(req, "newName", "").Trim();
+                if (!string.IsNullOrEmpty(oldSingle))
+                    pairs.Add(new KeyValuePair<string, string>(oldSingle, newSingle));
+            }
+
+            if (pairs.Count == 0)
+                throw new ArgumentException("Parametre 'renames' (ou 'oldName'/'newName') requis.");
+            if (pairs.Count > 500)
+                throw new ArgumentException("Lot limite a 500 blocs par transaction.");
+
+            var seenOld = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var targetSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var renameOldSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < pairs.Count; i++)
+            {
+                string oldName = pairs[i].Key;
+                string newName = pairs[i].Value;
+                if (oldName.StartsWith("*", StringComparison.Ordinal) || oldName.IndexOf('|') >= 0)
+                    throw new ArgumentException("Bloc systeme, anonyme ou XREF protege : " + oldName);
+                string err;
+                if (!IsValidAcadBlockName(newName, out err))
+                    throw new ArgumentException(err);
+                if (!seenOld.Add(oldName))
+                    throw new ArgumentException("Bloc source duplique dans le lot : " + oldName);
+                if (!targetSet.Add(newName))
+                    throw new ArgumentException("Collision : plusieurs blocs ciblent '" + newName + "'.");
+                renameOldSet.Add(oldName);
+            }
+
+            Document doc = RequireDocument();
+            var renamed = new List<Dictionary<string, object>>();
+
+            using (doc.LockDocument())
+            using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
+            {
+                var bt = (BlockTable)tr.GetObject(doc.Database.BlockTableId, OpenMode.ForRead);
+                var existingByName = new Dictionary<string, ObjectId>(StringComparer.OrdinalIgnoreCase);
+                foreach (ObjectId bid in bt)
+                {
+                    if (bid.IsErased) continue;
+                    var existingBtr = tr.GetObject(bid, OpenMode.ForRead) as BlockTableRecord;
+                    if (existingBtr != null && !string.IsNullOrEmpty(existingBtr.Name))
+                        existingByName[existingBtr.Name] = bid;
+                }
+
+                // Verifier existence, protection systeme/XREF et collisions externes avant toute mutation
+                var workItems = new List<BlockTableRecord>();
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    string oldName = pairs[i].Key;
+                    string newName = pairs[i].Value;
+                    ObjectId btrId;
+                    if (!existingByName.TryGetValue(oldName, out btrId))
+                        throw new ArgumentException("Bloc source introuvable dans le DWG : " + oldName);
+                    var btr = (BlockTableRecord)tr.GetObject(btrId, simulation ? OpenMode.ForRead : OpenMode.ForWrite);
+                    if (btr.IsLayout || btr.IsAnonymous || btr.IsFromExternalReference)
+                        throw new InvalidOperationException("Bloc protege non renommable : " + btr.Name);
+
+                    if (!string.Equals(btr.Name, newName, StringComparison.OrdinalIgnoreCase)
+                        && existingByName.ContainsKey(newName)
+                        && !renameOldSet.Contains(newName))
+                    {
+                        throw new ArgumentException("Collision : le bloc '" + newName + "' existe deja dans le dessin.");
+                    }
+                    workItems.Add(btr);
+                }
+
+                if (!simulation)
+                {
+                    // Phase 1 : noms temporaires uniques pour autoriser permutations/echanges cycliques sans collision
+                    string stamp = Guid.NewGuid().ToString("N").Substring(0, 8);
+                    for (int i = 0; i < workItems.Count; i++)
+                    {
+                        if (!string.Equals(workItems[i].Name, pairs[i].Value, StringComparison.Ordinal))
+                            workItems[i].Name = "__KJL_TMP_" + stamp + "_" + i;
+                    }
+                    // Phase 2 : noms finaux
+                    for (int i = 0; i < workItems.Count; i++)
+                    {
+                        workItems[i].Name = pairs[i].Value;
+                    }
+                    tr.Commit();
+                    BridgeRuntimeInfo.TouchActivity();
+                }
+                else
+                {
+                    tr.Abort();
+                }
+
+                for (int i = 0; i < pairs.Count; i++)
+                {
+                    renamed.Add(new Dictionary<string, object>
+                    {
+                        { "oldName", pairs[i].Key },
+                        { "newName", pairs[i].Value },
+                        { "handle", workItems[i].Handle.Value.ToString("X", CultureInfo.InvariantCulture) }
+                    });
+                }
+            }
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "simulated", false },
+                { "simulation", simulation },
+                { "committed", !simulation },
+                { "count", renamed.Count },
+                { "renamed", renamed }
             };
         }
 
@@ -1638,37 +1893,320 @@ namespace KJL.AutomationStudio.Bridge.Services
         public Dictionary<string, object> ProcessBatchDwgs(Dictionary<string, object> req)
         {
             string rawFolder = GetString(req, "folder", "").Trim();
+            string rawOutDir = GetString(req, "outputFolder", "").Trim();
             bool simulation = GetBool(req, "simulation", true);
+            bool runQa = GetBool(req, "runQa", true);
+            bool autoFix = GetBool(req, "autoFix", false);
+            bool saveInPlace = GetBool(req, "saveInPlace", false);
             int limit = Math.Max(1, Math.Min(50, (int)GetDouble(req, "limit", 25)));
             string folder = ValidateSafePath(rawFolder, null, true);
             if (!Directory.Exists(folder)) throw new ArgumentException("Dossier introuvable : " + folder);
 
+            string outDir = "";
+            if (!string.IsNullOrEmpty(rawOutDir))
+            {
+                outDir = ValidateSafePath(rawOutDir, null, true);
+                if (!simulation && !Directory.Exists(outDir))
+                    Directory.CreateDirectory(outDir);
+            }
+
+            var qaCfg = (req.ContainsKey("qaProfile") ? req["qaProfile"] as Dictionary<string, object> : null)
+                ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+            bool checkDefpoints = GetBool(qaCfg, "checkDefpoints", true);
+            bool checkLayer0 = GetBool(qaCfg, "checkLayer0", true);
+            bool checkZeroLen = GetBool(qaCfg, "checkZeroLength", true);
+            bool checkEmptyText = GetBool(qaCfg, "checkEmptyText", true);
+            bool checkMissingMark = GetBool(qaCfg, "checkMissingMark", true);
+            bool checkOpenPoly = GetBool(qaCfg, "checkOpenPolylines", false);
+            bool checkDuplicates = GetBool(qaCfg, "checkDuplicates", true);
+            double minTextH = GetDouble(qaCfg, "minTextHeight", 15.0);
+            double qaTol = Math.Max(1e-6, GetDouble(qaCfg, "tolerance", 0.01));
+            string fallbackLayer = GetString(qaCfg, "fallbackLayer", GetString(req, "fallbackLayer", "STRUCTURE"));
+            var rawSteps = req.ContainsKey("steps") ? req["steps"] as List<object> : null;
+
             string[] files = Directory.GetFiles(folder, "*.dwg", SearchOption.TopDirectoryOnly);
+            Array.Sort(files, StringComparer.OrdinalIgnoreCase);
             var rows = new List<Dictionary<string, object>>();
             int max = Math.Min(files.Length, limit);
+
             for (int i = 0; i < max; i++)
             {
                 string fp = files[i];
                 string fname = Path.GetFileName(fp);
+                var sw = Stopwatch.StartNew();
                 try
                 {
                     using (var sideDb = new Database(false, true))
                     {
                         sideDb.ReadDwgFile(fp, FileOpenMode.OpenForReadAndAllShare, true, "");
+                        sideDb.CloseInput(true);
+
                         int msCount = 0;
+                        int layerCount = 0;
+                        int blockCount = 0;
+                        int fixedCount = 0;
+                        int modifiedCount = 0;
+                        int matchedCount = 0;
+                        string stepSummary = rawSteps != null && rawSteps.Count > 0 ? "0 etape" : "—";
+                        var issues = new List<Dictionary<string, object>>();
+                        bool didMutateDb = false;
+
                         using (Transaction tr = sideDb.TransactionManager.StartTransaction())
                         {
+                            var lt = (LayerTable)tr.GetObject(sideDb.LayerTableId, OpenMode.ForRead);
+                            foreach (ObjectId lid in lt) { if (!lid.IsErased) layerCount++; }
+
                             var bt = (BlockTable)tr.GetObject(sideDb.BlockTableId, OpenMode.ForRead);
+                            foreach (ObjectId bid in bt)
+                            {
+                                if (bid.IsErased) continue;
+                                var btr = tr.GetObject(bid, OpenMode.ForRead) as BlockTableRecord;
+                                if (btr != null && !btr.IsLayout && !btr.IsAnonymous) blockCount++;
+                            }
+
                             var ms = (BlockTableRecord)tr.GetObject(bt[BlockTableRecord.ModelSpace], OpenMode.ForRead);
-                            foreach (ObjectId oid in ms) { if (!oid.IsErased) msCount++; }
-                            tr.Commit();
+                            var msEntities = new List<Entity>();
+                            var msDtos = new List<Dictionary<string, object>>();
+                            var entityByHandle = new Dictionary<string, Entity>(StringComparer.OrdinalIgnoreCase);
+                            foreach (ObjectId oid in ms)
+                            {
+                                if (oid.IsErased) continue;
+                                var ent = tr.GetObject(oid, OpenMode.ForRead) as Entity;
+                                if (ent == null) continue;
+                                msCount++;
+                                msEntities.Add(ent);
+                                bool closedFlag;
+                                var dto = ReadEntityDto(ent, tr, out closedFlag);
+                                msDtos.Add(dto);
+                                entityByHandle[Convert.ToString(dto["handle"])] = ent;
+                            }
+
+                            // 1. Etapes du Workflow compilees executees sur la SideDatabase
+                            var workingDtos = new List<Dictionary<string, object>>(msDtos);
+                            matchedCount = workingDtos.Count;
+                            int executedSteps = 0;
+                            if (rawSteps != null && rawSteps.Count > 0)
+                            {
+                                for (int sIdx = 0; sIdx < rawSteps.Count; sIdx++)
+                                {
+                                    var step = rawSteps[sIdx] as Dictionary<string, object>;
+                                    if (step == null || !GetBool(step, "enabled", true)) continue;
+                                    string op = GetString(step, "op", "").ToLowerInvariant();
+                                    var sp = (step.ContainsKey("params") ? step["params"] as Dictionary<string, object> : null)
+                                        ?? new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                                    executedSteps++;
+
+                                    if (op == "select")
+                                    {
+                                        string fLayer = GetString(sp, "layer", "");
+                                        string fType = GetString(sp, "etype", "");
+                                        string fBlkPfx = GetString(sp, "blockPrefix", "");
+                                        string fMark = GetString(sp, "markContains", "");
+                                        workingDtos = workingDtos.FindAll(d =>
+                                            (string.IsNullOrEmpty(fLayer) || string.Equals(Convert.ToString(d["layer"]), fLayer, StringComparison.OrdinalIgnoreCase))
+                                            && (string.IsNullOrEmpty(fType) || string.Equals(Convert.ToString(d["type"]), fType, StringComparison.OrdinalIgnoreCase))
+                                            && (string.IsNullOrEmpty(fBlkPfx) || Convert.ToString(d["block"]).StartsWith(fBlkPfx, StringComparison.OrdinalIgnoreCase))
+                                            && (string.IsNullOrEmpty(fMark) || Convert.ToString(d["mark"]).IndexOf(fMark, StringComparison.OrdinalIgnoreCase) >= 0));
+                                        matchedCount = workingDtos.Count;
+                                    }
+                                    else if (op == "filter_exclude")
+                                    {
+                                        HashSet<string> exL = ParseCsvSet(sp, "excludeLayers");
+                                        HashSet<string> exT = ParseCsvSet(sp, "excludeTypes");
+                                        workingDtos = workingDtos.FindAll(d => !exL.Contains(Convert.ToString(d["layer"])) && !exT.Contains(Convert.ToString(d["type"])));
+                                        matchedCount = workingDtos.Count;
+                                    }
+                                    else if (op == "skip_locked")
+                                    {
+                                        var locked = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                        bool skipFrozen = GetBool(sp, "skipFrozen", true);
+                                        foreach (ObjectId lid in lt)
+                                        {
+                                            if (lid.IsErased) continue;
+                                            var ltr = tr.GetObject(lid, OpenMode.ForRead) as LayerTableRecord;
+                                            if (ltr != null && (ltr.IsLocked || (skipFrozen && ltr.IsFrozen))) locked.Add(ltr.Name);
+                                        }
+                                        workingDtos = workingDtos.FindAll(d => !locked.Contains(Convert.ToString(d["layer"])));
+                                        matchedCount = workingDtos.Count;
+                                    }
+                                    else if (op == "overkill")
+                                    {
+                                        double otol = Math.Max(1e-6, GetDouble(sp, "tolerance", 0.01));
+                                        var seenDto = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                        var keptDto = new List<Dictionary<string, object>>();
+                                        foreach (var d in workingDtos)
+                                        {
+                                            string k = Convert.ToString(d["type"]) + "|" + Convert.ToString(d["layer"]) + "|" +
+                                                Math.Round(GetDouble(d, "x", 0) / otol) + "|" + Math.Round(GetDouble(d, "y", 0) / otol) + "|" + Math.Round(GetDouble(d, "length", 0) / otol);
+                                            if (seenDto.Add(k)) keptDto.Add(d);
+                                        }
+                                        workingDtos = keptDto;
+                                        matchedCount = workingDtos.Count;
+                                    }
+                                    else if (op == "sort")
+                                    {
+                                        SortDtos(workingDtos, GetString(sp, "by", "X"), string.Equals(GetString(sp, "dir", "ASC"), "DESC", StringComparison.OrdinalIgnoreCase));
+                                    }
+                                    else if (op == "guard")
+                                    {
+                                        int gmin = (int)GetDouble(sp, "min", 0);
+                                        int gmax = (int)GetDouble(sp, "max", 0);
+                                        if (workingDtos.Count < gmin)
+                                            throw new InvalidOperationException("Garde batch echouee (" + workingDtos.Count + " < min " + gmin + ")");
+                                        if (gmax > 0 && workingDtos.Count > gmax)
+                                            throw new InvalidOperationException("Garde batch echouee (" + workingDtos.Count + " > max " + gmax + ")");
+                                    }
+                                    else if (op == "layer_create")
+                                    {
+                                        string newLayer = GetString(sp, "name", "").Trim();
+                                        if (!string.IsNullOrEmpty(newLayer) && !lt.Has(newLayer) && !simulation)
+                                        {
+                                            lt.UpgradeOpen();
+                                            var ltr = new LayerTableRecord();
+                                            ltr.Name = newLayer;
+                                            int ci = (int)GetDouble(sp, "colorIndex", 4);
+                                            if (ci >= 1 && ci <= 255) ltr.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(Autodesk.AutoCAD.Colors.ColorMethod.ByAci, (short)ci);
+                                            lt.Add(ltr);
+                                            tr.AddNewlyCreatedDBObject(ltr, true);
+                                            layerCount++;
+                                            didMutateDb = true;
+                                        }
+                                    }
+                                    else if (op == "modify")
+                                    {
+                                        string mop = GetString(sp, "op", "MOVE").ToUpperInvariant();
+                                        string dstLayer = GetString(sp, "layer", "").Trim();
+                                        double mdx = GetDouble(sp, "dx", 0);
+                                        double mdy = GetDouble(sp, "dy", 0);
+                                        bool canSetLayer = !string.IsNullOrEmpty(dstLayer) && lt.Has(dstLayer);
+                                        foreach (var d in workingDtos)
+                                        {
+                                            Entity ent;
+                                            if (!entityByHandle.TryGetValue(Convert.ToString(d["handle"]), out ent)) continue;
+                                            if (!simulation)
+                                            {
+                                                ent.UpgradeOpen();
+                                                if (mop == "CHANGE_LAYER" && canSetLayer) ent.Layer = dstLayer;
+                                                else if (mop == "MOVE" && (mdx != 0 || mdy != 0)) ent.TransformBy(Matrix3d.Displacement(new Vector3d(mdx, mdy, 0)));
+                                                else if (mop == "FLATTEN" && ent.Bounds.HasValue)
+                                                    ent.TransformBy(Matrix3d.Displacement(new Vector3d(0, 0, -ent.Bounds.Value.MinPoint.Z)));
+                                                didMutateDb = true;
+                                            }
+                                            modifiedCount++;
+                                        }
+                                    }
+                                }
+                                stepSummary = executedSteps + " etape(s) · " + matchedCount + " ent. ciblee(s)";
+                            }
+
+                            // 2. Controle QA/QC & Auto-Fix optionnel dans SideDatabase
+                            if (runQa)
+                            {
+                                bool canAutoFix = autoFix && !simulation && !string.IsNullOrEmpty(fallbackLayer);
+                                if (canAutoFix && !lt.Has(fallbackLayer))
+                                {
+                                    lt.UpgradeOpen();
+                                    var fbLtr = new LayerTableRecord();
+                                    fbLtr.Name = fallbackLayer;
+                                    lt.Add(fbLtr);
+                                    tr.AddNewlyCreatedDBObject(fbLtr, true);
+                                    layerCount++;
+                                    didMutateDb = true;
+                                }
+                                var seenQa = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                foreach (Entity ent in msEntities)
+                                {
+                                    string h = ent.Handle.Value.ToString("X", CultureInfo.InvariantCulture);
+                                    if (checkDefpoints && string.Equals(ent.Layer, "DEFPOINTS", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        if (canAutoFix) { ent.UpgradeOpen(); ent.Layer = fallbackLayer; fixedCount++; didMutateDb = true; }
+                                        else issues.Add(Issue("QA-01", h, "Majeure", "Entite sur DEFPOINTS"));
+                                    }
+                                    var pl = ent as Polyline;
+                                    if (checkLayer0 && pl != null && ent.Layer == "0")
+                                    {
+                                        if (canAutoFix) { ent.UpgradeOpen(); ent.Layer = fallbackLayer; fixedCount++; didMutateDb = true; }
+                                        else issues.Add(Issue("QA-02", h, "Majeure", "Polyligne sur calque 0"));
+                                    }
+                                    if (checkOpenPoly && pl != null && !pl.Closed)
+                                        issues.Add(Issue("QA-08", h, "Mineure", "Polyligne ouverte"));
+                                    var line = ent as Line;
+                                    if (checkZeroLen && line != null && line.Length <= qaTol)
+                                        issues.Add(Issue("QA-04", h, "Majeure", "Ligne de longueur nulle (<= " + qaTol + ")"));
+                                    var txt = ent as DBText;
+                                    if (txt != null)
+                                    {
+                                        if (checkEmptyText && string.IsNullOrWhiteSpace(txt.TextString))
+                                            issues.Add(Issue("QA-03", h, "Mineure", "Texte vide"));
+                                        else if (minTextH > 0 && txt.Height < minTextH)
+                                            issues.Add(Issue("QA-07", h, "Mineure", "Hauteur texte " + Math.Round(txt.Height, 1) + " < " + minTextH));
+                                    }
+                                    if (checkMissingMark && ent is BlockReference)
+                                    {
+                                        bool hasMark = false;
+                                        foreach (ObjectId attId in ((BlockReference)ent).AttributeCollection)
+                                        {
+                                            if (attId.IsErased) continue;
+                                            var att = tr.GetObject(attId, OpenMode.ForRead) as AttributeReference;
+                                            if (att != null && string.Equals(att.Tag, "MARK", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(att.TextString))
+                                            { hasMark = true; break; }
+                                        }
+                                        if (!hasMark) issues.Add(Issue("QA-05", h, "Majeure", "Attribut MARK manquant"));
+                                    }
+                                    if (checkDuplicates && ent.Bounds.HasValue)
+                                    {
+                                        Point3d mn = ent.Bounds.Value.MinPoint;
+                                        Point3d mx = ent.Bounds.Value.MaxPoint;
+                                        string key = ent.GetRXClass().DxfName + "|" + ent.Layer + "|" +
+                                            Math.Round(mn.X / qaTol) + "|" + Math.Round(mn.Y / qaTol) + "|" +
+                                            Math.Round(mx.X / qaTol) + "|" + Math.Round(mx.Y / qaTol);
+                                        if (!seenQa.Add(key)) issues.Add(Issue("CL-01", h, "Majeure", "Doublon geometrique (OVERKILL tol=" + qaTol + ")"));
+                                    }
+                                }
+                            }
+
+                            if (simulation || !didMutateDb) tr.Abort();
+                            else tr.Commit();
                         }
+
+                        string savedPath = "—";
+                        if (!simulation && didMutateDb)
+                        {
+                            if (!string.IsNullOrEmpty(outDir))
+                            {
+                                savedPath = Path.Combine(outDir, fname);
+                                sideDb.SaveAs(savedPath, DwgVersion.Current);
+                            }
+                            else if (saveInPlace)
+                            {
+                                savedPath = fp;
+                                sideDb.SaveAs(fp, DwgVersion.Current);
+                            }
+                        }
+
+                        int score = Math.Max(0, 100 - issues.Count * 9);
+                        string statusLabel = simulation
+                            ? "Analysé (dry-run)"
+                            : (didMutateDb ? (savedPath != "—" ? "Modifié & enregistré" : "Modifié en mémoire") : "Conforme (lecture)");
+
                         rows.Add(new Dictionary<string, object>
                         {
                             { "Fichier", fname },
-                            { "Statut", simulation ? "Analysé (dry-run)" : "OK" },
+                            { "Chemin", fp },
+                            { "Statut", statusLabel },
                             { "Entités", msCount },
-                            { "Version", sideDb.OriginalFileVersion.ToString() }
+                            { "Version", sideDb.OriginalFileVersion.ToString() },
+                            { "Calques", layerCount },
+                            { "Blocs", blockCount },
+                            { "Score", score },
+                            { "Anomalies", issues.Count },
+                            { "Corrigées", fixedCount },
+                            { "Modifiées", modifiedCount },
+                            { "Sélectionnées", matchedCount },
+                            { "Sauvegardé", savedPath },
+                            { "DuréeMs", Math.Round(sw.Elapsed.TotalMilliseconds, 1) },
+                            { "RésuméWorkflow", stepSummary },
+                            { "Issues", issues }
                         });
                     }
                 }
@@ -1676,7 +2214,19 @@ namespace KJL.AutomationStudio.Bridge.Services
                 {
                     rows.Add(new Dictionary<string, object>
                     {
-                        { "Fichier", fname }, { "Statut", "Échec : " + ex.GetType().Name }, { "Entités", 0 }, { "Version", "?" }
+                        { "Fichier", fname },
+                        { "Chemin", fp },
+                        { "Statut", "Échec : " + ex.Message },
+                        { "Entités", 0 },
+                        { "Version", "?" },
+                        { "Score", 0 },
+                        { "Anomalies", 0 },
+                        { "Corrigées", 0 },
+                        { "Modifiées", 0 },
+                        { "Sélectionnées", 0 },
+                        { "Sauvegardé", "—" },
+                        { "DuréeMs", Math.Round(sw.Elapsed.TotalMilliseconds, 1) },
+                        { "Issues", new object[0] }
                     });
                 }
             }
@@ -1684,7 +2234,8 @@ namespace KJL.AutomationStudio.Bridge.Services
             return new Dictionary<string, object>
             {
                 { "ok", true }, { "simulated", false }, { "simulation", simulation },
-                { "folder", folder }, { "count", rows.Count }, { "rows", rows }
+                { "folder", folder }, { "outputFolder", outDir },
+                { "count", rows.Count }, { "rows", rows }
             };
         }
 
@@ -1718,31 +2269,40 @@ namespace KJL.AutomationStudio.Bridge.Services
             using (doc.LockDocument())
             using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
             {
+                if (PlotFactory.ProcessPlotState != ProcessPlotState.NotPlotting)
+                    throw new InvalidOperationException("Un trace AutoCAD est deja en cours.");
+
                 ObjectId layoutId = LayoutManager.Current.GetLayoutId(layoutName);
                 var layout = (Layout)tr.GetObject(layoutId, OpenMode.ForRead);
-                var pi = new PlotInfo { Layout = layoutId };
-                var ps = new PlotSettings(layout.ModelType);
-                ps.CopyFrom(layout);
-
-                var psv = PlotSettingsValidator.Current;
-                try { psv.SetPlotConfigurationName(ps, "DWG To PDF.pc3", ps.CanonicalMediaName); }
-                catch { psv.SetPlotConfigurationName(ps, "AutoCAD PDF (General Documentation).pc3", ps.CanonicalMediaName); }
-                pi.OverrideSettings = ps;
-
-                var piv = new PlotInfoValidator { MediaMatchingPolicy = MatchingPolicy.MatchEnabled };
-                piv.Validate(pi);
-
-                using (PlotEngine pe = PlotFactory.CreatePublishEngine())
+                using (var pi = new PlotInfo { Layout = layoutId })
+                using (var ps = new PlotSettings(layout.ModelType))
                 {
-                    pe.BeginPlot(null, null);
-                    pe.BeginDocument(pi, doc.Name, null, 1, true, outPath);
-                    var ppi = new PlotPageInfo();
-                    pe.BeginPage(ppi, pi, true, null);
-                    pe.BeginGenerateGraphics(null);
-                    pe.EndGenerateGraphics(null);
-                    pe.EndPage(null);
-                    pe.EndDocument(null);
-                    pe.EndPlot(null);
+                    ps.CopyFrom(layout);
+
+                    var psv = PlotSettingsValidator.Current;
+                    try { psv.SetPlotConfigurationName(ps, "DWG To PDF.pc3", ps.CanonicalMediaName); }
+                    catch { psv.SetPlotConfigurationName(ps, "AutoCAD PDF (General Documentation).pc3", ps.CanonicalMediaName); }
+                    pi.OverrideSettings = ps;
+
+                    using (var piv = new PlotInfoValidator { MediaMatchingPolicy = MatchingPolicy.MatchEnabled })
+                    {
+                        piv.Validate(pi);
+                    }
+
+                    using (PlotEngine pe = PlotFactory.CreatePublishEngine())
+                    {
+                        pe.BeginPlot(null, null);
+                        pe.BeginDocument(pi, doc.Name, null, 1, true, outPath);
+                        using (var ppi = new PlotPageInfo())
+                        {
+                            pe.BeginPage(ppi, pi, true, null);
+                            pe.BeginGenerateGraphics(null);
+                            pe.EndGenerateGraphics(null);
+                            pe.EndPage(null);
+                        }
+                        pe.EndDocument(null);
+                        pe.EndPlot(null);
+                    }
                 }
                 tr.Commit();
             }

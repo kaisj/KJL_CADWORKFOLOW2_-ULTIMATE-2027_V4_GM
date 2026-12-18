@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import {
-  Blocks, Copy, LayoutGrid, Maximize2, Play, Plus, Sparkles, Trash2, Unlink, Workflow,
+  Blocks, CircleDot, Copy, LayoutGrid, Maximize2, Play, Plus, Sparkles, Trash2, Unlink, Workflow,
 } from 'lucide-react';
 import { NODE_CATALOG, catColor } from '../../catalog';
 
@@ -15,12 +15,14 @@ export interface CanvasMenuState {
 interface Props {
   menu: CanvasMenuState;
   nodeLabel?: string;
+  nodeHasBreakpoint?: boolean;
   onClose: () => void;
   onAddNode: (defId: string, wx: number, wy: number) => void;
   onOpenNlp: () => void;
   onAutoLayout: () => void;
   onFitView: () => void;
   onRunNode: (id: string) => void;
+  onToggleBreakpoint: (id: string) => void;
   onOpenPipeline: (id: string) => void;
   onOpenBricks: (id: string) => void;
   onDuplicateNode: (id: string) => void;
@@ -32,8 +34,8 @@ interface Props {
 const QUICK_NODES = ['doc.active', 'sel.advanced', 'pipe.chain', 'qa.audit', 'xl.export', 'core.watch'];
 
 export function CanvasContextMenu({
-  menu, nodeLabel, onClose, onAddNode, onOpenNlp, onAutoLayout, onFitView,
-  onRunNode, onOpenPipeline, onOpenBricks, onDuplicateNode, onDisconnectNode, onDeleteNode, onClearAll,
+  menu, nodeLabel, nodeHasBreakpoint, onClose, onAddNode, onOpenNlp, onAutoLayout, onFitView,
+  onRunNode, onToggleBreakpoint, onOpenPipeline, onOpenBricks, onDuplicateNode, onDisconnectNode, onDeleteNode, onClearAll,
 }: Props) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
@@ -65,6 +67,11 @@ export function CanvasContextMenu({
             </div>
             <button onClick={() => { onRunNode(menu.nodeId!); onClose(); }} className={item}>
               <Play size={13} className="text-emerald-300" /> Exécuter ce nœud
+            </button>
+            <button onClick={() => { onToggleBreakpoint(menu.nodeId!); onClose(); }} className={item}>
+              <CircleDot size={13} className={nodeHasBreakpoint ? 'text-rose-400' : 'text-slate-400'} />
+              {nodeHasBreakpoint ? 'Retirer le point d’arrêt' : 'Poser un point d’arrêt'}
+              <span className="ml-auto font-mono text-[9px] text-slate-500">F9</span>
             </button>
             <button onClick={() => { onOpenBricks(menu.nodeId!); onClose(); }} className={item}>
               <Blocks size={13} className="text-teal-300" /> Gérer les briques

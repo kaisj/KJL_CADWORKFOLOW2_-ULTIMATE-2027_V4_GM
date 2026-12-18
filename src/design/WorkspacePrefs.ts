@@ -23,6 +23,9 @@ export interface WorkspacePrefs {
   bottomHeight: number;
   leftCollapsed: boolean;
   rightCollapsed: boolean;
+  simStepMs: number;
+  smartAnimations: boolean;
+  followActiveNode: boolean;
 }
 
 export const DEFAULT_WORKSPACE_PREFS: WorkspacePrefs = {
@@ -42,6 +45,9 @@ export const DEFAULT_WORKSPACE_PREFS: WorkspacePrefs = {
   // L'inspecteur droit est déployable : fermé par défaut, ouvert à la sélection d'un nœud,
   // replié par Échap ou clic dans le vide du canvas.
   rightCollapsed: true,
+  simStepMs: 520,
+  smartAnimations: true,
+  followActiveNode: true,
 };
 
 const STORAGE_KEY = 'kjl-workspace-prefs-v1';
@@ -108,6 +114,7 @@ export class WorkspacePrefsManager {
     if (!root) return;
     root.dataset.density = this.prefs.density;
     root.dataset.motion = this.prefs.motion;
+    root.dataset.smartAnim = this.prefs.smartAnimations ? 'on' : 'off';
     root.dataset.glass = this.prefs.glass ? 'on' : 'off';
     root.dataset.grid = this.prefs.gridStyle;
   }
@@ -130,6 +137,9 @@ export class WorkspacePrefsManager {
       bottomHeight: typeof raw.bottomHeight === 'number' && Number.isFinite(raw.bottomHeight) ? clamp(raw.bottomHeight, 112, 420) : d.bottomHeight,
       leftCollapsed: typeof raw.leftCollapsed === 'boolean' ? raw.leftCollapsed : d.leftCollapsed,
       rightCollapsed: typeof raw.rightCollapsed === 'boolean' ? raw.rightCollapsed : d.rightCollapsed,
+      simStepMs: typeof raw.simStepMs === 'number' && Number.isFinite(raw.simStepMs) ? clamp(raw.simStepMs, 0, 2000) : d.simStepMs,
+      smartAnimations: typeof raw.smartAnimations === 'boolean' ? raw.smartAnimations : d.smartAnimations,
+      followActiveNode: typeof raw.followActiveNode === 'boolean' ? raw.followActiveNode : d.followActiveNode,
     };
   }
 

@@ -290,6 +290,69 @@ class TestBridgeApiSecurity(unittest.TestCase):
         self.assertNotIn("-AuthToken", args)
         self.assertEqual(run_ps.call_args.kwargs.get("extra_env"), {"KJL_BRIDGE_AUTH_TOKEN": TEST_TOKEN})
 
+    def test_sessions_registre_local_et_correlation_sans_bridge(self):
+        sessions_dir = Path(self.tmp.name) / "KJLAutomationStudio" / "sessions"
+        sessions_dir.mkdir(parents=True, exist_ok=True)
+        # Port hors plage par défaut mais enregistré par un vrai PID vivant
+        (sessions_dir / "port_5400.json").write_text(json.dumps({
+            "port": 5400,
+            "pid": os.getpid(),
+            "appId": bd.DEFAULT_APP_ID,
+            "service": bd.DEFAULT_BUNDLE_NAME,
+            "target": "R24.3 (2024 / net48)",
+        }), encoding="utf-8")
+
+        def fake_urlopen(req, timeout=0):
+            url = req.full_url
+            if url == "http://127.0.0.1:5400/health":
+                return FakeResponse(json.dumps({
+                    "ok": True, "simulated": False, "appId": bd.DEFAULT_APP_ID, "service": bd.DEFAULT_BUNDLE_NAME,
+                    "version": "3.0.0", "target": "R24.3 (2024 / net48)", "pid": os.getpid(), "isForeground": True, "lastActivityUtcMs": 3000,
+                }).encode())
+            if url == "http://127.0.0.1:5400/api/v1/documents":
+                return FakeResponse(json.dumps({
+                    "ok": True, "simulated": False, "activeDocument": "LOT_A.dwg",
+                    "documents": [{"name": "LOT_A.dwg", "path": "C:\\P\\LOT_A.dwg", "identity": "IDA", "isActive": True}],
+                }).encode())
+            raise OSError("connection refused")
+
+        running = [
+            {"pid": os.getpid(), "name": "acad", "path": r"C:\Program Files\Autodesk\AutoCAD 2024\acad.exe", "title": "Autodesk AutoCAD 2024 - [LOT_A.dwg]"},
+            {"pid": 99441, "name": "acad", "path": r"C:\Program Files\Autodesk\AutoCAD 2026\acad.exe", "title": "Autodesk AutoCAD 2026 - [FACADE_SUD.dwg *]"},
+        ]
+        installed = [
+            {"year": 2024, "series": "R24.3", "name": "AutoCAD 2024", "exePath": r"C:\Program Files\Autodesk\AutoCAD 2024\acad.exe", "exeExists": True, "supported": True, "isLt": False, "pluginForThisVersion": True, "runningInstances": 0},
+            {"year": 2026, "series": "R25.1", "name": "AutoCAD 2026", "exePath": r"C:\Program Files\Autodesk\AutoCAD 2026\acad.exe", "exeExists": True, "supported": True, "isLt": False, "pluginForThisVersion": False, "runningInstances": 0},
+        ]
+
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": self.tmp.name}, clear=False), \
+             mock.patch.object(bd, "_get_running_acad_processes", return_value=running), \
+             mock.patch.object(bd, "_get_cached_installed_versions", return_value=installed), \
+             mock.patch.object(bd.urllib.request, "urlopen", side_effect=fake_urlopen):
+            res = self.client.get("/api/bridge/sessions", headers=self.auth_headers())
+
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        self.assertEqual(len(body["sessions"]), 1)
+        self.assertEqual(body["sessions"][0]["port"], 5400)
+        self.assertEqual(body["sessions"][0]["activeDocument"], "LOT_A.dwg")
+        self.assertEqual(len(body["unbridgedProcesses"]), 1)
+        self.assertEqual(body["unbridgedProcesses"][0]["pid"], 99441)
+        self.assertEqual(body["unbridgedProcesses"][0]["year"], 2026)
+        self.assertEqual(body["unbridgedProcesses"][0]["inferredDocument"], "FACADE_SUD.dwg")
+        self.assertFalse(body["unbridgedProcesses"][0]["pluginForThisVersion"])
+
+    def test_focus_pid_valide_authentification_et_liste_autocad(self):
+        unauth = self.client.post("/api/bridge/sessions/focus-pid", json={"pid": 1234}, headers={"Origin": GOOD_ORIGIN})
+        self.assertEqual(unauth.status_code, 401)
+
+        bad_pid = self.client.post("/api/bridge/sessions/focus-pid", json={"pid": -5}, headers=self.auth_headers())
+        self.assertEqual(bad_pid.status_code, 400)
+
+        with mock.patch.object(bd, "_get_running_acad_processes", return_value=[{"pid": 5555, "name": "acad", "path": "", "title": "AutoCAD"}]):
+            non_cad = self.client.post("/api/bridge/sessions/focus-pid", json={"pid": 9999}, headers=self.auth_headers())
+            self.assertEqual(non_cad.status_code, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

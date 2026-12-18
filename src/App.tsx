@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Play, Square, Bug, Save, Undo2, Redo2, Upload, Search, Plus, Trash2, Copy, X,
   ChevronDown, ChevronRight, Eye, Maximize2, Minimize2, Crosshair,
@@ -6,7 +6,7 @@ import {
   File, Network, Workflow, Terminal, History, BarChart3, CheckCircle2,
   Clock, Zap, Loader2, PlugZap, Server, Database, Sparkles, Info,
   FileText, GitBranch, Blocks, RefreshCw, Palette, PanelLeftClose, PanelLeftOpen, PanelRightClose,
-  PanelRightOpen, FolderKanban, FilePlus2, Broom,
+  PanelRightOpen, FolderKanban, FilePlus2, Broom, CircleDot, FolderArchive, Gauge,
 } from 'lucide-react';
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import {
@@ -19,17 +19,39 @@ import {
 import { WNode, WEdge, executeNodeAsync, topoSort, asEnts } from './engine';
 import { NlpAssistant } from './components/NlpAssistant';
 import { buildWorkflow, type NlpStep } from './nlp/nlpEngine';
+import { loadMemory, saveMemory } from './nlp/nlpMemory';
 import { BrickInspector } from './components/BrickInspector';
 import { PipelineModal } from './components/PipelineModal';
 import {
   ArchStudio, BatchStudio, BlockStudio, ExcelStudio, GeometryStudio, LayerStudio,
-  PythonStudio, QaStudio, SelectionStudio, computeLocalQaIssues,
+  PythonStudio, QaStudio, SelectionStudio,
 } from './components/Studios';
+import { StepDebuggerBar } from './components/StepDebuggerBar';
+import { PortDataInspector } from './components/PortDataInspector';
+import { ProjectManagerModal } from './components/ProjectManagerModal';
+import {
+  type QaProfile, BUILTIN_QA_PROFILES, cloneQaProfile, evaluateLocalQaWithProfile,
+  loadActiveQaProfileId, loadAllQaProfiles, saveActiveQaProfileId, saveCustomQaProfiles,
+} from './utils/qaEngine';
+import { type BatchJobConfig, DEFAULT_BATCH_JOB_CONFIG } from './utils/batchWorkflow';
+import {
+  type DebugState, buildDebugQueue, clearAllBreakpoints, countBreakpoints, toggleNodeBreakpoint,
+} from './utils/workflowDebug';
+import {
+  type KjlProjectBundle, type ProjectSnapshotRecord, buildProjectBundle, deleteProjectSnapshot,
+  listProjectSnapshots, parseProjectOrWorkflowJson, saveProjectSnapshot,
+} from './utils/projectBundle';
+import { loadRenamePresets, saveCustomRenamePresets } from './utils/blockRenameEngine';
+import { BlockNameCombobox } from './components/BlockNameCombobox';
+import { buildAvailableBlockOptions } from './utils/blockOptions';
+import { SimSpeedPopover } from './components/SimSpeedPopover';
+import { computeSimulationTimings, formatSpeedBadge, getWireFlowDurationSec } from './utils/simFlow';
 import { BridgeStudio } from './bridge/BridgeStudio';
 import { ACAD_RELEASES, BridgeSettings, DEFAULT_BRIDGE_PORT, migrateLegacyBridgeSettings, resolveEnvPluginsRoot } from './bridge/acadMatrix';
 import {
-  BRIDGE_PORT_SPAN, LiveBlockRow, LiveCadSession, LiveDwgSnapshot, LiveOpenDoc,
-  callLiveEndpoint, discoverLiveSessions, switchLiveSessionDocument, syncDocumentFromLiveBridge,
+  BRIDGE_PORT_SPAN, InstalledCadVersion, LiveBlockRow, LiveCadSession, LiveDwgSnapshot, LiveOpenDoc,
+  UnbridgedCadProcess, callLiveEndpoint, discoverLiveSessions, focusUnbridgedCadProcess,
+  switchLiveSessionDocument, syncDocumentFromLiveBridge,
 } from './bridge/bridgeClient';
 import { CadSessionSwitcher } from './components/CadSessionSwitcher';
 import { workspacePrefs, DEFAULT_WORKSPACE_PREFS } from './design/WorkspacePrefs';
@@ -44,6 +66,10 @@ import { SmartCanvasDock } from './design/components/SmartCanvasDock';
 import { CanvasContextMenu, type CanvasMenuState } from './design/components/CanvasContextMenu';
 import { InteractiveMinimap } from './design/components/InteractiveMinimap';
 import { TemplatesPopover, type TemplateEntry } from './design/components/TemplatesPopover';
+import {
+  type BoxSelectionMode, type WorldRect, computeBoxSelectedNodeIds,
+  getMarqueeMode, mergeBoxSelectionIds, normalizeBoxRect,
+} from './utils/canvasSelection';
 
 /* ---------------- helpers ---------------- */
 const uid = () => Math.random().toString(36).slice(2, 10);
@@ -320,6 +346,7 @@ export default function App() {
             ...n,
             x: Number.isFinite(Number(n.x)) ? Number(n.x) : 40,
             y: Number.isFinite(Number(n.y)) ? Number(n.y) : 40,
+            breakpoint: Boolean(n.breakpoint),
             params: sanitizeWorkflowParams(n.params),
             bricks: sanitizeWorkflowBricks(n.bricks),
             state: 'idle' as const,
@@ -342,7 +369,13 @@ export default function App() {
   const [nodes, setNodes] = useState<WNode[]>(initial.nodes);
   const [edges, setEdges] = useState<WEdge[]>(initial.edges);
   const [mode, setMode] = useState<Mode>('workflow');
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const selectedId = selectedIds.length ? selectedIds[selectedIds.length - 1] : null;
+  const setSelectedId = (id: string | null) => setSelectedIds(id ? [id] : []);
+  const [canvasTool, setCanvasTool] = useState<'select' | 'pan'>('select');
+  const [spacePan, setSpacePan] = useState(false);
+  const [selectionBox, setSelectionBox] = useState<{ mode: BoxSelectionMode; rect: WorldRect; count: number } | null>(null);
+  const marqueeCleanupRef = useRef<(() => void) | null>(null);
   const [view, setView] = useState({ x: 24, y: 16, k: 0.82 });
   const [search, setSearch] = useState('');
   const [libTab, setLibTab] = useState<'nodes' | 'bricks'>('nodes');
@@ -352,6 +385,8 @@ export default function App() {
   const [showNlp, setShowNlp] = useState(false);
   const [liveDocName, setLiveDocName] = useState<string | null>(null);
   const [liveSessions, setLiveSessions] = useState<LiveCadSession[]>([]);
+  const [unbridgedProcesses, setUnbridgedProcesses] = useState<UnbridgedCadProcess[]>([]);
+  const [installedVersions, setInstalledVersions] = useState<InstalledCadVersion[]>([]);
   const [scanningSessions, setScanningSessions] = useState(false);
   const [switchingSessionKey, setSwitchingSessionKey] = useState<string | null>(null);
   const [catOpen, setCatOpen] = useState<Record<string, boolean>>({ document: true, selection: true, pipeline: true, reader: true, geometry: true, core: true });
@@ -416,11 +451,16 @@ export default function App() {
   const theme = useTheme();
   const prefs = useWorkspacePrefs();
   const [showTheme, setShowTheme] = useState(false);
+  const [showSimSpeed, setShowSimSpeed] = useState(false);
   const [showTemplates, setShowTemplates] = useState(false);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [waitingNodeId, setWaitingNodeId] = useState<string | null>(null);
+  const [receivingNodeId, setReceivingNodeId] = useState<string | null>(null);
+  const [flowingEdgeIds, setFlowingEdgeIds] = useState<Set<string>>(() => new Set());
+  const [justStateMap, setJustStateMap] = useState<Record<string, 'success' | 'error'>>({});
+  const [autoFollowActive, setAutoFollowActive] = useState(false);
   const [runProgress, setRunProgress] = useState(0);
   const [ctxMenu, setCtxMenu] = useState<CanvasMenuState | null>(null);
   const [logFilter, setLogFilter] = useState<'all' | LogKind>('all');
@@ -431,14 +471,94 @@ export default function App() {
     { id: uid(), time: '—', kind: 'info', msg: 'Mode initial : démo locale (aucun faux « connecté »). Passez en « Bridge Réel (Live) » et lancez les 12 tests HTTP réels pour vérifier l’identité unique du plugin.' },
     { id: uid(), time: '—', kind: 'info', msg: 'Astuce : clic droit sur le canvas ou un nœud pour le menu rapide · Ctrl+K pour l’assistant NLP · F pour ajuster la vue.' },
   ]);
+  const [qaProfiles, setQaProfiles] = useState<QaProfile[]>(() => loadAllQaProfiles());
+  const [activeQaProfileId, setActiveQaProfileId] = useState<string>(() => loadActiveQaProfileId());
+  const [batchConfig, setBatchConfig] = useState<BatchJobConfig>(() => {
+    try {
+      const raw = localStorage.getItem('kjl-batch-config-v1');
+      if (raw) {
+        const p = JSON.parse(raw) as Partial<BatchJobConfig>;
+        if (p && typeof p === 'object') return { ...DEFAULT_BATCH_JOB_CONFIG, ...p };
+      }
+    } catch { /* ignore */ }
+    return { ...DEFAULT_BATCH_JOB_CONFIG };
+  });
+  useEffect(() => {
+    try { localStorage.setItem('kjl-batch-config-v1', JSON.stringify(batchConfig)); } catch { /* quota */ }
+  }, [batchConfig]);
+  const [projectSnapshots, setProjectSnapshots] = useState<ProjectSnapshotRecord[]>(() => listProjectSnapshots());
+  const [showProjectModal, setShowProjectModal] = useState(false);
+  const [debugState, setDebugState] = useState<DebugState>('idle');
+  const [pausedNodeId, setPausedNodeId] = useState<string | null>(null);
+  const [pausedReason, setPausedReason] = useState<'step' | 'breakpoint' | null>(null);
+  const [debugQueueIds, setDebugQueueIds] = useState<string[]>([]);
+  const debugResumeRef = useRef<((choice: 'step' | 'continue' | 'stop') => void) | null>(null);
   const [savedAt, setSavedAt] = useState<string>('autosave activé');
   const [wire, setWire] = useState<{ from: string; fromPort: string; x: number; y: number } | null>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const logRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef(false);
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const justTimersRef = useRef<Record<string, number>>({});
+  const followTimerRef = useRef<number | null>(null);
   const undoStack = useRef<string[]>([]); const redoStack = useRef<string[]>([]);
   const [, setHistTick] = useState(0);
+
+  useEffect(() => () => {
+    Object.values(justTimersRef.current).forEach(t => window.clearTimeout(t));
+    if (followTimerRef.current !== null) window.clearTimeout(followTimerRef.current);
+  }, []);
+
+  const triggerJustState = (nodeId: string, kind: 'success' | 'error') => {
+    if (!prefsRef.current.smartAnimations || prefsRef.current.motion === 'reduced') return;
+    const prev = justTimersRef.current[nodeId];
+    if (prev !== undefined) window.clearTimeout(prev);
+    setJustStateMap(m => ({ ...m, [nodeId]: kind }));
+    justTimersRef.current[nodeId] = window.setTimeout(() => {
+      setJustStateMap(m => {
+        if (!(nodeId in m)) return m;
+        const next = { ...m };
+        delete next[nodeId];
+        return next;
+      });
+      delete justTimersRef.current[nodeId];
+    }, 680);
+  };
+
+  const smoothEnsureNodeVisible = (node: WNode) => {
+    if (!prefsRef.current.followActiveNode) return;
+    const r = canvasRef.current?.getBoundingClientRect();
+    if (!r || r.width < 200 || r.height < 160) return;
+    const v = viewRef.current;
+    const nh = nodeHeight(node);
+    const sx1 = node.x * v.k + v.x;
+    const sy1 = node.y * v.k + v.y;
+    const sx2 = (node.x + NODE_W) * v.k + v.x;
+    const sy2 = (node.y + nh) * v.k + v.y;
+    const marginX = 72;
+    const marginTop = 68;
+    const marginBottom = 110;
+    if (sx1 >= marginX && sx2 <= r.width - marginX && sy1 >= marginTop && sy2 <= r.height - marginBottom) {
+      return;
+    }
+    const cx = node.x + NODE_W / 2;
+    const cy = node.y + nh / 2;
+    setAutoFollowActive(true);
+    setView(prev => ({
+      ...prev,
+      x: Math.round(r.width / 2 - cx * prev.k),
+      y: Math.round(r.height / 2 - cy * prev.k - 16),
+    }));
+    if (followTimerRef.current !== null) window.clearTimeout(followTimerRef.current);
+    followTimerRef.current = window.setTimeout(() => {
+      setAutoFollowActive(false);
+      followTimerRef.current = null;
+    }, 520);
+  };
 
   const log = (msg: string, kind: LogKind = 'info') => {
     const time = new Date().toLocaleTimeString('fr-FR', { hour12: false });
@@ -457,13 +577,13 @@ export default function App() {
     return () => ro.disconnect();
   }, [mode]);
   useEffect(() => { if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight; }, [logs, bottomTab, logFilter]);
-  // Inspecteur droit déployable : s'ouvre automatiquement à la sélection d'un nœud.
+  // Inspecteur droit déployable : s'ouvre automatiquement à la sélection d'un nœud unique.
   useEffect(() => {
-    if (selectedId && mode === 'workflow' && prefs.rightCollapsed) {
+    if (selectedIds.length === 1 && mode === 'workflow' && prefs.rightCollapsed) {
       workspacePrefs.update({ rightCollapsed: false });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedId, mode]);
+  }, [selectedIds, mode]);
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setShowNlp(v => !v); }
@@ -471,10 +591,36 @@ export default function App() {
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
   }, []);
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (mode !== 'workflow' || e.code !== 'Space') return;
+      const tag = (e.target as HTMLElement)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      e.preventDefault();
+      setSpacePan(true);
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') setSpacePan(false);
+    };
+    const onBlur = () => setSpacePan(false);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+      marqueeCleanupRef.current?.();
+    };
+  }, [mode]);
   // Surveillance temps réel multi-sessions (détection AutoCAD ⇄ Studio + sync DWG automatique).
   useEffect(() => {
     if (bridgeSettings.runMode !== 'live' || mode === 'bridge') {
-      if (bridgeSettings.runMode !== 'live') setLiveSessions([]);
+      if (bridgeSettings.runMode !== 'live') {
+        setLiveSessions([]);
+        setUnbridgedProcesses([]);
+        setInstalledVersions([]);
+      }
       refreshSessionsFnRef.current = null;
       return;
     }
@@ -504,22 +650,32 @@ export default function App() {
           basePort,
           ports,
           timeoutMs: forceFull ? 1600 : 1000,
+          force: forceFull,
         });
         if (!alive) return;
 
         const sessions = disc.sessions;
         knownPorts = sessions.map(s => s.port);
         setLiveSessions(sessions);
+        setUnbridgedProcesses(disc.unbridgedProcesses);
+        setInstalledVersions(disc.installedVersions);
 
         if (sessions.length === 0) {
           setConnected(false);
           setLiveDocName(null);
           const conflict = disc.conflicts[0];
-          const nextKey = conflict ? `conflict:${conflict.port}:${conflict.appId}` : 'down';
+          const unbCount = disc.unbridgedProcesses.length;
+          const nextKey = conflict
+            ? `conflict:${conflict.port}:${conflict.appId}`
+            : unbCount > 0
+              ? `unbridged:${disc.unbridgedProcesses.map(p => p.pid).join(',')}`
+              : 'down';
           if (nextKey !== prevStatusKey) {
             prevStatusKey = nextKey;
             if (conflict) {
               log(`Conflit de plugin sur :${conflict.port} — ${conflict.service || '?'} (${conflict.appId || '?'}) détecté au lieu de ${bridgeSettings.bundleName} !`, 'error');
+            } else if (unbCount > 0) {
+              log(`${unbCount} fenêtre(s) AutoCAD ouverte(s) sans Bridge détectée(s) — cliquez « Déployer → » ou tapez ${bridgeSettings.commandPrefix || 'KJLASTUDIO_'}START dans AutoCAD.`, 'warn');
             } else {
               log(`Bridge dédié injoignable sur 127.0.0.1:${basePort}–${Math.min(65535, basePort + BRIDGE_PORT_SPAN - 1)} (surveillance temps réel)`, 'warn');
             }
@@ -634,24 +790,57 @@ export default function App() {
   const undo = () => { const prev = undoStack.current.pop(); if (!prev) return; redoStack.current.push(snapshot()); applySnap(prev); setHistTick(t => t + 1); };
   const redo = () => { const nxt = redoStack.current.pop(); if (!nxt) return; undoStack.current.push(snapshot()); applySnap(nxt); setHistTick(t => t + 1); };
 
-  const selected = nodes.find(n => n.id === selectedId) || null;
+  const selected = selectedIds.length === 1 ? (nodes.find(n => n.id === selectedIds[0]) || null) : null;
   const selDef: NodeDef | null = selected ? nodeDef(selected.defId) : null;
+
+  const availableBlockOptions = useMemo(
+    () => buildAvailableBlockOptions({ blocks, entities, isLive: bridgeSettings.runMode === 'live' }),
+    [blocks, entities, bridgeSettings.runMode],
+  );
 
   /* ----- workflow mutations ----- */
   const addNode = (defId: string, wx: number, wy: number) => {
     pushHistory();
     const n = makeNode(defId, Math.round(wx), Math.round(wy));
+    if (defId === 'block.count' && availableBlockOptions.length > 0) {
+      const curName = String(n.params.blockName || '').trim().toLowerCase();
+      if (!availableBlockOptions.some(b => b.name.toLowerCase() === curName)) {
+        n.params.blockName = availableBlockOptions[0].name;
+      }
+    }
     setNodes(ns => [...ns, n]); setSelectedId(n.id);
     log(`Nœud ajouté : ${nodeDef(defId).code}`, 'node');
     return n;
   };
-  const deleteNode = (id: string) => { pushHistory(); setNodes(ns => ns.filter(n => n.id !== id)); setEdges(es => es.filter(e => e.from !== id && e.to !== id)); if (selectedId === id) setSelectedId(null); log('Nœud supprimé (et ses connexions)'); };
-  const duplicateNode = (n: WNode) => {
+  const deleteNodes = (ids: string[]) => {
+    if (!ids.length) return;
+    const idSet = new Set(ids);
     pushHistory();
-    const clonedBricks = (n.bricks || []).map(b => ({ ...b, id: 'brk_' + uid(), params: { ...b.params } }));
-    const c = makeNode(n.defId, n.x + 36, n.y + 36, { ...n.params }, clonedBricks);
-    setNodes(ns => [...ns, c]); setSelectedId(c.id); log(`Nœud dupliqué : ${nodeDef(n.defId).code}`);
+    setNodes(ns => ns.filter(n => !idSet.has(n.id)));
+    setEdges(es => es.filter(e => !idSet.has(e.from) && !idSet.has(e.to)));
+    setSelectedIds(prev => prev.filter(id => !idSet.has(id)));
+    log(ids.length > 1 ? `${ids.length} nœuds supprimés (et leurs connexions)` : 'Nœud supprimé (et ses connexions)');
   };
+  const deleteNode = (id: string) => deleteNodes([id]);
+  const duplicateNodes = (list: WNode[]) => {
+    if (!list.length) return;
+    pushHistory();
+    const idMap = new Map<string, string>();
+    const created = list.map(n => {
+      const clonedBricks = (n.bricks || []).map(b => ({ ...b, id: 'brk_' + uid(), params: { ...b.params } }));
+      const c = makeNode(n.defId, n.x + 36, n.y + 36, { ...n.params }, clonedBricks);
+      idMap.set(n.id, c.id);
+      return c;
+    });
+    const internalEdges = edges
+      .filter(e => idMap.has(e.from) && idMap.has(e.to))
+      .map(e => ({ ...e, id: uid(), from: idMap.get(e.from)!, to: idMap.get(e.to)! }));
+    setNodes(ns => [...ns, ...created]);
+    if (internalEdges.length) setEdges(es => [...es, ...internalEdges]);
+    setSelectedIds(created.map(c => c.id));
+    log(created.length > 1 ? `${created.length} nœuds dupliqués` : `Nœud dupliqué : ${nodeDef(list[0].defId).code}`);
+  };
+  const duplicateNode = (n: WNode) => duplicateNodes([n]);
   const updateParam = (id: string, key: string, val: string | number | boolean) => setNodes(ns => ns.map(n => n.id === id ? { ...n, params: { ...n.params, [key]: val }, state: n.state === 'success' ? 'ready' : n.state } : n));
   const updateBricks = (id: string, bricks: NodeBrick[]) => {
     pushHistory();
@@ -763,6 +952,27 @@ export default function App() {
       setSwitchingSessionKey(null);
     }
   };
+  const handleFocusUnbridged = async (proc: UnbridgedCadProcess) => {
+    const key = `pid:${proc.pid}`;
+    if (switchingSessionKey !== null) return;
+    setSwitchingSessionKey(key);
+    try {
+      const res = await focusUnbridgedCadProcess(bridgeSettings, proc.pid);
+      const label = proc.year ? `AutoCAD ${proc.year}` : (proc.name || 'AutoCAD');
+      if (!res.ok) {
+        log(`Impossible d’activer ${label} (PID ${proc.pid}) : ${res.error}`, 'error');
+        return;
+      }
+      log(
+        `${label} (PID ${proc.pid}) mis au premier plan${proc.inferredDocument ? ` · ${proc.inferredDocument}` : ''}`
+        + (proc.isLt ? ' — AutoCAD LT ne supporte pas le plugin .NET.' : proc.pluginForThisVersion ? ` — tapez ${bridgeSettings.commandPrefix || 'KJLASTUDIO_'}START dans AutoCAD pour activer le bridge.` : ' — ouvrez « Bridge C# » pour déployer le plugin.'),
+        'info',
+      );
+      refreshSessionsFnRef.current?.(true);
+    } finally {
+      setSwitchingSessionKey(null);
+    }
+  };
   const disconnect = (edgeId: string) => {
     pushHistory();
     setEdges(es => es.filter(e => e.id !== edgeId));
@@ -779,7 +989,7 @@ export default function App() {
 
   /* ----- sélection & inspecteur déployable (fermé par défaut) ----- */
   const clearSelectionAndCollapse = () => {
-    setSelectedId(null);
+    setSelectedIds([]);
     setSelectedEdgeId(null);
     workspacePrefs.update({ rightCollapsed: true });
   };
@@ -905,14 +1115,61 @@ export default function App() {
     setView({ k: k2, x: mx - wx * k2, y: my - wy * k2 });
   };
   const onCanvasPointerDown = (e: React.PointerEvent) => {
-    if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('[data-node],[data-overlay],[data-edge-hit]')) return;
-    clearSelectionAndCollapse();
+    const wantsPan = e.button === 1 || (e.button === 0 && (canvasTool === 'pan' || spacePan));
+    if (wantsPan) {
+      if (e.button === 1) e.preventDefault();
+      setCtxMenu(null);
+      const sx = e.clientX, sy = e.clientY, ox = view.x, oy = view.y;
+      const move = (ev: PointerEvent) => setView(v => ({ ...v, x: ox + ev.clientX - sx, y: oy + ev.clientY - sy }));
+      const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+      return;
+    }
+    if (e.button !== 0) return;
+
     setCtxMenu(null);
-    const sx = e.clientX, sy = e.clientY, ox = view.x, oy = view.y;
-    const move = (ev: PointerEvent) => setView(v => ({ ...v, x: ox + ev.clientX - sx, y: oy + ev.clientY - sy }));
-    const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); };
-    window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
+    const sx = e.clientX, sy = e.clientY;
+    const startW = toWorld(sx, sy);
+    const additive = e.shiftKey;
+    const baseIds = additive ? [...selectedIds] : [];
+    const nodesSnapshot = nodes;
+    let activeMarquee = false;
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', move);
+      window.removeEventListener('pointerup', up);
+      marqueeCleanupRef.current = null;
+      setSelectionBox(null);
+    };
+
+    const move = (ev: PointerEvent) => {
+      const dist = Math.hypot(ev.clientX - sx, ev.clientY - sy);
+      if (!activeMarquee && dist < 5) return;
+      if (!activeMarquee) {
+        activeMarquee = true;
+        setSelectedEdgeId(null);
+      }
+      const curW = toWorld(ev.clientX, ev.clientY);
+      const rect = normalizeBoxRect(startW, curW);
+      const boxMode = getMarqueeMode(startW.x, curW.x);
+      const matched = computeBoxSelectedNodeIds(nodesSnapshot, rect, boxMode, NODE_W, nodeHeight);
+      setSelectionBox({ mode: boxMode, rect, count: matched.length });
+      setSelectedIds(mergeBoxSelectionIds(baseIds, matched, additive));
+    };
+
+    const up = () => {
+      cleanup();
+      if (!activeMarquee && !additive) {
+        clearSelectionAndCollapse();
+      }
+    };
+
+    marqueeCleanupRef.current?.();
+    marqueeCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', move);
+    window.addEventListener('pointerup', up);
   };
   const onCanvasContextMenu = (e: React.MouseEvent) => {
     if ((e.target as HTMLElement).closest('[data-overlay]')) return;
@@ -920,27 +1177,41 @@ export default function App() {
     const w = toWorld(e.clientX, e.clientY);
     const nodeEl = (e.target as HTMLElement).closest('[data-node]') as HTMLElement | null;
     const nodeId = nodeEl?.dataset.nodeid ?? null;
-    if (nodeId) setSelectedId(nodeId);
+    if (nodeId && !selectedIds.includes(nodeId)) setSelectedId(nodeId);
     setCtxMenu({ x: e.clientX, y: e.clientY, worldX: Math.round(w.x), worldY: Math.round(w.y), nodeId });
   };
   const startNodeDrag = (e: React.PointerEvent, n: WNode) => {
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('[data-port],[data-nodrag]')) return;
     e.preventDefault();
-    setSelectedId(n.id);
     setSelectedEdgeId(null);
     setCtxMenu(null);
-    const w0 = toWorld(e.clientX, e.clientY); const ox = n.x, oy = n.y;
+
+    const alreadySelected = selectedIds.includes(n.id);
+    if (e.shiftKey) {
+      setSelectedIds(prev => (prev.includes(n.id) ? prev.filter(id => id !== n.id) : [...prev, n.id]));
+      return;
+    }
+    const dragIds = alreadySelected && selectedIds.length > 1 ? [...selectedIds] : [n.id];
+    if (!alreadySelected) setSelectedId(n.id);
+
+    const w0 = toWorld(e.clientX, e.clientY);
+    const ox = n.x, oy = n.y;
+    const dragOrigins = new Map(nodes.filter(x => dragIds.includes(x.id)).map(x => [x.id, { x: x.x, y: x.y }]));
     let moved = false;
     const move = (ev: PointerEvent) => {
       if (!moved) { moved = true; pushHistory(); setDraggingId(n.id); }
       const w = toWorld(ev.clientX, ev.clientY);
-      const nx = ox + w.x - w0.x, ny = oy + w.y - w0.y;
-      setNodes(ns => ns.map(x => x.id === n.id ? {
-        ...x,
-        x: ev.altKey ? Math.round(nx) : workspacePrefs.snap(nx),
-        y: ev.altKey ? Math.round(ny) : workspacePrefs.snap(ny),
-      } : x));
+      const rawAnchorX = ox + w.x - w0.x;
+      const rawAnchorY = oy + w.y - w0.y;
+      const snappedAnchorX = ev.altKey ? Math.round(rawAnchorX) : workspacePrefs.snap(rawAnchorX);
+      const snappedAnchorY = ev.altKey ? Math.round(rawAnchorY) : workspacePrefs.snap(rawAnchorY);
+      const stepX = snappedAnchorX - ox;
+      const stepY = snappedAnchorY - oy;
+      setNodes(ns => ns.map(x => {
+        const orig = dragOrigins.get(x.id);
+        return orig ? { ...x, x: orig.x + stepX, y: orig.y + stepY } : x;
+      }));
     };
     const up = () => {
       setDraggingId(null);
@@ -968,7 +1239,84 @@ export default function App() {
     window.addEventListener('pointermove', move); window.addEventListener('pointerup', up);
   };
 
-  /* ----- execution ----- */
+  /* ----- execution & step debugger ----- */
+  const activeQaProfile = qaProfiles.find(p => p.id === activeQaProfileId) || qaProfiles[0] || BUILTIN_QA_PROFILES[0];
+  const handleSelectQaProfile = (id: string) => {
+    setActiveQaProfileId(id);
+    saveActiveQaProfileId(id);
+  };
+  const handleSaveCustomQaProfile = (profile: QaProfile) => {
+    const clean = cloneQaProfile({ ...profile, builtin: false });
+    setQaProfiles(prev => {
+      const exists = prev.some(p => p.id === clean.id);
+      const next = exists ? prev.map(p => (p.id === clean.id ? clean : p)) : [...prev, clean];
+      saveCustomQaProfiles(next);
+      return next;
+    });
+    setActiveQaProfileId(clean.id);
+    saveActiveQaProfileId(clean.id);
+    log(`Profil QA/QC « ${clean.name} » enregistré`, 'success');
+  };
+  const handleDeleteCustomQaProfile = (id: string) => {
+    setQaProfiles(prev => {
+      const next = prev.filter(p => p.id !== id || p.builtin);
+      saveCustomQaProfiles(next);
+      if (activeQaProfileId === id && next[0]) {
+        setActiveQaProfileId(next[0].id);
+        saveActiveQaProfileId(next[0].id);
+      }
+      return next;
+    });
+    log('Profil QA/QC personnalisé supprimé', 'info');
+  };
+
+  const handleToggleBreakpoint = (id: string) => {
+    const target = nodes.find(n => n.id === id);
+    if (!target) return;
+    const nextVal = !target.breakpoint;
+    setNodes(ns => toggleNodeBreakpoint(ns, id));
+    log(`${nextVal ? 'Point d’arrêt posé sur' : 'Point d’arrêt retiré de'} ${nodeDef(target.defId).code}`, 'info');
+  };
+  const handleClearAllBreakpoints = () => {
+    setNodes(ns => clearAllBreakpoints(ns));
+    log('Tous les points d’arrêt ont été supprimés.', 'info');
+  };
+  const stepNextDebug = () => { debugResumeRef.current?.('step'); };
+  const continueDebug = () => { debugResumeRef.current?.('continue'); };
+  const pauseForDebug = (nodeId: string, nodeCode: string, reason: 'step' | 'breakpoint'): Promise<'step' | 'continue' | 'stop'> => {
+    setDebugState('paused');
+    setPausedNodeId(nodeId);
+    setPausedReason(reason);
+    setSelectedId(nodeId);
+    setInspTab('io');
+    workspacePrefs.update({ rightCollapsed: false });
+    log(
+      reason === 'breakpoint'
+        ? `⏸ Point d’arrêt atteint avant ${nodeCode} — inspectez I/O puis F10 (Pas suivant) ou F5 (Continuer)`
+        : `⏸ Pause pas-à-pas avant ${nodeCode} — F10 pour exécuter, F5 pour continuer`,
+      'warn',
+    );
+    return new Promise(resolve => {
+      debugResumeRef.current = (choice) => {
+        debugResumeRef.current = null;
+        setPausedNodeId(null);
+        setPausedReason(null);
+        setDebugState(choice === 'stop' ? 'idle' : 'running');
+        resolve(choice);
+      };
+    });
+  };
+  const resolveNodePreviewInputs = (node: WNode, byId: Map<string, WNode>): Record<string, unknown> => {
+    const def = nodeDef(node.defId);
+    const out: Record<string, unknown> = {};
+    def.ins.forEach(p => { if (p.def !== undefined) out[p.name] = node.params['in:' + p.name] ?? p.def; });
+    edges.filter(e => e.to === node.id).forEach(e => {
+      const src = byId.get(e.from);
+      if (src && src.outputs[e.fromPort] !== undefined) out[e.toPort] = src.outputs[e.fromPort];
+    });
+    return out;
+  };
+
   const applyResults = (working: WNode[]) => {
     const handles = new Set<string>();
     working.forEach(n => Object.values(n.outputs).forEach(v => collectHandles(v, handles)));
@@ -981,7 +1329,10 @@ export default function App() {
     const isLive = bridgeSettings.runMode === 'live';
     const orderAll = topoSort(nodes, edges);
     if (!orderAll) { log('Cycle détecté dans le graphe — le DAG ne peut pas s’exécuter. Supprimez une connexion.', 'error'); return; }
-    const targets = kind === 'selected' && onlyId ? [onlyId] : orderAll;
+    const targets = kind === 'selected'
+      ? (onlyId ? [onlyId] : orderAll.filter(id => selectedIds.includes(id)))
+      : orderAll;
+    if (!targets.length) { log('Aucun nœud sélectionné à exécuter.', 'warn'); return; }
     const destructive = nodes.filter(n => targets.includes(n.id) && nodeDef(n.defId).destructive);
     let confirmDestructive = false;
     if (!simulation && destructive.length) {
@@ -998,12 +1349,18 @@ export default function App() {
       }
       confirmDestructive = true;
     }
-    cancelRef.current = false; setRunning(true); setRunProgress(6);
+    let stepMode = kind === 'step';
+    const hasBreakpoints = kind !== 'selected' && targets.some(id => nodes.find(n => n.id === id)?.breakpoint);
+    cancelRef.current = false;
+    setRunning(true);
+    setRunProgress(6);
+    setDebugQueueIds(stepMode || hasBreakpoints ? targets : []);
+    setDebugState(stepMode || hasBreakpoints ? 'running' : 'idle');
     const t0 = performance.now();
     let working = nodes.map(n => targets.includes(n.id) ? { ...n, state: 'ready' as const, error: undefined } : n);
     setNodes(working);
     const transportLabel = isLive ? `BRIDGE RÉEL :${bridgeSettings.port}` : 'DÉMO LOCALE';
-    log(kind === 'selected' ? `Exécution du nœud sélectionné (${transportLabel})…` : `▶ Exécution ${kind === 'step' ? 'pas à pas' : 'complète'} — ${targets.length} nœuds · ${transportLabel} · ${simulation ? 'DRY-RUN' : 'ÉCRITURE'}`, 'node');
+    log(kind === 'selected' ? `Exécution de ${targets.length} nœud(s) sélectionné(s) (${transportLabel})…` : `▶ Exécution ${stepMode ? 'pas à pas (Debug)' : 'complète'} — ${targets.length} nœuds · ${transportLabel} · ${simulation ? 'DRY-RUN' : 'ÉCRITURE'}`, 'node');
     let ok = 0, fail = 0, stepIdx = 0;
     let explicitHighlight: string[] | null = null;
     for (const id of targets) {
@@ -1013,8 +1370,25 @@ export default function App() {
         working = working.map(n => n.id === id ? { ...n, state: 'skipped' } : n); setNodes([...working]);
         log('Exécution interrompue par l’utilisateur — nœuds restants ignorés', 'warn'); break;
       }
-      const cur = working.find(n => n.id === id)!;
+      let cur = working.find(n => n.id === id)!;
       const def = nodeDef(cur.defId);
+      const byIdPre = new Map(working.map(n => [n.id, n]));
+      const previewInputs = resolveNodePreviewInputs(cur, byIdPre);
+      if ((stepMode && stepIdx > 1) || (cur.breakpoint && kind !== 'selected')) {
+        working = working.map(n => n.id === id ? { ...n, inputs: previewInputs } : n);
+        setNodes([...working]);
+        setDebugQueueIds(targets);
+        const choice = await pauseForDebug(id, def.code, cur.breakpoint && !stepMode ? 'breakpoint' : 'step');
+        if (choice === 'stop' || cancelRef.current) {
+          working = working.map(n => n.id === id ? { ...n, state: 'skipped' } : n);
+          setNodes([...working]);
+          log('Exécution arrêtée au point d’arrêt.', 'warn');
+          break;
+        }
+        if (choice === 'step') stepMode = true;
+        else if (choice === 'continue') stepMode = false;
+        cur = working.find(n => n.id === id)!;
+      }
       if (def.id === 'pipe.confirm') {
         const autoOk = simulation && cur.params.autoApproveDryRun !== false;
         let approved = autoOk;
@@ -1039,10 +1413,34 @@ export default function App() {
         }
         if (autoOk) log(`${def.code} : confirmation auto-validée (dry-run, aucune écriture).`, 'info');
       }
-      working = working.map(n => n.id === id ? { ...n, state: 'running' } : n); setNodes([...working]);
-      await sleep(kind === 'step' ? 650 : (isLive ? 40 : 180));
+      const inEdges = edges.filter(e => e.to === id);
+      const timings = computeSimulationTimings(prefsRef.current.simStepMs, {
+        simulation,
+        isLive,
+        stepMode,
+        hasUpstreamFlow: inEdges.length > 0,
+        smartAnimations: prefsRef.current.smartAnimations,
+      });
+      if (prefsRef.current.followActiveNode && (simulation || !isLive || stepMode)) {
+        smoothEnsureNodeVisible(cur);
+      }
+      if (timings.signalTravelMs > 0) {
+        setFlowingEdgeIds(new Set(inEdges.map(e => e.id)));
+        setReceivingNodeId(id);
+        await sleep(timings.signalTravelMs);
+        setReceivingNodeId(null);
+        if (cancelRef.current) {
+          setFlowingEdgeIds(new Set());
+          working = working.map(n => n.id === id ? { ...n, state: 'skipped' } : n); setNodes([...working]);
+          log('Exécution interrompue par l’utilisateur — nœuds restants ignorés', 'warn'); break;
+        }
+      } else if (inEdges.length > 0 && prefsRef.current.smartAnimations && (simulation || !isLive || stepMode)) {
+        setFlowingEdgeIds(new Set(inEdges.map(e => e.id)));
+      }
+      working = working.map(n => n.id === id ? { ...n, state: 'running', inputs: previewInputs } : n); setNodes([...working]);
       const byId = new Map(working.map(n => [n.id, n]));
       const started = performance.now();
+      const pacePromise = timings.nodeRunMs > 0 ? sleep(timings.nodeRunMs) : Promise.resolve();
       try {
         const res = await executeNodeAsync(cur, edges, byId, {
           entities,
@@ -1057,6 +1455,7 @@ export default function App() {
             verified: bridgeSummary.liveVerified,
           },
         });
+        await pacePromise;
         const outs = res.outputs;
         const ms = Math.max(0.5, Math.round((performance.now() - started) * 10) / 10);
         const isWarn = Boolean((def.destructive && simulation) || res.hasWarning);
@@ -1068,6 +1467,11 @@ export default function App() {
           ms, error: undefined,
         } : n);
         setNodes([...working]); ok++;
+        triggerJustState(id, 'success');
+        if (stepMode) {
+          setSelectedId(id);
+          setInspTab('io');
+        }
         const firstOut = Object.entries(outs)[0];
         const bInfo = res.brickTraces.length ? ` · ${res.brickTraces.filter(t => t.status === 'ok').length}/${res.brickTraces.length} briques` : '';
         const srcTag = res.execSource.startsWith('live') ? 'LIVE' : res.execSource === 'local-core' ? 'CORE' : 'DÉMO';
@@ -1085,13 +1489,16 @@ export default function App() {
           setEntities(es => [...es, outs.entity as CadEnt]);
         }
       } catch (err) {
+        await pacePromise;
         const msg = err instanceof Error ? err.message : 'Erreur';
         const errTraces = (err as { brickTraces?: BrickTrace[] })?.brickTraces;
         if (isLive && msg.includes('UNREACHABLE')) setConnected(false);
         working = working.map(n => n.id === id ? { ...n, state: 'error', error: msg, brickTraces: errTraces ?? n.brickTraces, ms: 0 } : n);
         setNodes([...working]); fail++;
+        triggerJustState(id, 'error');
         log(`${def.code} ✗ ${msg}`, 'error');
       }
+      setFlowingEdgeIds(new Set());
     }
     const totalMs = Math.round(performance.now() - t0);
     if (explicitHighlight) setHighlighted(new Set(explicitHighlight));
@@ -1102,10 +1509,22 @@ export default function App() {
     setExecutions(ex => [{ id: uid(), time: new Date().toLocaleTimeString('fr-FR', { hour12: false }), mode: `${isLive ? 'LIVE' : 'Démo'} · ${simulation ? 'Dry-run' : 'Écriture'} · ${kind}`, ok, fail, ms: totalMs }, ...ex].slice(0, 20));
     setRunProgress(100);
     log(`Exécution terminée : ${ok} succès, ${fail} erreur(s) en ${(totalMs / 1000).toFixed(2)} s (${transportLabel})`, fail ? 'error' : 'success');
+    debugResumeRef.current = null;
+    setReceivingNodeId(null);
+    setFlowingEdgeIds(new Set());
+    setAutoFollowActive(false);
+    setDebugState('idle');
+    setPausedNodeId(null);
+    setPausedReason(null);
+    setDebugQueueIds([]);
     setRunning(false);
     window.setTimeout(() => setRunProgress(0), 320);
   };
-  const stopRun = () => { cancelRef.current = true; log('Arrêt demandé — annulation au prochain nœud…', 'warn'); };
+  const stopRun = () => {
+    cancelRef.current = true;
+    if (debugResumeRef.current) debugResumeRef.current('stop');
+    log('Arrêt demandé — annulation au prochain nœud…', 'warn');
+  };
 
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
@@ -1116,27 +1535,45 @@ export default function App() {
       if (e.key === 'Escape') {
         if (dialogService.getCurrent()) return;
         if (editing) { (e.target as HTMLElement).blur?.(); return; }
-        if (ctxMenu) setCtxMenu(null);
+        if (selectionBox) { marqueeCleanupRef.current?.(); setSelectionBox(null); }
+        else if (ctxMenu) setCtxMenu(null);
         else if (wire) setWire(null);
+        else if (showProjectModal) setShowProjectModal(false);
         else if (showConnector) setShowConnector(false);
         else if (showTheme) setShowTheme(false);
         else if (showTemplates) setShowTemplates(false);
         else if (pipelineNodeId) setPipelineNodeId(null);
         else if (showNlp) setShowNlp(false);
         else if (selectedEdgeId) setSelectedEdgeId(null);
-        else if (selectedId) clearSelectionAndCollapse();
+        else if (selectedIds.length) clearSelectionAndCollapse();
+      } else if (!editing && e.key === 'F9' && selectedId) {
+        e.preventDefault();
+        handleToggleBreakpoint(selectedId);
+      } else if (!editing && e.key === 'F10' && debugState === 'paused') {
+        e.preventDefault();
+        stepNextDebug();
+      } else if (!editing && e.key === 'F5' && e.shiftKey && (running || debugState !== 'idle')) {
+        e.preventDefault();
+        stopRun();
+      } else if (!editing && e.key === 'F5' && !e.shiftKey) {
+        e.preventDefault();
+        if (debugState === 'paused') continueDebug();
+        else if (!running && !showNlp && !pipelineNodeId) void executeGraph('all');
       } else if (!editing && (e.ctrlKey || e.metaKey) && k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
       else if (!editing && (e.ctrlKey || e.metaKey) && (k === 'y' || (k === 'z' && e.shiftKey))) { e.preventDefault(); redo(); }
-      else if (!editing && (e.ctrlKey || e.metaKey) && k === 'd' && selectedId) {
+      else if (!editing && (e.ctrlKey || e.metaKey) && k === 'a' && !showNlp && !pipelineNodeId) {
         e.preventDefault();
-        const target = nodes.find(n => n.id === selectedId);
-        if (target) duplicateNode(target);
+        setSelectedIds(nodes.map(n => n.id));
+      } else if (!editing && (e.ctrlKey || e.metaKey) && k === 'd' && selectedIds.length) {
+        e.preventDefault();
+        const targets = nodes.filter(n => selectedIds.includes(n.id));
+        if (targets.length) duplicateNodes(targets);
       } else if (!editing && (e.ctrlKey || e.metaKey) && k === 'b') {
         e.preventDefault();
         const bothClosed = prefs.leftCollapsed && prefs.rightCollapsed;
         workspacePrefs.update({ leftCollapsed: !bothClosed, rightCollapsed: !bothClosed });
       } else if (!editing && (e.key === 'Delete' || e.key === 'Backspace')) {
-        if (selectedId) deleteNode(selectedId);
+        if (selectedIds.length) deleteNodes(selectedIds);
         else if (selectedEdgeId) disconnect(selectedEdgeId);
       } else if (!editing && !e.ctrlKey && !e.metaKey && !e.altKey && k === 'f') { e.preventDefault(); fitView(); }
       else if (!editing && !e.ctrlKey && !e.metaKey && !e.altKey && k === 'l') { e.preventDefault(); autoLayout(); }
@@ -1145,51 +1582,102 @@ export default function App() {
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, selectedId, selectedEdgeId, nodes, edges, connected, simulation, running, ctxMenu, wire, showConnector, showTheme, showTemplates, showNlp, pipelineNodeId, prefs.leftCollapsed, prefs.rightCollapsed]);
+  }, [mode, selectedId, selectedIds, selectedEdgeId, selectionBox, nodes, edges, connected, simulation, running, debugState, ctxMenu, wire, showProjectModal, showConnector, showTheme, showTemplates, showNlp, pipelineNodeId, prefs.leftCollapsed, prefs.rightCollapsed]);
 
+  const buildCurrentProjectBundle = (): KjlProjectBundle => buildProjectBundle({
+    workflowName,
+    nodes,
+    edges,
+    qaProfiles,
+    activeQaProfileId,
+    batchRenamePresets: loadRenamePresets(),
+    nlpRules: loadMemory().rules,
+    batchConfig,
+    bridgeSettings,
+  });
   const exportWorkflow = () => {
-    downloadFile(workflowName.replace(/\s+/g, '_') + '.kjlflow.json', JSON.stringify({ workflowId: 'wf-' + uid(), name: workflowName, version: '1.2', engine: 'KJL WorkflowEngine 2.6', created: new Date().toISOString(), nodes: nodes.map(n => ({ id: n.id, def: n.defId, x: n.x, y: n.y, params: n.params, bricks: n.bricks || [] })), connections: edges }, null, 2));
-    log('Workflow exporté en .kjlflow.json (nœuds + briques + pipelines)', 'success');
+    downloadFile(
+      workflowName.replace(/\s+/g, '_') + '.kjlflow.json',
+      JSON.stringify({
+        workflowId: 'wf-' + uid(),
+        name: workflowName,
+        version: '1.3',
+        engine: 'KJL WorkflowEngine 3.0',
+        created: new Date().toISOString(),
+        nodes: nodes.map(n => ({ id: n.id, def: n.defId, x: n.x, y: n.y, ...(n.breakpoint ? { breakpoint: true } : {}), params: n.params, bricks: n.bricks || [] })),
+        connections: edges,
+      }, null, 2),
+    );
+    log('Workflow exporté en .kjlflow.json (nœuds + briques + points d’arrêt)', 'success');
   };
-  const importWorkflow = (file: File) => {
-    if (file.size > 2 * 1024 * 1024) {
-      log('Import refusé : fichier .kjlflow.json trop volumineux (> 2 Mo)', 'error');
+  const exportProject = () => {
+    const bundle = buildCurrentProjectBundle();
+    downloadFile(
+      workflowName.replace(/\s+/g, '_') + '.kjlproject.json',
+      JSON.stringify(bundle, null, 2),
+    );
+    log('Projet complet exporté en .kjlproject.json (workflow, QA/QC, Batch, presets, règles NLP — sans jeton)', 'success');
+  };
+  const applyImportedJsonText = (txt: string, fallbackName: string) => {
+    const res = parseProjectOrWorkflowJson(txt);
+    if (!res.ok) {
+      log(`Import impossible : ${res.error}`, 'error');
       return;
     }
-    file.text().then(txt => {
-      try {
-        const wf = JSON.parse(txt) as { name?: unknown; nodes?: unknown[]; connections?: unknown[] };
-        if (!wf || typeof wf !== 'object' || !Array.isArray(wf.nodes)) throw new Error('format invalide');
-        const cleanNodes: WNode[] = [];
-        const seenIds = new Set<string>();
-        for (const rawNode of wf.nodes.slice(0, 500)) {
-          if (!rawNode || typeof rawNode !== 'object' || Array.isArray(rawNode)) continue;
-          const n = rawNode as { id?: unknown; def?: unknown; x?: unknown; y?: unknown; params?: unknown; bricks?: unknown };
-          if (typeof n.def !== 'string' || !NODE_CATALOG.some(d => d.id === n.def)) continue;
-          const id = typeof n.id === 'string' && n.id.trim() ? n.id.trim().slice(0, 64) : uid();
-          if (seenIds.has(id)) continue;
-          seenIds.add(id);
-          const x = Number(n.x);
-          const y = Number(n.y);
-          cleanNodes.push({
-            id,
-            defId: n.def,
-            x: Number.isFinite(x) ? Math.round(x) : 40,
-            y: Number.isFinite(y) ? Math.round(y) : 40,
-            params: sanitizeWorkflowParams(n.params),
-            bricks: sanitizeWorkflowBricks(n.bricks),
-            state: 'idle',
-            outputs: {},
-            inputs: {},
-          });
+    pushHistory();
+    setNodes(res.nodes);
+    setEdges(res.edges);
+    setWorkflowName(res.workflowName || fallbackName);
+    setSelectedId(null);
+    if (res.kind === 'project') {
+      if (res.qaProfiles) {
+        saveCustomQaProfiles(res.qaProfiles);
+        setQaProfiles([...BUILTIN_QA_PROFILES.map(cloneQaProfile), ...res.qaProfiles]);
+      }
+      if (res.activeQaProfileId) {
+        setActiveQaProfileId(res.activeQaProfileId);
+        saveActiveQaProfileId(res.activeQaProfileId);
+      }
+      if (res.batchRenamePresets) {
+        const existingCustom = loadRenamePresets().filter(p => !p.builtin);
+        const byId = new Map(existingCustom.map(p => [p.id, p]));
+        for (const p of res.batchRenamePresets) {
+          if (!p.builtin) byId.set(p.id, p);
         }
-        pushHistory();
-        setNodes(cleanNodes);
-        setEdges(sanitizeWorkflowEdges(wf.connections, seenIds));
-        if (typeof wf.name === 'string' && wf.name.trim()) setWorkflowName(wf.name.trim().slice(0, 120));
-        log('Workflow importé : ' + (typeof wf.name === 'string' && wf.name.trim() ? wf.name.trim().slice(0, 120) : file.name), 'success');
-      } catch { log('Import impossible : fichier .kjlflow.json invalide', 'error'); }
-    });
+        saveCustomRenamePresets(Array.from(byId.values()));
+      }
+      if (res.nlpRules) {
+        const mem = loadMemory();
+        const byPattern = new Map(mem.rules.map(r => [r.pattern.toLowerCase(), r]));
+        for (const r of res.nlpRules) byPattern.set(r.pattern.toLowerCase(), r);
+        saveMemory({ ...mem, rules: Array.from(byPattern.values()).slice(0, 50) });
+      }
+      if (res.batchConfig) setBatchConfig(res.batchConfig);
+      if (res.bridgePreferences) setBridgeSettings(s => ({ ...s, ...res.bridgePreferences }));
+      log(`Projet complet restauré : « ${res.workflowName} » (${res.nodes.length} nœuds, ${res.qaProfiles?.length ?? 0} profils QA, ${res.nlpRules?.length ?? 0} règles NLP)`, 'success');
+    } else {
+      log(`Workflow importé : ${res.workflowName} (${res.nodes.length} nœuds)`, 'success');
+    }
+  };
+  const importWorkflow = (file: File) => {
+    if (file.size > 4 * 1024 * 1024) {
+      log('Import refusé : fichier JSON trop volumineux (> 4 Mo)', 'error');
+      return;
+    }
+    file.text().then(txt => applyImportedJsonText(txt, file.name));
+  };
+  const handleSaveSnapshot = (label: string) => {
+    const bundle = buildCurrentProjectBundle();
+    const next = saveProjectSnapshot(bundle, label);
+    setProjectSnapshots(next);
+    log(`Instantané local sauvegardé : « ${label} »`, 'success');
+  };
+  const handleRestoreSnapshot = (snap: ProjectSnapshotRecord) => {
+    applyImportedJsonText(JSON.stringify(snap.bundle), snap.name);
+  };
+  const handleDeleteSnapshot = (id: string) => {
+    setProjectSnapshots(deleteProjectSnapshot(id));
+    log('Instantané supprimé', 'info');
   };
 
   const addAtCenter = (defId: string) => {
@@ -1205,7 +1693,13 @@ export default function App() {
   const pipelineNode = pipelineNodeId ? (nodes.find(n => n.id === pipelineNodeId) || null) : null;
   const isLiveMode = bridgeSettings.runMode === 'live';
   const successCount = nodes.filter(n => n.state === 'success' || n.state === 'warning').length;
-  const qaTotal = computeLocalQaIssues(entities).length;
+  const qaTotal = evaluateLocalQaWithProfile(entities, activeQaProfile).totalIssues;
+  const breakpointCount = countBreakpoints(nodes);
+  const debugQueue = buildDebugQueue(
+    debugQueueIds.length ? debugQueueIds : (topoSort(nodes, edges) || nodes.map(n => n.id)),
+    nodes,
+    pausedNodeId,
+  );
   const inboundEdges = selected ? edges.filter(e => e.to === selected.id) : [];
   const outboundEdges = selected ? edges.filter(e => e.from === selected.id) : [];
 
@@ -1267,15 +1761,37 @@ export default function App() {
           <button title="Rétablir (Ctrl+Y)" disabled={!redoStack.current.length} onClick={redo} className="kjl-btn-icon !w-7 !h-7"><Redo2 size={14} /></button>
           <span className="w-px h-4 bg-slate-800 mx-0.5" />
           <button title="Nouveau workflow vierge — efface le canvas (annulable Ctrl+Z)" onClick={() => void clearCanvas({ name: 'Nouveau workflow' })} className="kjl-btn-icon !w-7 !h-7"><FilePlus2 size={14} /></button>
-          <button title="Exporter .kjlflow.json" onClick={exportWorkflow} className="kjl-btn-icon !w-7 !h-7"><Save size={14} /></button>
-          <button title="Importer un workflow" onClick={() => fileRef.current?.click()} className="kjl-btn-icon !w-7 !h-7"><Upload size={14} /></button>
-          <input ref={fileRef} type="file" accept=".json,.kjlflow.json" className="hidden" onChange={e => { const f = e.target.files?.[0]; if (f) importWorkflow(f); e.target.value = ''; }} />
+          <button title="Exporter .kjlflow.json (workflow seul)" onClick={exportWorkflow} className="kjl-btn-icon !w-7 !h-7"><Save size={14} /></button>
+          <button title="Importer .kjlproject.json ou .kjlflow.json" onClick={() => fileRef.current?.click()} className="kjl-btn-icon !w-7 !h-7"><Upload size={14} /></button>
+          <button
+            title="Projet complet (.kjlproject.json) & Instantanés locaux"
+            onClick={() => setShowProjectModal(true)}
+            className={`kjl-btn-icon !w-auto !px-2 !h-7 gap-1 text-[10.5px] font-bold ${showProjectModal ? 'bg-cyan-500/20 text-cyan-200' : 'text-cyan-300'}`}
+          >
+            <FolderArchive size={13} />
+            <span className="hidden xl:inline">Projet</span>
+            {projectSnapshots.length > 0 && (
+              <span className="font-mono text-[9.5px] text-slate-400 tabular-nums">({projectSnapshots.length})</span>
+            )}
+          </button>
+          <input ref={fileRef} type="file" accept=".json,.kjlflow.json,.kjlproject.json" className="hidden" onChange={e => { const f = e.target.files?.[0]; if (f) importWorkflow(f); e.target.value = ''; }} />
         </div>
         <div className="flex-1 min-w-2" />
         <button onClick={() => setSimulation(s => { log(s ? 'Mode ÉCRITURE activé — les écritures DWG seront transactionnelles et confirmées si destructives' : 'Mode DRY-RUN — aucune modification du DWG', s ? 'warn' : 'info'); return !s; })}
           className={`kjl-btn hidden sm:inline-flex !py-1.5 !px-2.5 !text-[10.5px] ${simulation ? 'bg-amber-500/14 text-amber-300 border-amber-500/40 hover:bg-amber-500/22' : 'bg-rose-500/14 text-rose-300 border-rose-500/40 hover:bg-rose-500/22'}`}
           title="Dry-run ne modifie jamais le dessin">
           {simulation ? <Eye size={12} /> : <Zap size={12} />}{simulation ? 'DRY-RUN' : 'ÉCRITURE'}
+        </button>
+        <button
+          onClick={() => { setShowTheme(false); setShowTemplates(false); setShowSimSpeed(v => !v); }}
+          className={`kjl-btn hidden sm:inline-flex !py-1.5 !px-2 !text-[10.5px] font-mono tabular-nums shrink-0 ${
+            showSimSpeed ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200' : 'kjl-btn-ghost text-slate-300'
+          }`}
+          title={`Vitesse de simulation : ${prefs.simStepMs} ms/nœud · smart animations ${prefs.smartAnimations ? 'ON' : 'OFF'}`}
+          aria-label="Configurer la vitesse de simulation"
+        >
+          <Gauge size={12} className="text-cyan-300" />
+          <span>{formatSpeedBadge(prefs.simStepMs)}</span>
         </button>
         <button onClick={() => setShowNlp(true)} title="Assistant NLP : décrivez un workflow en français (Ctrl+K)" className="kjl-btn kjl-btn-accent-soft !py-1.5 !px-2.5 shrink-0">
           <Sparkles size={13} className="text-cyan-300" />
@@ -1309,7 +1825,7 @@ export default function App() {
           </span>
         </button>
         <button
-          onClick={() => { setShowTemplates(false); setShowTheme(v => !v); }}
+          onClick={() => { setShowTemplates(false); setShowSimSpeed(false); setShowTheme(v => !v); }}
           title={`Apparence & thèmes — actif : ${theme.name}`}
           className={`kjl-btn kjl-btn-ghost !py-1.5 !px-2 shrink-0 ${showTheme ? 'border-cyan-400/60 bg-cyan-500/15' : ''}`}
           aria-label="Choisir un thème"
@@ -1338,11 +1854,15 @@ export default function App() {
           demoDocName={activeDoc.name}
           demoDocPath={activeDoc.path}
           sessions={liveSessions}
+          unbridgedProcesses={unbridgedProcesses}
+          installedVersions={installedVersions}
           scanning={scanningSessions}
           switchingKey={switchingSessionKey}
           onSelectSessionOrDoc={(sess, doc) => { void handleSelectSessionOrDoc(sess, doc); }}
+          onFocusUnbridged={(proc) => { void handleFocusUnbridged(proc); }}
           onRefresh={() => refreshSessionsFnRef.current?.(true)}
           onOpenConnector={() => setShowConnector(true)}
+          onOpenBridge={() => setMode('bridge')}
           onEnableLive={() => {
             setBridgeSettings(s => ({ ...s, runMode: 'live' }));
             log(`Mode Bridge Réel activé — scan des sessions AutoCAD ouvertes (${discoveryBasePortRef.current}–${Math.min(65535, discoveryBasePortRef.current + BRIDGE_PORT_SPAN - 1)})`, 'node');
@@ -1553,9 +2073,16 @@ export default function App() {
                 }
               }}
               style={canvasStyle}
-              className={`kjl-canvas kjl-canvas-${prefs.gridStyle} flex-1 relative overflow-hidden cursor-grab active:cursor-grabbing min-h-0`}>
+              className={`kjl-canvas kjl-canvas-${prefs.gridStyle} flex-1 relative overflow-hidden min-h-0 ${canvasTool === 'pan' || spacePan ? 'cursor-grab active:cursor-grabbing' : selectionBox ? 'cursor-crosshair' : 'cursor-default'}`}>
               {/* world */}
-              <div className="absolute inset-0 pointer-events-none z-[1]" style={{ transform: `translate(${view.x}px,${view.y}px) scale(${view.k})`, transformOrigin: '0 0' }}>
+              <div
+                className="absolute inset-0 pointer-events-none z-[1]"
+                style={{
+                  transform: `translate(${view.x}px,${view.y}px) scale(${view.k})`,
+                  transformOrigin: '0 0',
+                  transition: autoFollowActive && prefs.motion === 'full' ? 'transform 460ms cubic-bezier(0.22, 1, 0.36, 1)' : undefined,
+                }}
+              >
                 <svg className="absolute left-0 top-0 overflow-visible" width="6000" height="4000">
                   {edges.map(e => {
                     const fn = nodes.find(n => n.id === e.from), tn = nodes.find(n => n.id === e.to);
@@ -1566,11 +2093,15 @@ export default function App() {
                     const x2 = tn.x, y2 = tn.y + portY(Math.max(0, ti));
                     const col = TYPE_COLORS[nodeDef(fn.defId).outs[Math.max(0, fo)]?.type || 'Any'];
                     const active = fn.state === 'success';
-                    const isRun = fn.state === 'running' || tn.state === 'running';
+                    const isErrEdge = fn.state === 'error';
+                    const isFlowing = flowingEdgeIds.has(e.id);
+                    const isRun = isFlowing || fn.state === 'running' || tn.state === 'running';
                     const isEdgeSel = selectedEdgeId === e.id;
                     const isEdgeHov = hoveredEdgeId === e.id;
                     const showDel = isEdgeSel || isEdgeHov;
                     const geom = edgeRouter.route(prefs.edgeStyle, x1, y1, x2, y2);
+                    const flowDur = getWireFlowDurationSec(prefs.simStepMs);
+                    const showPacket = isFlowing && prefs.smartAnimations && prefs.motion === 'full';
                     return (
                       <g
                         key={e.id}
@@ -1580,18 +2111,36 @@ export default function App() {
                         onPointerDown={ev => { ev.stopPropagation(); setSelectedEdgeId(e.id); setSelectedId(null); }}
                       >
                         <path d={geom.d} fill="none" stroke="transparent" strokeWidth={16} className="kjl-edge-hit" />
-                        {(active || showDel || isRun) && (
-                          <path d={geom.d} fill="none" stroke={col} strokeWidth={showDel ? 8 : 6} opacity={showDel ? 0.28 : 0.14} />
+                        {(active || showDel || isRun || isErrEdge) && (
+                          <path
+                            d={geom.d}
+                            fill="none"
+                            stroke={isErrEdge ? '#f43f5e' : col}
+                            strokeWidth={showDel ? 8 : isFlowing ? 9 : 6}
+                            opacity={showDel ? 0.28 : isFlowing ? 0.26 : 0.14}
+                            className="kjl-edge-path"
+                          />
                         )}
                         <path
                           d={geom.d}
                           fill="none"
-                          stroke={col}
-                          strokeWidth={showDel ? 3 : active ? 2.6 : 2}
+                          stroke={isErrEdge ? '#f43f5e' : col}
+                          strokeWidth={showDel ? 3 : isFlowing ? 3 : active ? 2.6 : 2}
                           strokeLinecap="round"
-                          opacity={showDel || active || isRun ? 0.96 : (isLight ? 0.72 : 0.52)}
-                          className={isRun ? 'kjl-edge-running' : undefined}
+                          opacity={showDel || active || isRun || isErrEdge ? 0.96 : (isLight ? 0.72 : 0.52)}
+                          className={`kjl-edge-path ${isFlowing ? 'kjl-edge-flowing' : isRun ? 'kjl-edge-running' : ''}`}
+                          style={isRun ? { animationDuration: `${flowDur}s` } : undefined}
                         />
+                        {showPacket && (
+                          <g pointerEvents="none">
+                            <circle r={7} fill={col} opacity={0.28}>
+                              <animateMotion dur={`${Math.max(0.28, flowDur * 0.62)}s`} repeatCount="indefinite" path={geom.d} />
+                            </circle>
+                            <circle r={3.6} fill="#ffffff" stroke={col} strokeWidth={1.6}>
+                              <animateMotion dur={`${Math.max(0.28, flowDur * 0.62)}s`} repeatCount="indefinite" path={geom.d} />
+                            </circle>
+                          </g>
+                        )}
                         {showDel && (
                           <g
                             data-edge-del="1"
@@ -1624,17 +2173,33 @@ export default function App() {
                 {nodes.map(n => {
                   const def = nodeDef(n.defId);
                   const Icon = catIcon(def.cat);
-                  const isSel = n.id === selectedId;
+                  const isSel = selectedIds.includes(n.id);
                   const isWaiting = n.id === waitingNodeId;
-                  const isDrag = n.id === draggingId;
+                  const isDrag = n.id === draggingId || (Boolean(draggingId) && selectedIds.includes(draggingId!) && isSel);
                   const connectedIns = new Set(edges.filter(e => e.to === n.id).map(e => e.toPort));
                   const connectedOuts = new Set(edges.filter(e => e.from === n.id).map(e => e.fromPort));
                   const firstOut = Object.entries(n.outputs)[0];
                   const rows = Math.max(def.ins.length, def.outs.length, 1);
                   const nBricks = n.bricks || [];
                   const isDrop = brickDropTarget === n.id;
+                  const isPausedHere = n.id === pausedNodeId;
+                  const isReceiving = n.id === receivingNodeId;
+                  const justState = justStateMap[n.id];
                   const traceMap = new Map((n.brickTraces || []).map(t => [t.id, t]));
-                  const stateCls = isDrop ? 'is-drop' : isWaiting ? 'is-waiting' : n.state === 'running' ? 'is-running' : n.state === 'error' ? 'is-error' : isSel ? 'is-selected' : '';
+                  const stateCls = [
+                    isDrop ? 'is-drop'
+                      : isWaiting ? 'is-waiting'
+                        : isReceiving ? 'is-receiving'
+                          : n.state === 'running' ? 'is-running'
+                            : n.state === 'error' ? 'is-error'
+                              : n.state === 'warning' ? 'is-warning'
+                                : n.state === 'success' ? 'is-success'
+                                  : n.state === 'skipped' ? 'is-skipped'
+                                    : running && n.state === 'ready' ? 'is-ready'
+                                      : '',
+                    isSel ? 'is-selected' : '',
+                    justState === 'success' ? 'is-just-success' : justState === 'error' ? 'is-just-error' : '',
+                  ].filter(Boolean).join(' ');
                   return (
                     <div key={n.id} data-node="1" data-nodeid={n.id}
                       onPointerDown={e => startNodeDrag(e, n)}
@@ -1645,26 +2210,40 @@ export default function App() {
                         const bId = e.dataTransfer.getData('brick-def');
                         if (bId) { e.preventDefault(); e.stopPropagation(); setBrickDropTarget(null); attachBrickToNode(n.id, bId); }
                       }}
-                      className={`kjl-node absolute pointer-events-auto ${stateCls} ${isDrag ? 'is-dragging' : ''}`}
+                      className={`kjl-node absolute pointer-events-auto ${stateCls} ${isDrag ? 'is-dragging' : ''} ${isPausedHere ? 'ring-2 ring-amber-400 shadow-[0_0_24px_rgba(251,191,36,0.35)]' : ''}`}
                       style={{ left: n.x, top: n.y, width: NODE_W }}>
                       {/* Floating quick actions on hover/select */}
                       <div data-nodrag="1" className="kjl-node-actions kjl-glass-strong absolute -top-7 right-0 flex items-center gap-0.5 px-1 py-0.5 rounded-lg border border-slate-700/80">
                         <button onClick={() => void executeGraph('selected', n.id)} title="Exécuter ce nœud" className="p-1 rounded hover:bg-emerald-500/20 text-emerald-300"><Play size={10} /></button>
+                        <button onClick={() => handleToggleBreakpoint(n.id)} title={n.breakpoint ? 'Retirer le point d’arrêt (F9)' : 'Poser un point d’arrêt (F9)'} className={`p-1 rounded hover:bg-rose-500/20 ${n.breakpoint ? 'text-rose-400' : 'text-slate-400'}`}><CircleDot size={10} /></button>
                         <button onClick={() => { setSelectedId(n.id); setPipelineNodeId(n.id); }} title="Éditeur de pipeline" className="p-1 rounded hover:bg-cyan-500/20 text-cyan-300"><Workflow size={10} /></button>
                         <button onClick={() => duplicateNode(n)} title="Dupliquer (Ctrl+D)" className="p-1 rounded hover:bg-slate-800 text-slate-300"><Copy size={10} /></button>
                         <button onClick={() => deleteNode(n.id)} title="Supprimer (Suppr)" className="p-1 rounded hover:bg-rose-500/20 text-rose-300"><Trash2 size={10} /></button>
                       </div>
                       <div className="h-[35px] rounded-t-[11px] flex items-center gap-1.5 px-2 cursor-grab active:cursor-grabbing border-b border-black/40 relative overflow-hidden" style={{ background: `linear-gradient(90deg, ${catColor(def.cat)}${isLight ? '28' : '38'}, var(--kjl-bg-surface) 74%)` }}>
-                        <span className="absolute left-0 top-0 bottom-0 w-[2.5px]" style={{ background: catColor(def.cat) }} />
+                        <span className="absolute left-0 top-0 bottom-0 w-[2.5px]" style={{ background: n.breakpoint ? '#fb7185' : catColor(def.cat) }} />
                         <span className="w-5 h-5 rounded-md flex items-center justify-center shrink-0" style={{ background: catColor(def.cat) + '2c', color: catColor(def.cat) }}><Icon size={12} /></span>
                         <div className="flex-1 min-w-0 leading-tight">
                           <div className="text-[10.5px] font-bold text-slate-100 truncate">{def.name}</div>
                           <div className="text-[8px] font-mono text-slate-500 truncate">{getAcadCommandName(def)} · {def.code}</div>
                         </div>
+                        {n.breakpoint && (
+                          <button
+                            data-nodrag="1"
+                            onClick={e => { e.stopPropagation(); handleToggleBreakpoint(n.id); }}
+                            title="Point d’arrêt actif (cliquer pour retirer)"
+                            className="w-3.5 h-3.5 rounded-full bg-rose-500/20 border border-rose-400 flex items-center justify-center shrink-0"
+                          >
+                            <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
+                          </button>
+                        )}
                         <span className={`text-[7.5px] font-black px-1 py-0.5 rounded shrink-0 ${n.execSource?.startsWith('live') ? 'bg-emerald-500/25 text-emerald-200' : 'bg-black/40 text-slate-400'}`}>
                           {n.execSource?.startsWith('live') ? 'LIVE' : def.engine}
                         </span>
-                        {n.state === 'running' ? <Loader2 size={12} className="text-cyan-300 animate-spin shrink-0" /> : <span className={`w-2 h-2 rounded-full shrink-0 ${isWaiting ? 'pulse-dot' : ''}`} style={{ background: isWaiting ? '#fbbf24' : stateDot(n.state) }} title={isWaiting ? 'En attente de confirmation' : n.state} />}
+                        {n.state === 'running' ? <Loader2 size={12} className="text-cyan-300 animate-spin shrink-0" />
+                          : isReceiving ? <span className="w-2 h-2 rounded-full shrink-0 bg-cyan-300 pulse-dot" title="Réception du flux" />
+                            : <span className={`w-2 h-2 rounded-full shrink-0 ${isWaiting || isPausedHere ? 'pulse-dot' : ''}`} style={{ background: isPausedHere ? '#fbbf24' : isWaiting ? '#fbbf24' : stateDot(n.state) }} title={isPausedHere ? 'En pause (Débogueur)' : isWaiting ? 'En attente de confirmation' : n.state} />}
+                        {n.state === 'running' && prefs.smartAnimations && <div className="kjl-node-run-strip" />}
                       </div>
                       <div className="rounded-b-[11px] px-1.5 pt-1.5 pb-1.5 text-slate-300">
                         {Array.from({ length: rows }).map((_, i) => (
@@ -1747,25 +2326,108 @@ export default function App() {
                             </button>
                           )}
                         </div>
-                        <div className={`mt-1.5 px-1.5 py-1 rounded bg-black/40 border-t border-slate-800 font-mono text-[8.5px] truncate ${n.state === 'error' ? 'text-rose-300' : 'text-cyan-200/85'}`} title={n.state === 'error' ? n.error : firstOut ? fmtVal(firstOut[1]) : undefined}>
+                        <div className={`mt-1.5 px-1.5 py-1 rounded bg-black/40 border-t border-slate-800 font-mono text-[8.5px] truncate ${n.state === 'error' ? 'text-rose-300' : isReceiving ? 'text-cyan-300' : 'text-cyan-200/85'}`} title={n.state === 'error' ? n.error : firstOut ? fmtVal(firstOut[1]) : undefined}>
                           {isWaiting ? '⏳ en attente de confirmation…'
-                            : n.state === 'error' ? '✗ ' + (n.error || 'erreur')
-                            : n.state === 'running' ? '◌ exécution via ' + def.engine + '…'
-                            : firstOut ? `${firstOut[0]} = ${fmtVal(firstOut[1])}`
-                            : def.destructive ? '⚠ destructif — confirmation requise'
-                            : 'En attente d’exécution'}
+                            : isReceiving ? '⇣ réception du flux…'
+                              : n.state === 'error' ? '✗ ' + (n.error || 'erreur')
+                                : n.state === 'running' ? '◌ exécution via ' + def.engine + '…'
+                                  : firstOut ? `${firstOut[0]} = ${fmtVal(firstOut[1])}`
+                                    : def.destructive ? '⚠ destructif — confirmation requise'
+                                      : 'En attente d’exécution'}
                           {n.ms != null && n.state === 'success' ? <span className="text-slate-500"> · {n.ms} ms</span> : null}
                         </div>
                       </div>
                     </div>);
                 })}
+                {selectionBox && (
+                  <div
+                    className="absolute pointer-events-none z-30"
+                    style={{
+                      left: selectionBox.rect.x,
+                      top: selectionBox.rect.y,
+                      width: Math.max(1, selectionBox.rect.w),
+                      height: Math.max(1, selectionBox.rect.h),
+                      border: selectionBox.mode === 'window'
+                        ? `${(1.6 / view.k).toFixed(2)}px solid #38bdf8`
+                        : `${(1.6 / view.k).toFixed(2)}px dashed #10b981`,
+                      background: selectionBox.mode === 'window'
+                        ? 'rgba(56, 189, 248, 0.14)'
+                        : 'rgba(16, 185, 129, 0.14)',
+                    }}
+                  >
+                    <div
+                      className={`absolute left-0 -top-6 px-1.5 py-0.5 rounded text-[9.5px] font-mono font-bold tabular-nums whitespace-nowrap border ${
+                        selectionBox.mode === 'window'
+                          ? 'bg-sky-950/90 text-sky-200 border-sky-400/60'
+                          : 'bg-emerald-950/90 text-emerald-200 border-emerald-400/60'
+                      }`}
+                      style={{ transform: `scale(${1 / view.k})`, transformOrigin: 'bottom left' }}
+                    >
+                      {selectionBox.mode === 'window' ? 'WINDOW (inclus)' : 'CROSSING (touché)'} · {selectionBox.count}
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* overlays */}
+              <StepDebuggerBar
+                debugState={debugState}
+                pausedNodeId={pausedNodeId}
+                pausedReason={pausedReason}
+                queue={debugQueue}
+                onStepNext={stepNextDebug}
+                onContinue={continueDebug}
+                onStop={stopRun}
+                onInspectNode={id => { setSelectedId(id); setInspTab('io'); workspacePrefs.update({ rightCollapsed: false }); }}
+                onToggleBreakpoint={handleToggleBreakpoint}
+                onClearAllBreakpoints={handleClearAllBreakpoints}
+                breakpointCount={breakpointCount}
+              />
+              {selectedIds.length > 1 && debugState === 'idle' && (
+                <div
+                  data-overlay="1"
+                  onPointerDown={e => e.stopPropagation()}
+                  className="kjl-glass-strong absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-2.5 py-1.5 rounded-2xl border border-cyan-500/40 shadow-lg"
+                >
+                  <span className="text-[11px] font-bold text-cyan-200 font-mono tabular-nums px-1.5">
+                    {selectedIds.length} nœuds sélectionnés
+                  </span>
+                  <span className="w-px h-4 bg-slate-700/70" />
+                  <button
+                    onClick={() => void executeGraph('selected')}
+                    disabled={running}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-200 text-[10.5px] font-bold border border-emerald-500/35 disabled:opacity-40"
+                    title="Exécuter uniquement les nœuds sélectionnés"
+                  >
+                    <Play size={11} /> Exécuter
+                  </button>
+                  <button
+                    onClick={() => duplicateNodes(nodes.filter(n => selectedIds.includes(n.id)))}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 text-slate-200 text-[10.5px] font-bold border border-slate-700/70"
+                    title="Dupliquer la sélection (Ctrl+D)"
+                  >
+                    <Copy size={11} /> Dupliquer
+                  </button>
+                  <button
+                    onClick={() => deleteNodes(selectedIds)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-[10.5px] font-bold border border-rose-500/35"
+                    title="Supprimer les nœuds sélectionnés (Suppr)"
+                  >
+                    <Trash2 size={11} /> Supprimer
+                  </button>
+                  <button
+                    onClick={clearSelectionAndCollapse}
+                    className="p-1 rounded-lg text-slate-400 hover:text-slate-100 hover:bg-slate-800/70"
+                    title="Désélectionner (Échap)"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              )}
               {prefs.showCanvasHint && (
-                <div data-overlay="1" className="kjl-glass hidden 2xl:flex absolute top-3 left-3 z-10 rounded-xl border border-slate-700/60 px-2.5 py-1.5 text-[10.5px] text-slate-400 items-center gap-2 max-w-[360px]">
+                <div data-overlay="1" className="kjl-glass hidden 2xl:flex absolute top-3 left-3 z-10 rounded-xl border border-slate-700/60 px-2.5 py-1.5 text-[10.5px] text-slate-400 items-center gap-2 max-w-[420px]">
                   <span className="truncate">
-                    <strong className="text-slate-200">Clic droit</strong> menu · <span className="text-cyan-300 font-semibold">pastille → pastille</span> relier · <span className="font-mono text-slate-300">Alt</span> libre · <span className="font-mono text-slate-300">F</span> ajuster
+                    <strong className="text-slate-200">Glisser</strong> sélection G→D / D→G · <span className="text-cyan-300 font-semibold">Espace/Molette</span> déplacer · <span className="font-mono text-slate-300">F</span> ajuster
                   </span>
                   <button
                     onClick={() => workspacePrefs.update({ showCanvasHint: false })}
@@ -1824,6 +2486,8 @@ export default function App() {
               <SmartCanvasDock
                 zoom={view.k}
                 showCad={showCad}
+                canvasTool={canvasTool}
+                onChangeCanvasTool={setCanvasTool}
                 onZoomIn={() => setView(v => ({ ...v, k: Math.min(2.2, v.k * 1.18) }))}
                 onZoomOut={() => setView(v => ({ ...v, k: Math.max(0.22, v.k * 0.85) }))}
                 onResetZoom={() => setView(v => ({ ...v, k: 1 }))}
@@ -1847,12 +2511,14 @@ export default function App() {
                 <CanvasContextMenu
                   menu={ctxMenu}
                   nodeLabel={ctxMenu.nodeId ? nodeDef(nodes.find(n => n.id === ctxMenu.nodeId)?.defId || 'doc.active')?.name : undefined}
+                  nodeHasBreakpoint={Boolean(ctxMenu.nodeId && nodes.find(n => n.id === ctxMenu.nodeId)?.breakpoint)}
                   onClose={() => setCtxMenu(null)}
                   onAddNode={(defId, wx, wy) => addNode(defId, workspacePrefs.snap(wx - NODE_W / 2), workspacePrefs.snap(wy - 20))}
                   onOpenNlp={() => setShowNlp(true)}
                   onAutoLayout={autoLayout}
                   onFitView={fitView}
                   onRunNode={id => void executeGraph('selected', id)}
+                  onToggleBreakpoint={handleToggleBreakpoint}
                   onOpenPipeline={id => { setSelectedId(id); setPipelineNodeId(id); }}
                   onOpenBricks={id => { setSelectedId(id); setInspTab('bricks'); workspacePrefs.update({ rightCollapsed: false }); }}
                   onDuplicateNode={id => { const t = nodes.find(n => n.id === id); if (t) duplicateNode(t); }}
@@ -1869,8 +2535,40 @@ export default function App() {
             : mode === 'geometry' ? <GeometryStudio entities={entities} settings={bridgeSettings} connected={connected} simulation={simulation} onToggleSimulation={() => setSimulation(s => !s)} onRefreshLiveDwg={async () => { await syncLiveDwg({ silent: true }); }} log={log} />
             : mode === 'python' ? <PythonStudio entities={entities} settings={bridgeSettings} connected={connected} isDocLive={activeDoc.isLive} onRefreshLiveDwg={async () => { await syncLiveDwg(); }} log={log} />
             : mode === 'excel' ? <ExcelStudio entities={entities} activeDocName={activeDoc.name} isDocLive={activeDoc.isLive} settings={bridgeSettings} connected={connected} onRefreshLiveDwg={async () => { await syncLiveDwg(); }} log={log} />
-            : mode === 'qaqc' ? <QaStudio entities={entities} setEntities={setEntities} layers={layers} settings={bridgeSettings} connected={connected} simulation={simulation} onToggleSimulation={() => setSimulation(s => !s)} onRefreshLiveDwg={async () => { await syncLiveDwg({ silent: true }); }} onHighlightHandles={(h, m) => { setHighlighted(new Set(h)); setMode('workflow'); log(m, 'success'); }} log={log} />
-            : mode === 'batch' ? <BatchStudio settings={bridgeSettings} connected={connected} simulation={simulation} onToggleSimulation={() => setSimulation(s => !s)} log={log} />
+            : mode === 'qaqc' ? (
+              <QaStudio
+                entities={entities}
+                setEntities={setEntities}
+                layers={layers}
+                qaProfiles={qaProfiles}
+                activeQaProfileId={activeQaProfile.id}
+                onSelectQaProfile={handleSelectQaProfile}
+                onSaveCustomQaProfile={handleSaveCustomQaProfile}
+                onDeleteCustomQaProfile={handleDeleteCustomQaProfile}
+                settings={bridgeSettings}
+                connected={connected}
+                simulation={simulation}
+                onToggleSimulation={() => setSimulation(s => !s)}
+                onRefreshLiveDwg={async () => { await syncLiveDwg({ silent: true }); }}
+                onHighlightHandles={(h, m) => { setHighlighted(new Set(h)); setMode('workflow'); log(m, 'success'); }}
+                log={log}
+              />
+            )
+            : mode === 'batch' ? (
+              <BatchStudio
+                workflowName={workflowName}
+                nodes={nodes}
+                edges={edges}
+                qaProfiles={qaProfiles}
+                batchConfig={batchConfig}
+                setBatchConfig={setBatchConfig}
+                settings={bridgeSettings}
+                connected={connected}
+                simulation={simulation}
+                onToggleSimulation={() => setSimulation(s => !s)}
+                log={log}
+              />
+            )
             : <ArchStudio log={log} />}
 
           {(bridgeMounted || mode === 'bridge') && (
@@ -2044,9 +2742,19 @@ export default function App() {
                       <div className="text-[10px] font-black uppercase tracking-wider text-slate-500 pb-1.5">Paramètres</div>
                       <div className="space-y-2">
                         {selDef.params!.map(p => (
-                          <label key={p.key} className="block">
-                            <span className="text-[11px] text-slate-400 font-semibold">{p.label}</span>
-                            {p.type === 'select' ? <select className={inpCls + ' mt-1'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)}>{(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}</select>
+                          <div key={p.key} className="block">
+                            <span className="block text-[11px] text-slate-400 font-semibold">{p.label}</span>
+                            {p.type === 'block' ? (
+                              <BlockNameCombobox
+                                className="mt-1"
+                                value={String(selected.params[p.key] ?? p.def)}
+                                onChange={val => updateParam(selected.id, p.key, val)}
+                                options={availableBlockOptions}
+                                isLive={bridgeSettings.runMode === 'live'}
+                                connected={connected}
+                                onRefreshBlocks={bridgeSettings.runMode === 'live' ? () => syncLiveDwg() : undefined}
+                              />
+                            ) : p.type === 'select' ? <select className={inpCls + ' mt-1'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)}>{(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}</select>
                               : p.type === 'number' ? <input type="number" className={inpCls + ' mt-1 font-mono'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value === '' ? '' : Number(e.target.value))} />
                               : p.type === 'bool' ? <input type="checkbox" checked={Boolean(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.checked)} className="mt-1 accent-cyan-400 w-4 h-4 block" />
                               : p.type === 'textarea' ? <>
@@ -2054,7 +2762,7 @@ export default function App() {
                                 <button onClick={() => setMode('python')} className="text-[10.5px] text-cyan-300 font-bold mt-1 inline-flex items-center gap-1"><Code size={11} />Ouvrir le Python Studio complet</button>
                               </>
                               : <input className={inpCls + ' mt-1 font-mono'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)} placeholder="(vide = critère ignoré)" />}
-                          </label>))}
+                          </div>))}
                       </div>
                     </section>)}
                   {selDef.ins.some(p => p.def !== undefined) && (
@@ -2063,11 +2771,24 @@ export default function App() {
                       <div className="space-y-1.5">
                         {selDef.ins.filter(p => p.def !== undefined).map(p => {
                           const key = 'in:' + p.name; const isConn = inboundEdges.some(e => e.toPort === p.name);
-                          return <div key={p.name} className="flex items-center gap-2">
-                            <span className="w-2 h-2 rounded-full shrink-0" style={{ background: TYPE_COLORS[p.type] }} />
-                            <span className="text-[11px] text-slate-300 w-20 shrink-0 truncate">{p.name}</span>
-                            <input disabled={isConn} className={inpCls + ' font-mono !py-1 disabled:opacity-40'} value={String(selected.params[key] ?? p.def)} onChange={e => updateParam(selected.id, key, typeof p.def === 'number' ? (e.target.value === '' ? '' : Number(e.target.value)) : e.target.value)} />
-                            {isConn && <span className="text-[9px] text-cyan-300 font-bold shrink-0">connecté</span>}
+                          return <div key={p.name} className="flex items-start gap-2">
+                            <span className="w-2 h-2 rounded-full shrink-0 mt-2.5" style={{ background: TYPE_COLORS[p.type] }} />
+                            <span className="text-[11px] text-slate-300 w-20 shrink-0 truncate mt-1.5">{p.name}</span>
+                            {p.type === 'CadBlock' ? (
+                              <BlockNameCombobox
+                                className="flex-1 min-w-0"
+                                disabled={isConn}
+                                value={String(selected.params[key] ?? p.def)}
+                                onChange={val => updateParam(selected.id, key, val)}
+                                options={availableBlockOptions}
+                                isLive={bridgeSettings.runMode === 'live'}
+                                connected={connected}
+                                onRefreshBlocks={bridgeSettings.runMode === 'live' ? () => syncLiveDwg() : undefined}
+                              />
+                            ) : (
+                              <input disabled={isConn} className={inpCls + ' font-mono !py-1 disabled:opacity-40'} value={String(selected.params[key] ?? p.def)} onChange={e => updateParam(selected.id, key, typeof p.def === 'number' ? (e.target.value === '' ? '' : Number(e.target.value)) : e.target.value)} />
+                            )}
+                            {isConn && <span className="text-[9px] text-cyan-300 font-bold shrink-0 mt-1.5">connecté</span>}
                           </div>;
                         })}
                       </div>
@@ -2094,14 +2815,11 @@ export default function App() {
                       {inboundEdges.map(e => { const src = nodes.find(n => n.id === e.from); const srcDef = src ? nodeDef(src.defId) : null; return <div key={e.id} className="flex items-center gap-1.5 text-[10.5px] py-0.5"><span className="w-2 h-2 rounded-full" style={{ background: TYPE_COLORS[srcDef?.outs.find(o => o.name === e.fromPort)?.type || 'Any'] }} /><span className="font-mono text-slate-300 truncate">{srcDef ? srcDef.code : '?'}.{e.fromPort} → {e.toPort}</span><button onClick={() => disconnect(e.id)} className="ml-auto text-rose-300 hover:text-rose-200 shrink-0"><X size={12} /></button></div>; })}
                       {outboundEdges.map(e => { const dst = nodes.find(n => n.id === e.to); return <div key={e.id} className="flex items-center gap-1.5 text-[10.5px] py-0.5"><span className="font-mono text-slate-400 truncate">{e.fromPort} → {dst ? nodeDef(dst.defId).code : '?'}.{e.toPort}</span><button onClick={() => disconnect(e.id)} className="ml-auto text-rose-300 hover:text-rose-200 shrink-0"><X size={12} /></button></div>; })}
                     </section>)}
-                  <section>
-                    <div className="text-[10px] font-black uppercase tracking-wider text-slate-500 pb-1.5">Entrées reçues <span className="normal-case font-semibold text-slate-600">(dernière exécution)</span></div>
-                    {Object.keys(selected.inputs).length ? Object.entries(selected.inputs).map(([k, v]) => <div key={k} className="font-mono text-[10.5px] py-0.5 flex gap-2"><span className="text-slate-500 w-24 shrink-0 truncate">{k}</span><span className="text-slate-200 truncate" title={fmtVal(v)}>{fmtVal(v)}</span></div>) : <div className="text-[11px] text-slate-600">— aucune valeur résolue —</div>}
-                  </section>
-                  <section>
-                    <div className="text-[10px] font-black uppercase tracking-wider text-slate-500 pb-1.5">Sorties</div>
-                    {Object.keys(selected.outputs).length ? Object.entries(selected.outputs).map(([k, v]) => <div key={k} className="font-mono text-[10.5px] py-0.5 flex gap-2"><span className="text-cyan-300 w-24 shrink-0 truncate">{k}</span><span className="text-slate-200 truncate" title={fmtVal(v)}>{fmtVal(v)}</span></div>) : <div className="text-[11px] text-slate-600">— pas encore exécuté —</div>}
-                  </section>
+                  <PortDataInspector
+                    inputs={selected.inputs}
+                    outputs={selected.outputs}
+                    onHighlightHandles={(h, m) => { setHighlighted(new Set(h)); log(m, 'success'); }}
+                  />
                   <section className="rounded-lg border border-slate-800 bg-[#0d1526] p-2.5 text-[10.5px] text-slate-500 leading-relaxed">
                     <span className="text-slate-300 font-bold inline-flex items-center gap-1"><Info size={11} />Contrat du nœud</span><br />
                     Exécuteur : <span className="font-mono text-slate-300">{selDef.engine}</span> · source : <span className="font-mono text-cyan-300">{selected.execSource || '—'}</span> · DTO sérialisables uniquement (Handles hex).
@@ -2259,12 +2977,38 @@ export default function App() {
         />
       )}
       {showTheme && <ThemePopover onClose={() => setShowTheme(false)} />}
+      {showSimSpeed && (
+        <SimSpeedPopover
+          onClose={() => setShowSimSpeed(false)}
+          simulation={simulation}
+          isLiveMode={isLiveMode}
+        />
+      )}
       {showTemplates && (
         <TemplatesPopover
           entries={templateEntries}
           onClose={() => setShowTemplates(false)}
           onOpenNlp={() => setShowNlp(true)}
           onClearAll={() => void clearCanvas()}
+        />
+      )}
+      {showProjectModal && (
+        <ProjectManagerModal
+          workflowName={workflowName}
+          nodeCount={nodes.length}
+          edgeCount={edges.length}
+          breakpointCount={breakpointCount}
+          customQaCount={qaProfiles.filter(p => !p.builtin).length}
+          customPresetCount={loadRenamePresets().filter(p => !p.builtin).length}
+          nlpRuleCount={loadMemory().rules.length}
+          snapshots={projectSnapshots}
+          onSaveSnapshot={handleSaveSnapshot}
+          onRestoreSnapshot={handleRestoreSnapshot}
+          onDeleteSnapshot={handleDeleteSnapshot}
+          onExportProject={exportProject}
+          onExportWorkflowOnly={exportWorkflow}
+          onImportClick={() => { setShowProjectModal(false); fileRef.current?.click(); }}
+          onClose={() => setShowProjectModal(false)}
         />
       )}
       <ConfirmModal />

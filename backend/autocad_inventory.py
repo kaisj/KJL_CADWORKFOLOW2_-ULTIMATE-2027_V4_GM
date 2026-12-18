@@ -227,7 +227,7 @@ def list_autocad_processes(runner: Runner | None) -> tuple[list[dict[str, Any]],
         return [], "Verification des processus ignoree (hote non Windows)."
     ps_cmd = [
         "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-        "Get-Process -Name acad,accoreconsole -ErrorAction SilentlyContinue | "
+        "Get-Process -Name acad,acadlt,accoreconsole -ErrorAction SilentlyContinue | "
         "Select-Object Id,ProcessName,Path,MainWindowTitle | ConvertTo-Json -Compress",
     ]
     proc = _run_capture(ps_cmd, runner, timeout=20)
@@ -254,12 +254,16 @@ def list_autocad_processes(runner: Runner | None) -> tuple[list[dict[str, Any]],
             pass
 
     # Repli : tasklist (pas de chemin d'executable, PID uniquement)
-    proc = _run_capture(["tasklist", "/FO", "CSV", "/NH", "/FI", "IMAGENAME eq acad.exe"], runner, timeout=15)
-    if proc is not None and getattr(proc, "returncode", 1) == 0:
-        rows: list[dict[str, Any]] = []
-        for parts in csv.reader((getattr(proc, "stdout", "") or "").splitlines()):
-            if len(parts) >= 2 and parts[0].lower() == "acad.exe" and parts[1].isdigit():
-                rows.append({"pid": int(parts[1]), "name": "acad", "path": "", "title": ""})
+    rows: list[dict[str, Any]] = []
+    any_ok = False
+    for exe_name, proc_name in (("acad.exe", "acad"), ("acadlt.exe", "acadlt")):
+        proc = _run_capture(["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {exe_name}"], runner, timeout=15)
+        if proc is not None and getattr(proc, "returncode", 1) == 0:
+            any_ok = True
+            for parts in csv.reader((getattr(proc, "stdout", "") or "").splitlines()):
+                if len(parts) >= 2 and parts[0].lower() == exe_name and parts[1].isdigit():
+                    rows.append({"pid": int(parts[1]), "name": proc_name, "path": "", "title": ""})
+    if any_ok:
         return rows, None
     return [], "Processus AutoCAD non listes (PowerShell et tasklist indisponibles)."
 

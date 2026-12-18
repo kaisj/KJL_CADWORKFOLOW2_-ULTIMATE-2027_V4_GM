@@ -17,6 +17,7 @@ await esbuild.build({
     'src/design/EdgeRouter.ts',
     'src/design/DialogService.ts',
     'src/design/ToastService.ts',
+    'src/utils/simFlow.ts',
   ],
   outdir,
   bundle: true,
@@ -25,11 +26,12 @@ await esbuild.build({
 });
 
 const imp = (f) => import(pathToFileURL(path.join(outdir, f)).href);
-const { BUILTIN_THEMES, DEFAULT_THEME_ID, ThemeRegistry, ThemeEngine } = await imp('ThemeRegistry.js');
-const { WorkspacePrefsManager, DEFAULT_WORKSPACE_PREFS } = await imp('WorkspacePrefs.js');
-const { EdgeRouter } = await imp('EdgeRouter.js');
-const { DialogService } = await imp('DialogService.js');
-const { ToastService } = await imp('ToastService.js');
+const { BUILTIN_THEMES, DEFAULT_THEME_ID, ThemeRegistry, ThemeEngine } = await imp('design/ThemeRegistry.js');
+const { WorkspacePrefsManager, DEFAULT_WORKSPACE_PREFS } = await imp('design/WorkspacePrefs.js');
+const { EdgeRouter } = await imp('design/EdgeRouter.js');
+const { DialogService } = await imp('design/DialogService.js');
+const { ToastService } = await imp('design/ToastService.js');
+const simFlow = await imp('utils/simFlow.js');
 
 let passed = 0;
 async function test(name, fn) { await fn(); passed++; console.log(`  ✓ ${name}`); }
@@ -109,6 +111,36 @@ try {
     mgr.resetLayout();
     assert.equal(mgr.get().leftWidth, DEFAULT_WORKSPACE_PREFS.leftWidth);
     assert.equal(mgr.get().leftCollapsed, false);
+
+    mgr.update({ simStepMs: 99999, smartAnimations: false, followActiveNode: false });
+    assert.equal(mgr.get().simStepMs, 2000);
+    assert.equal(mgr.get().smartAnimations, false);
+    assert.equal(mgr.get().followActiveNode, false);
+    mgr.update({ simStepMs: -50 });
+    assert.equal(mgr.get().simStepMs, 0);
+  });
+
+  await test('SimFlow : cadence de simulation, séparation flux/nœud et formats de badge', () => {
+    assert.ok(simFlow.SIM_SPEED_PRESETS.length >= 4);
+    const fluid = simFlow.computeSimulationTimings(520, {
+      simulation: true, isLive: false, stepMode: false, hasUpstreamFlow: true, smartAnimations: true,
+    });
+    assert.ok(fluid.signalTravelMs > 0 && fluid.nodeRunMs > 0);
+    assert.equal(fluid.totalMs, 520);
+
+    const turbo = simFlow.computeSimulationTimings(0, {
+      simulation: true, isLive: false, stepMode: false, hasUpstreamFlow: true, smartAnimations: true,
+    });
+    assert.equal(turbo.totalMs, 0);
+
+    const liveWrite = simFlow.computeSimulationTimings(1400, {
+      simulation: false, isLive: true, stepMode: false, hasUpstreamFlow: true, smartAnimations: true,
+    });
+    assert.ok(liveWrite.totalMs <= 220, 'mode Bridge Réel Écriture doit rester réactif');
+
+    assert.equal(simFlow.formatSpeedBadge(520), '1×');
+    assert.equal(simFlow.formatSpeedBadge(0), 'Turbo');
+    assert.ok(simFlow.getWireFlowDurationSec(1400) > simFlow.getWireFlowDurationSec(220));
   });
 
   await test('EdgeRouter : stratégies Bézier, SmoothStep (avant & arrière), Straight', () => {

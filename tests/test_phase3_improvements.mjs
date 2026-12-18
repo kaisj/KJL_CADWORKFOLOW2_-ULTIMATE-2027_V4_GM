@@ -1,0 +1,350 @@
+/**
+ * Suite de tests automatisés Phase 3 :
+ * - Moteur QA/QC configurable (profils standards/personnalisés, seuils, auto-fix, rapport Markdown, persistance sécurisée)
+ * - Compilateur Batch Multi-DWG (Workflow -> SideDatabase C#, démo déterministe, export XLSX 3 feuilles)
+ * - Points d'arrêt sur nœuds, file d'exécution DAG et inspecteur détaillé I/O (SelectionSet, DataTable, JSON)
+ * - Bundle JSON complet (.kjlproject.json) & rétrocompatibilité (.kjlflow.json), exclusion stricte du jeton authToken, instantanés locaux
+ * - Vérification statique .NET 4.5 du plugin C# modifié (CadBridgeService.cs ProcessBatchDwgs)
+ * Exécution : node tests/test_phase3_improvements.mjs
+ */
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
+import * as esbuild from 'esbuild';
+
+const outdir = fs.mkdtempSync(path.join(os.tmpdir(), 'kjl-phase3-'));
+await esbuild.build({
+  entryPoints: [
+    'src/catalog.ts',
+    'src/bricks.ts',
+    'src/engine.ts',
+    'src/bridge/acadMatrix.ts',
+    'src/bridge/verifier.ts',
+    'src/utils/qaEngine.ts',
+    'src/utils/batchWorkflow.ts',
+    'src/utils/workflowDebug.ts',
+    'src/utils/projectBundle.ts',
+    'src/utils/blockOptions.ts',
+  ],
+  outdir,
+  bundle: true,
+  format: 'esm',
+  platform: 'node',
+});
+
+const imp = (f) => import(pathToFileURL(path.join(outdir, f)).href);
+const cat = await imp('catalog.js');
+const { makeBrick } = await imp('bricks.js');
+const { executeNode, topoSort } = await imp('engine.js');
+const blockOpts = await imp('utils/blockOptions.js');
+const { DEFAULT_BRIDGE_SETTINGS } = await imp('bridge/acadMatrix.js');
+const { analyzeSources } = await imp('bridge/verifier.js');
+const qa = await imp('utils/qaEngine.js');
+const batch = await imp('utils/batchWorkflow.js');
+const dbg = await imp('utils/workflowDebug.js');
+const proj = await imp('utils/projectBundle.js');
+
+function createMemStorage() {
+  const map = new Map();
+  return {
+    getItem: (k) => (map.has(k) ? map.get(k) : null),
+    setItem: (k, v) => { map.set(k, String(v)); },
+    removeItem: (k) => { map.delete(k); },
+  };
+}
+
+let passed = 0;
+async function test(name, fn) {
+  await fn();
+  passed++;
+  console.log(`  ✓ ${name}`);
+}
+
+try {
+  console.log('=== Phase 3 · Multi-DWG Batch, QA/QC Profils, Breakpoints/Debugger & Projet JSON ===');
+
+  await test('QA/QC configurable : profils standards, désactivation de règles et seuils dynamiques', () => {
+    assert.equal(qa.BUILTIN_QA_PROFILES.length, 3);
+    const std = qa.cloneQaProfile(qa.BUILTIN_QA_PROFILES[0]);
+    const strict = qa.cloneQaProfile(qa.BUILTIN_QA_PROFILES[1]);
+
+    const resStd = qa.evaluateLocalQaWithProfile(cat.INITIAL_ENTITIES, std);
+    assert.ok(resStd.totalIssues >= 5, `attendu >= 5 anomalies standard, reçu ${resStd.totalIssues}`);
+    assert.ok(resStd.score < 100 && resStd.score >= 0);
+
+    // Augmenter minTextHeight déclenche QA-07 sur plus de textes
+    strict.minTextHeight = 500;
+    const resStrict = qa.evaluateLocalQaWithProfile(cat.INITIAL_ENTITIES, strict);
+    assert.ok(resStrict.issues.some(i => i.rule === 'QA-07'));
+    assert.ok(resStrict.totalIssues >= resStd.totalIssues);
+
+    // Désactiver toutes les règles -> score 100
+    for (const k of Object.keys(std.rules)) std.rules[k] = false;
+    const clean = qa.evaluateLocalQaWithProfile(cat.INITIAL_ENTITIES, std);
+    assert.equal(clean.totalIssues, 0);
+    assert.equal(clean.score, 100);
+  });
+
+  await test('QA/QC persistance custom, payload Bridge et rapport Markdown', () => {
+    const storage = createMemStorage();
+    const custom = {
+      ...qa.cloneQaProfile(qa.BUILTIN_QA_PROFILES[0]),
+      id: 'qa-custom-test',
+      name: 'Mon Profil MEP',
+      builtin: false,
+      fallbackLayer: 'MEP-GAIN',
+    };
+    qa.saveCustomQaProfiles([qa.BUILTIN_QA_PROFILES[0], custom], storage);
+    qa.saveActiveQaProfileId(custom.id, storage);
+
+    const loaded = qa.loadAllQaProfiles(storage);
+    assert.equal(loaded.length, 4);
+    assert.equal(qa.loadActiveQaProfileId(storage), 'qa-custom-test');
+
+    // Sanitization rejette __proto__
+    const bad = JSON.parse('{"id":"x","name":"y","__proto__":{"polluted":true}}');
+    assert.equal(qa.sanitizeQaProfile(bad), null);
+
+    const summary = qa.evaluateLocalQaWithProfile(cat.INITIAL_ENTITIES, custom);
+    const md = qa.formatQaMarkdownReport('Plan_Test.dwg', summary);
+    assert.ok(md.includes('Mon Profil MEP') && md.includes('Plan_Test.dwg'));
+
+    const payload = qa.buildQaBridgePayload(custom, { autoFix: true, simulation: false });
+    assert.equal(payload.fallbackLayer, 'MEP-GAIN');
+    assert.equal(payload.autoFix, true);
+    assert.equal(payload.simulation, false);
+  });
+
+  await test('Batch Workflow Compiler : compile un DAG réel en étapes SideDatabase C#', () => {
+    const n1 = { id: 'n1', defId: 'doc.active', x: 0, y: 0, params: {}, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    const n2 = {
+      id: 'n2',
+      defId: 'sel.byLayer',
+      x: 200,
+      y: 0,
+      params: { layer: 'DEFPOINTS' },
+      bricks: [makeBrick('sel.skipLocked', { skipLocked: true })],
+      state: 'idle',
+      outputs: {},
+      inputs: {},
+    };
+    const n3 = {
+      id: 'n3',
+      defId: 'mod.changeLayer',
+      x: 400,
+      y: 0,
+      params: { layer: 'STRUCTURE' },
+      bricks: [],
+      state: 'idle',
+      outputs: {},
+      inputs: {},
+    };
+    const n4 = {
+      id: 'n4',
+      defId: 'qa.audit',
+      x: 600,
+      y: 0,
+      params: {},
+      bricks: [],
+      state: 'idle',
+      outputs: {},
+      inputs: {},
+    };
+    const edges = [
+      { id: 'e1', from: 'n1', fromPort: 'document', to: 'n2', toPort: 'document' },
+      { id: 'e2', from: 'n2', fromPort: 'selection', to: 'n3', toPort: 'entities' },
+      { id: 'e3', from: 'n3', fromPort: 'entities', to: 'n4', toPort: 'entities' },
+    ];
+
+    const compiled = batch.compileWorkflowToBatchSpec([n1, n2, n3, n4], edges, 'Standardisation Multi-DWG');
+    assert.equal(compiled.isMutating, true);
+    assert.ok(compiled.steps.some(s => s.op === 'select' && s.params.layer === 'DEFPOINTS'));
+    assert.ok(compiled.steps.some(s => s.op === 'skip_locked'));
+    assert.ok(compiled.steps.some(s => s.op === 'modify' && s.params.op === 'CHANGE_LAYER'));
+    assert.ok(compiled.steps.some(s => s.op === 'audit'));
+
+    const job = {
+      ...batch.DEFAULT_BATCH_JOB_CONFIG,
+      folder: 'C:\\Projet\\Plans',
+      outputFolder: 'C:\\Projet\\Corriges',
+      mode: 'workflow_and_qa',
+      autoFix: true,
+    };
+    const payload = batch.buildBatchProcessPayload(job, qa.BUILTIN_QA_PROFILES[0], compiled, false);
+    assert.equal(payload.folder, 'C:\\Projet\\Plans');
+    assert.equal(payload.outputFolder, 'C:\\Projet\\Corriges');
+    assert.equal(payload.runQa, true);
+    assert.equal(payload.autoFix, true);
+    assert.ok(Array.isArray(payload.steps) && payload.steps.length >= 4);
+
+    // Simulation déterministe multi-DWG + export 3 feuilles Excel
+    const demoRows = batch.DEMO_BATCH_FILES.map(f =>
+      batch.evaluateDemoBatchFile(f, job, qa.BUILTIN_QA_PROFILES[0], compiled, false),
+    );
+    assert.equal(demoRows.length, batch.DEMO_BATCH_FILES.length);
+    assert.ok(demoRows.every(r => Number(r.Entités) > 0 && typeof r.Score === 'number'));
+
+    const sheets = batch.buildBatchExportSheets(demoRows, {
+      folder: job.folder,
+      profileName: qa.BUILTIN_QA_PROFILES[0].name,
+      workflowName: compiled.workflowName,
+    });
+    assert.equal(sheets.length, 3);
+    assert.equal(sheets[0].name, 'Synthèse Batch');
+    assert.equal(sheets[1].name, 'Détail par DWG');
+    assert.equal(sheets[2].name, 'Anomalies QA Multi-DWG');
+  });
+
+  await test('Workflow Debugger : breakpoints, file DAG & inspecteur I/O (SelectionSet / DataTable / scalar)', () => {
+    const nodes = [
+      { id: 'a', defId: 'doc.active', x: 0, y: 0, breakpoint: false, params: {}, bricks: [], state: 'success', outputs: { document: { name: 'A.dwg' } }, inputs: {} },
+      { id: 'b', defId: 'sel.all', x: 200, y: 0, breakpoint: false, params: {}, bricks: [], state: 'ready', outputs: {}, inputs: {} },
+    ];
+    const edges = [{ id: 'e1', from: 'a', fromPort: 'document', to: 'b', toPort: 'document' }];
+    const withBp = dbg.toggleNodeBreakpoint(nodes, 'b');
+    assert.equal(dbg.countBreakpoints(withBp), 1);
+
+    const order = topoSort(withBp, edges);
+    const queue = dbg.buildDebugQueue(order, withBp, 'b');
+    assert.equal(queue.length, 2);
+    assert.equal(queue[1].hasBreakpoint, true);
+    assert.equal(queue[1].isPaused, true);
+
+    assert.equal(dbg.countBreakpoints(dbg.clearAllBreakpoints(withBp)), 0);
+    assert.deepEqual(dbg.getDownstreamNodeIds('a', edges), ['b']);
+
+    const selInspect = dbg.inspectPortPayload({ entities: cat.INITIAL_ENTITIES.slice(0, 3) });
+    assert.equal(selInspect.kind, 'entities');
+    assert.equal(selInspect.totalCount, 3);
+    assert.ok(selInspect.columns.includes('handle'));
+
+    const tblInspect = dbg.inspectPortPayload({ rows: [{ Mark: 'PT-01', Length: 240 }] });
+    assert.equal(tblInspect.kind, 'table');
+    assert.deepEqual(tblInspect.columns, ['Mark', 'Length']);
+
+    const scInspect = dbg.inspectPortPayload(42);
+    assert.equal(scInspect.kind, 'scalar');
+    assert.equal(scInspect.rows[0].Valeur, 42);
+  });
+
+  await test('Project Bundle (.kjlproject.json) : round-trip complet sans authToken + compatibilité .kjlflow.json', () => {
+    const storage = createMemStorage();
+    const secretBridge = {
+      ...DEFAULT_BRIDGE_SETTINGS,
+      authToken: 'SUPER_SECRET_DO_NOT_EXPORT_12345',
+      port: 5282,
+      activeAcadYear: 2027,
+    };
+    const bundle = proj.buildProjectBundle({
+      workflowName: 'Projet R+3 Structure',
+      nodes: [
+        { id: 'n1', defId: 'doc.active', x: 12, y: 24, breakpoint: true, params: {}, bricks: [], state: 'idle', outputs: {}, inputs: {} },
+      ],
+      edges: [],
+      qaProfiles: [
+        qa.BUILTIN_QA_PROFILES[0],
+        { ...qa.cloneQaProfile(qa.BUILTIN_QA_PROFILES[0]), id: 'qa-p1', name: 'Mon Profil', builtin: false },
+      ],
+      activeQaProfileId: 'qa-p1',
+      batchRenamePresets: [
+        { id: 'rp-1', name: 'Preset Test', description: 'desc', builtin: false, config: {} },
+      ],
+      nlpRules: [
+        { id: 'r1', name: 'Règle Test', pattern: 'purge et audit', steps: [{ defId: 'doc.active' }], createdAt: '2026-01-01T00:00:00Z' },
+      ],
+      batchConfig: batch.DEFAULT_BATCH_JOB_CONFIG,
+      bridgeSettings: secretBridge,
+    });
+
+    const jsonText = JSON.stringify(bundle);
+    assert.ok(!jsonText.includes('SUPER_SECRET_DO_NOT_EXPORT_12345'), 'Le jeton authToken ne doit jamais être exporté !');
+
+    const parsed = proj.parseProjectOrWorkflowJson(jsonText);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.kind, 'project');
+    assert.equal(parsed.workflowName, 'Projet R+3 Structure');
+    assert.equal(parsed.nodes[0].breakpoint, true);
+    assert.equal(parsed.qaProfiles?.length, 1);
+    assert.equal(parsed.activeQaProfileId, 'qa-p1');
+    assert.equal(parsed.batchRenamePresets?.length, 1);
+    assert.equal(parsed.nlpRules?.length, 1);
+    assert.equal(parsed.bridgePreferences?.port, 5282);
+
+    // Rétrocompatibilité .kjlflow.json
+    const legacy = proj.parseProjectOrWorkflowJson(JSON.stringify({
+      name: 'Ancien Graphe',
+      nodes: [{ id: 'x1', def: 'doc.active', x: 10, y: 20, params: {}, bricks: [] }],
+      connections: [],
+    }));
+    assert.equal(legacy.ok, true);
+    assert.equal(legacy.kind, 'workflow-legacy');
+    assert.equal(legacy.nodes.length, 1);
+
+    // Rejet des clés de prototype pollution
+    const poison = '{"schema":"kjl-project-v1","__proto__":{"evil":true},"workflow":{"name":"x","nodes":[]}}';
+    assert.equal(proj.parseProjectOrWorkflowJson(poison).ok, false);
+
+    // Cycle CRUD des instantanés locaux
+    const snaps1 = proj.saveProjectSnapshot(bundle, 'Avant batch', storage);
+    assert.equal(snaps1.length, 1);
+    assert.equal(snaps1[0].breakpointCount, 1);
+    const snapsAfterDel = proj.deleteProjectSnapshot(snaps1[0].id, storage);
+    assert.equal(snapsAfterDel.length, 0);
+  });
+
+  await test('Analyseur statique .NET 4.5 : CadBridgeService.cs (ProcessBatchDwgs) passe à 100%', () => {
+    const cadServiceSrc = fs.readFileSync('autocad_plugin/KJLAutomationStudioBridge/Services/CadBridgeService.cs', 'utf8');
+    const csprojSrc = fs.readFileSync('autocad_plugin/KJLAutomationStudioBridge/KJLAutomationStudioBridge.csproj', 'utf8');
+    const diags = analyzeSources({ cadService: cadServiceSrc, csproj: csprojSrc }, [2015, 2023, 2025, 2027]);
+    assert.deepEqual(diags, [], `Erreurs statiques C# détectées : ${JSON.stringify(diags)}`);
+    assert.ok(cadServiceSrc.includes('ProcessBatchDwgs'));
+    assert.ok(cadServiceSrc.includes('sideDb.CloseInput(true)'));
+    assert.ok(cadServiceSrc.includes('outputFolder') && cadServiceSrc.includes('saveInPlace'));
+  });
+
+  await test('Block.CountByName : liste dynamique des blocs AutoCAD, filtrage et comptage insensible à la casse', () => {
+    const blockCountDef = cat.nodeDef('block.count');
+    assert.equal(blockCountDef.params[0].type, 'block');
+
+    const liveBlocks = [
+      { name: '*Model_Space', count: 100, attrs: '—', dyn: false, unused: false },
+      { name: 'PORTE-90', count: 12, attrs: 'MARK', dyn: true, unused: false },
+      { name: 'BLOC_VIDE', count: 0, attrs: '—', dyn: false, unused: true },
+      { name: 'AXE_TRAME', count: 4, attrs: 'AXE', dyn: false, isXref: false, unused: false },
+    ];
+    const liveEnts = [
+      { handle: 'A1', type: 'INSERT', layer: 'ARCHI', block: 'PORTE-90', x: 0, y: 0, z: 0, length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0 },
+      { handle: 'A2', type: 'INSERT', layer: 'ARCHI', block: 'CUSTOM_TYPED', x: 10, y: 0, z: 0, length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0 },
+    ];
+
+    const opts = blockOpts.buildAvailableBlockOptions({ blocks: liveBlocks, entities: liveEnts, isLive: true });
+    assert.ok(!opts.some(o => o.name === '*Model_Space'), 'Les pseudo-blocs *Model_Space doivent être exclus');
+    assert.ok(!opts.some(o => o.name === 'PT-A1'), 'Aucun bloc démo ne doit être injecté en mode Live');
+    assert.equal(opts[0].name, 'AXE_TRAME');
+    assert.equal(opts[opts.length - 1].name, 'BLOC_VIDE');
+    assert.ok(opts.some(o => o.name === 'CUSTOM_TYPED' && o.count === 1));
+
+    const filtered = blockOpts.filterBlockOptions(opts, 'por');
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0].name, 'PORTE-90');
+
+    // Exécution avec nom saisi librement, espaces et casse différente
+    const node = { id: 'bc1', defId: 'block.count', x: 0, y: 0, params: { blockName: '  porte-90 ' }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    const res1 = executeNode(node, [], new Map([['bc1', node]]), { entities: liveEnts, simulation: true });
+    assert.equal(res1.count, 1);
+
+    const nodeCustom = { id: 'bc2', defId: 'block.count', x: 0, y: 0, params: { blockName: 'CUSTOM_TYPED' }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    const res2 = executeNode(nodeCustom, [], new Map([['bc2', nodeCustom]]), { entities: liveEnts, simulation: true });
+    assert.equal(res2.count, 1);
+
+    const nodeEmpty = { id: 'bc3', defId: 'block.count', x: 0, y: 0, params: { blockName: '   ' }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    const res3 = executeNode(nodeEmpty, [], new Map([['bc3', nodeEmpty]]), { entities: liveEnts, simulation: true });
+    assert.equal(res3.count, 0);
+  });
+
+  console.log(`\n✓ Tous les tests Phase 3 ont réussi (${passed}/${passed}).\n`);
+} finally {
+  fs.rmSync(outdir, { recursive: true, force: true });
+}

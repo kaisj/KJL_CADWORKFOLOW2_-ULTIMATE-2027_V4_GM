@@ -55,6 +55,15 @@ namespace KJL.AutomationStudio.Bridge.Core
             _boundPort = ep != null ? ep.Port : _config.Port;
             BridgeRuntimeInfo.AuthHeader = !string.IsNullOrEmpty(_config.AuthHeader) ? _config.AuthHeader : BridgeRuntimeInfo.DefaultAuthHeader;
             _running = true;
+            if (BridgeRuntimeInfo.IsRealAutoCadHost)
+            {
+                SessionRegistryHelper.WriteSessionFile(
+                    BoundPort,
+                    _config.AppId,
+                    BridgeRuntimeInfo.ServiceName,
+                    BridgeRuntimeInfo.TargetSeries,
+                    BridgeRuntimeInfo.ExePath);
+            }
 
             CancellationToken token = _cts.Token;
             Task.Run(() => AcceptLoopAsync(token));
@@ -100,10 +109,15 @@ namespace KJL.AutomationStudio.Bridge.Core
 
         public void Stop()
         {
+            int closingPort = _boundPort;
             _running = false;
             try { if (_cts != null) _cts.Cancel(); } catch { }
             try { if (_listener != null) _listener.Stop(); } catch { }
             try { if (_cts != null) _cts.Dispose(); } catch { }
+            if (BridgeRuntimeInfo.IsRealAutoCadHost && closingPort > 0)
+            {
+                SessionRegistryHelper.RemoveSessionFile(closingPort);
+            }
             _listener = null;
             _cts = null;
             _boundPort = 0;
@@ -296,6 +310,8 @@ namespace KJL.AutomationStudio.Bridge.Core
                     { "host", "127.0.0.1" },
                     { "port", BoundPort },
                     { "pid", Process.GetCurrentProcess().Id },
+                    { "exePath", BridgeRuntimeInfo.ExePath },
+                    { "windowTitle", BridgeWindowHelper.GetCurrentWindowTitle() },
                     { "isForeground", BridgeWindowHelper.IsCurrentProcessForeground() },
                     { "lastActivityUtcMs", BridgeRuntimeInfo.LastActivityUtcMs },
                     { "mainThreadId", _dispatcher.MainThreadId },
@@ -346,7 +362,7 @@ namespace KJL.AutomationStudio.Bridge.Core
                         "POST /api/v1/session/focus",
                         "POST /api/v1/document/export-pdf", "POST /api/v1/document/export-dxf",
                         "GET /api/v1/layers", "POST /api/v1/layers", "POST /api/v1/layers/state", "POST /api/v1/layers/audit",
-                        "GET /api/v1/blocks", "POST /api/v1/blocks/replace",
+                        "GET /api/v1/blocks", "POST /api/v1/blocks/replace", "POST /api/v1/blocks/rename",
                         "POST /api/v1/selection/query", "POST /api/v1/selection/interactive", "POST /api/v1/selection/previous",
                         "POST /api/v1/entities/create", "POST /api/v1/entities/modify",
                         "POST /api/v1/annotations/find-replace", "POST /api/v1/annotations/audit",
@@ -372,7 +388,38 @@ namespace KJL.AutomationStudio.Bridge.Core
             if (m == "GET" && path == "/api/v1/document/active")
                 return await _dispatcher.InvokeAsync(() => _cad.GetActiveDocument(), timeout).ConfigureAwait(false);
             if (m == "GET" && path == "/api/v1/documents")
-                return await _dispatcher.InvokeAsync(() => _cad.ListDocuments(), timeout).ConfigureAwait(false);
+            {
+                if (BridgeRuntimeInfo.IsRealAutoCadHost && BridgeSessionCache.HasSnapshot)
+                {
+                    if (BridgeSessionCache.IsFresh(1200))
+                    {
+                        return BridgeSessionCache.BuildResponse(
+                            Process.GetCurrentProcess().Id,
+                            BridgeRuntimeInfo.TargetSeries,
+                            BridgeRuntimeInfo.ExePath,
+                            BridgeWindowHelper.IsCurrentProcessForeground(),
+                            BridgeRuntimeInfo.LastActivityUtcMs);
+                    }
+                    try
+                    {
+                        var fresh = await _dispatcher.InvokeAsync(() => _cad.ListDocuments(), Math.Min(timeout, 450)).ConfigureAwait(false);
+                        BridgeSessionCache.UpdateFromResponse(fresh);
+                        return fresh;
+                    }
+                    catch (TimeoutException)
+                    {
+                        return BridgeSessionCache.BuildResponse(
+                            Process.GetCurrentProcess().Id,
+                            BridgeRuntimeInfo.TargetSeries,
+                            BridgeRuntimeInfo.ExePath,
+                            BridgeWindowHelper.IsCurrentProcessForeground(),
+                            BridgeRuntimeInfo.LastActivityUtcMs);
+                    }
+                }
+                var directDocs = await _dispatcher.InvokeAsync(() => _cad.ListDocuments(), timeout).ConfigureAwait(false);
+                BridgeSessionCache.UpdateFromResponse(directDocs);
+                return directDocs;
+            }
             if (m == "POST" && path == "/api/v1/document/switch")
                 return await _dispatcher.InvokeAsync(() => _cad.SwitchDocument(req), timeout).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/document/open")
@@ -393,6 +440,8 @@ namespace KJL.AutomationStudio.Bridge.Core
                 return await _dispatcher.InvokeAsync(() => _cad.GetBlocks(), timeout).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/blocks/replace")
                 return await _dispatcher.InvokeAsync(() => _cad.ReplaceBlocks(req), timeout).ConfigureAwait(false);
+            if (m == "POST" && path == "/api/v1/blocks/rename")
+                return await _dispatcher.InvokeAsync(() => _cad.RenameBlocks(req), timeout).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/selection/query")
                 return await _dispatcher.InvokeAsync(() => _cad.QuerySelection(req), timeout).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/selection/interactive")

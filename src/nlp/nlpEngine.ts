@@ -26,7 +26,20 @@ export interface NlpStep {
   bricks?: NlpBrickSpec[];
   links?: NlpLink[];
 }
-export interface LearnedRule { id: string; name: string; pattern: string; steps: NlpStep[]; createdAt: string; hits: number }
+export type LearnedActionKind = 'studio_action' | 'acad_command' | 'workflow';
+export interface LearnedRule {
+  id: string;
+  name: string;
+  pattern: string;
+  steps: NlpStep[];
+  createdAt: string;
+  hits: number;
+  enabled?: boolean;
+  priority?: number;
+  actionInput?: string;
+  actionKind?: LearnedActionKind;
+  updatedAt?: string;
+}
 export interface NlpOptions { learnedRules?: LearnedRule[]; insertSafetyPause?: boolean }
 
 export interface NlpProposal {
@@ -314,6 +327,267 @@ export function describeStep(s: NlpStep) {
 }
 
 /* ------------------------------------------------------------------------------------------------------------------ */
+/* Module d'apprentissage sécurisé (Déclencheur -> Action / Commande)                                                  */
+/* ------------------------------------------------------------------------------------------------------------------ */
+export const BLOCKED_ACAD_COMMANDS = new Set<string>([
+  'SHELL', 'SH', 'STARTAPP', 'AI_STARTAPP', 'VBALOAD', 'VBARUN', 'VBAIDE',
+  'NETLOAD', 'ARX', 'APPLOAD', 'SCRIPT', 'AI_EDITCUSTFILE',
+  'MENULOAD', 'CUILOAD', 'CUIUNLOAD', 'BROWSER', 'VLIDE', 'VLISP', 'SYSWAIT',
+]);
+
+const KNOWN_SAFE_ACAD_COMMANDS = new Set<string>([
+  'AUDIT', 'PURGE', '-PURGE', 'OVERKILL', '-OVERKILL', 'REGEN', 'REGENALL',
+  'ZOOM', 'UNITS', 'REDRAW', 'QSAVE', 'LAYISO', 'LAYUNISO', 'LAYFRZ', 'LAYTHW',
+  'KJLASTUDIO_STATUS', 'KJLASTUDIO_SELFTEST', 'KJLASTUDIO_START', 'KJLASTUDIO_STOP',
+]);
+
+export interface NlpActionCatalogItem {
+  id: string;
+  kind: 'studio_action' | 'acad_command';
+  label: string;
+  value: string;
+  description: string;
+}
+
+export const NLP_ACTION_CATALOG: NlpActionCatalogItem[] = [
+  { id: 'audit_qa', kind: 'studio_action', label: 'Audit QA/QC + correction', value: 'Auditer le dessin et corriger les anomalies', description: 'Analyse QA/QC complète avec auto-correction sécurisée.' },
+  { id: 'count_blocks', kind: 'studio_action', label: 'Compter les blocs PT-', value: 'Compter les blocs PT-', description: 'Sélectionne et dénombre les blocs PT-.' },
+  { id: 'purge_cleanup', kind: 'studio_action', label: 'Purge & Nettoyage 2D', value: 'Nettoyer le dessin : purger, supprimer les doublons et aplatir en 2D', description: 'OVERKILL, mise à plat Z=0 et rapport de purge.' },
+  { id: 'export_excel', kind: 'studio_action', label: 'Métré → Export Excel', value: 'Calculer le métré en mètres et exporter en Excel', description: 'Calcule les quantités et exporte vers Excel.' },
+  { id: 'layer_list', kind: 'studio_action', label: 'Lister les calques', value: 'Lister les calques', description: 'Inventorie tous les calques du document actif.' },
+  { id: 'bridge_health', kind: 'studio_action', label: 'Santé & Auto-test Bridge', value: 'Vérifier la santé du bridge et lancer l’auto-test', description: 'Contrôle la santé du plugin AutoCAD C#.' },
+  { id: 'acad_audit', kind: 'acad_command', label: 'AutoCAD : AUDIT', value: 'AUDIT', description: 'Commande native AutoCAD d’audit DWG.' },
+  { id: 'acad_purge', kind: 'acad_command', label: 'AutoCAD : -PURGE', value: '-PURGE', description: 'Commande native AutoCAD de purge.' },
+  { id: 'acad_overkill', kind: 'acad_command', label: 'AutoCAD : OVERKILL', value: 'OVERKILL', description: 'Suppression native des entités superposées.' },
+  { id: 'acad_regen', kind: 'acad_command', label: 'AutoCAD : REGEN', value: 'REGEN', description: 'Régénération graphique du dessin actif.' },
+  { id: 'acad_zoom_e', kind: 'acad_command', label: 'AutoCAD : ZOOM E', value: 'ZOOM E', description: 'Zoom étendu sur tout le dessin.' },
+  { id: 'acad_kjl_status', kind: 'acad_command', label: 'Bridge : KJLASTUDIO_STATUS', value: 'KJLASTUDIO_STATUS', description: 'Affiche l’état du bridge dans la ligne AutoCAD.' },
+];
+
+const UNSAFE_TEXT_RE = /[<>`\r\n$;]|javascript:|on\w+\s*=|<\/?\s*script/i;
+const UNSAFE_LISP_RE = /\(\s*[a-zA-Z_-]+/;
+const UNSAFE_CMD_CHARS_RE = /[\r\n();"'<>`$|&\\]/;
+
+export function validateTriggerText(rawTrigger: string): {
+  ok: boolean;
+  sanitized: string;
+  normalized: string;
+  error?: string;
+} {
+  const sanitized = (rawTrigger || '').trim().replace(/\s+/g, ' ');
+  const normalized = fold(sanitized).toLowerCase();
+  if (sanitized.length < 3) {
+    return { ok: false, sanitized, normalized, error: 'Le déclencheur doit contenir au moins 3 caractères.' };
+  }
+  if (sanitized.length > 120) {
+    return { ok: false, sanitized, normalized, error: 'Le déclencheur ne doit pas dépasser 120 caractères.' };
+  }
+  if (UNSAFE_TEXT_RE.test(sanitized) || UNSAFE_LISP_RE.test(sanitized)) {
+    return { ok: false, sanitized, normalized, error: 'Caractères ou balises interdits dans le déclencheur.' };
+  }
+  return { ok: true, sanitized, normalized };
+}
+
+export interface CompiledLearnedAction {
+  ok: boolean;
+  actionKind?: LearnedActionKind;
+  normalizedAction: string;
+  label: string;
+  steps: NlpStep[];
+  error?: string;
+}
+
+export function validateAndCompileAction(
+  rawAction: string,
+  triggerText = '',
+  opts: { insertSafetyPause?: boolean } = {},
+): CompiledLearnedAction {
+  const trimmed = (rawAction || '').trim().replace(/\s+/g, ' ');
+  if (!trimmed) {
+    return { ok: false, normalizedAction: '', label: '', steps: [], error: 'L’action ou commande cible est requise.' };
+  }
+  if (trimmed.length > 256) {
+    return { ok: false, normalizedAction: trimmed, label: '', steps: [], error: 'L’action cible ne doit pas dépasser 256 caractères.' };
+  }
+  if (UNSAFE_TEXT_RE.test(trimmed) || UNSAFE_LISP_RE.test(trimmed)) {
+    return { ok: false, normalizedAction: trimmed, label: '', steps: [], error: 'Contenu dangereux, LISP ou chaînage non autorisé.' };
+  }
+
+  // Anti-boucle : empêcher qu'une règle ne s'auto-déclenche
+  const normTrig = fold(triggerText).toLowerCase().trim();
+  const normAct = fold(trimmed).toLowerCase();
+  if (normTrig.length >= 3 && (normAct === normTrig || normAct.includes(normTrig))) {
+    return {
+      ok: false,
+      normalizedAction: trimmed,
+      label: '',
+      steps: [],
+      error: 'Boucle détectée : l’action cible ne doit pas contenir ou répéter son propre déclencheur.',
+    };
+  }
+
+  const catalogHit = NLP_ACTION_CATALOG.find(
+    c => c.id.toLowerCase() === trimmed.toLowerCase()
+      || fold(c.label).toLowerCase() === normAct
+      || fold(c.value).toLowerCase() === normAct,
+  );
+  const resolvedInput = catalogHit ? catalogHit.value : trimmed;
+
+  const explicitCmdMatch = /^(?:acad|cmd)\s*:\s*(.+)$/i.exec(resolvedInput);
+  const candidateCmd = (explicitCmdMatch ? explicitCmdMatch[1] : resolvedInput).trim();
+  const rawHead = candidateCmd.split(/[\s;,(]+/)[0] || '';
+  const headToken = rawHead.replace(/^[_.-]+/, '').toUpperCase();
+
+  // Bloquer toute commande AutoCAD dangereuse même sans préfixe explicite
+  if (BLOCKED_ACAD_COMMANDS.has(headToken)) {
+    return {
+      ok: false,
+      normalizedAction: resolvedInput,
+      label: '',
+      steps: [],
+      error: `Commande AutoCAD bloquée par la politique de sécurité : ${headToken}`,
+    };
+  }
+
+  const looksUpperAcadCmd = /^[_.-]?[A-Z][A-Z0-9_-]{1,31}(?:\s+[A-Za-z0-9_.*+-]{1,32}){0,2}$/.test(candidateCmd);
+  const isKnownAcadCmd = KNOWN_SAFE_ACAD_COMMANDS.has(rawHead.toUpperCase());
+  const isAcadCmd = Boolean(explicitCmdMatch) || catalogHit?.kind === 'acad_command' || looksUpperAcadCmd || isKnownAcadCmd;
+
+  if (isAcadCmd) {
+    if (!candidateCmd) {
+      return { ok: false, normalizedAction: resolvedInput, label: '', steps: [], error: 'Commande AutoCAD vide.' };
+    }
+    if (UNSAFE_CMD_CHARS_RE.test(candidateCmd)) {
+      return {
+        ok: false,
+        normalizedAction: candidateCmd,
+        label: '',
+        steps: [],
+        error: 'Caractères interdits dans la commande AutoCAD (LISP/scripts non autorisés).',
+      };
+    }
+    const steps: NlpStep[] = [
+      { key: 's1', defId: 'doc.active', links: [] },
+      {
+        key: 's2',
+        defId: 'cs.bridgeCommand',
+        params: { 'in:command': candidateCmd },
+        links: [{ from: 's1', fromPort: 'document', toPort: 'document' }],
+      },
+      {
+        key: 's3',
+        defId: 'core.watch',
+        links: [{ from: 's2', fromPort: 'status', toPort: 'value' }],
+      },
+    ];
+    const errs = validateSteps(steps);
+    if (errs.length) {
+      return { ok: false, normalizedAction: candidateCmd, label: '', steps: [], error: errs.join(' · ') };
+    }
+    return {
+      ok: true,
+      actionKind: 'acad_command',
+      normalizedAction: candidateCmd,
+      label: `AutoCAD : ${candidateCmd}`,
+      steps,
+    };
+  }
+
+  const compiled = interpretPrompt(resolvedInput, { insertSafetyPause: opts.insertSafetyPause !== false });
+  if (!compiled.steps.length || compiled.validationErrors.length > 0) {
+    return {
+      ok: false,
+      normalizedAction: resolvedInput,
+      label: '',
+      steps: [],
+      error: compiled.validationErrors[0] || 'Action Studio non reconnue : précisez une phrase NLP ou une commande AutoCAD.',
+    };
+  }
+  return {
+    ok: true,
+    actionKind: catalogHit?.kind === 'studio_action' ? 'studio_action' : 'workflow',
+    normalizedAction: resolvedInput,
+    label: catalogHit?.label || compiled.intentName || resolvedInput,
+    steps: clone(compiled.steps),
+  };
+}
+
+export interface RuleCollisionWarning {
+  severity: 'error' | 'warn';
+  ruleId?: string;
+  pattern?: string;
+  message: string;
+}
+
+export function detectRuleCollisions(
+  trigger: string,
+  rules: readonly LearnedRule[],
+  excludeRuleId?: string,
+): RuleCollisionWarning[] {
+  const norm = fold(trigger).toLowerCase().trim();
+  if (norm.length < 3) return [];
+  const out: RuleCollisionWarning[] = [];
+
+  for (const r of rules) {
+    if (excludeRuleId && r.id === excludeRuleId) continue;
+    const pat = fold(r.pattern).toLowerCase().trim();
+    if (!pat) continue;
+    const disabledNote = r.enabled === false ? ' (désactivée)' : '';
+    if (pat === norm) {
+      out.push({
+        severity: 'warn',
+        ruleId: r.id,
+        pattern: r.pattern,
+        message: `Doublon exact avec « ${r.pattern} »${disabledNote} — remplacera ou masquera cette règle.`,
+      });
+    } else if (norm.includes(pat) || pat.includes(norm)) {
+      out.push({
+        severity: 'warn',
+        ruleId: r.id,
+        pattern: r.pattern,
+        message: `Chevauchement partiel avec « ${r.pattern} »${disabledNote} — le déclencheur le plus spécifique/prioritaire l’emportera.`,
+      });
+    }
+  }
+
+  for (const ex of NLP_EXAMPLES) {
+    const nex = fold(ex).toLowerCase().trim();
+    if (nex === norm || (norm.length >= 6 && nex.includes(norm))) {
+      out.push({
+        severity: 'warn',
+        message: `Recouvre un exemple standard (« ${ex.slice(0, 48)}${ex.length > 48 ? '…' : ''} ») : la règle apprise aura la priorité.`,
+      });
+      break;
+    }
+  }
+  return out;
+}
+
+function selectMatchingLearnedRule(normalizedPrompt: string, learnedRules: readonly LearnedRule[]): LearnedRule | null {
+  const candidates: { rule: LearnedRule; exact: boolean; priority: number; len: number }[] = [];
+  for (const rule of learnedRules) {
+    if (rule.enabled === false) continue;
+    const pat = fold(rule.pattern).toLowerCase().trim();
+    if (pat.length < 3) continue;
+    if (!normalizedPrompt.includes(pat)) continue;
+    if (validateSteps(rule.steps).length > 0) continue;
+    candidates.push({
+      rule,
+      exact: pat === normalizedPrompt,
+      priority: typeof rule.priority === 'number' && Number.isFinite(rule.priority) ? rule.priority : 100,
+      len: pat.length,
+    });
+  }
+  if (!candidates.length) return null;
+  candidates.sort((a, b) => {
+    if (a.exact !== b.exact) return a.exact ? -1 : 1;
+    if (a.priority !== b.priority) return b.priority - a.priority;
+    return b.len - a.len;
+  });
+  return candidates[0].rule;
+}
+
+/* ------------------------------------------------------------------------------------------------------------------ */
 /* Interprétation                                                                                                      */
 /* ------------------------------------------------------------------------------------------------------------------ */
 const canonLayer = (name: string) => LAYER_OPTIONS.find(o => o.toLowerCase() === name.toLowerCase());
@@ -328,11 +602,21 @@ export function interpretPrompt(prompt: string, opts: NlpOptions = {}): NlpPropo
     return { ...shell, engine: 'local_deterministic', intentName: 'Demande vide', confidence: 0, entities: {}, steps: [], workflowName: 'Workflow NLP', summary: 'Saisissez une demande en français ou en anglais.', warnings: ['Aucun texte à interpréter.'], validationErrors: [] };
   }
 
-  for (const rule of opts.learnedRules ?? []) {
-    const pat = fold(rule.pattern).toLowerCase().trim();
-    if (pat.length >= 3 && L.includes(pat) && validateSteps(rule.steps).length === 0) {
-      return { ...shell, engine: 'learned_rule', intentName: `Règle mémorisée : ${rule.name}`, confidence: 0.99, entities: {}, steps: clone(rule.steps), workflowName: rule.name, summary: `Règle « ${rule.pattern} » appliquée (${rule.steps.length} étapes).`, warnings: [], validationErrors: [] };
-    }
+  const matchedRule = selectMatchingLearnedRule(L, opts.learnedRules ?? []);
+  if (matchedRule) {
+    const actionLabel = matchedRule.actionInput ? ` → ${matchedRule.actionInput}` : '';
+    return {
+      ...shell,
+      engine: 'learned_rule',
+      intentName: `Règle mémorisée : ${matchedRule.name}`,
+      confidence: 0.99,
+      entities: {},
+      steps: clone(matchedRule.steps),
+      workflowName: matchedRule.name,
+      summary: `Règle « ${matchedRule.pattern} »${actionLabel} appliquée (${matchedRule.steps.length} étapes).`,
+      warnings: [],
+      validationErrors: [],
+    };
   }
 
   const e = extractEntities(raw);

@@ -97,6 +97,11 @@ export const BRIDGE_ENDPOINTS: BridgeEndpointSpec[] = [
     sampleBody: JSON.stringify({ handles: [], newBlock: 'PT-A2', confirmDestructive: false, simulation: true }, null, 2),
   },
   {
+    id: 'blockRename', method: 'POST', path: '/api/v1/blocks/rename', label: 'Renommer des blocs',
+    desc: 'Renommage natif atomique de définitions de blocs dans BlockTableRecord (unitaire ou par lot).',
+    sampleBody: JSON.stringify({ renames: [{ oldName: 'OLD_BLOC', newName: 'STD_BLOC' }], simulation: true }, null, 2),
+  },
+  {
     id: 'annoFindReplace', method: 'POST', path: '/api/v1/annotations/find-replace', label: 'Rechercher/Remplacer texte',
     desc: 'TEXT, MTEXT et attributs de blocs (protégé par simulation).',
     sampleBody: JSON.stringify({ handles: [], find: 'PT-', replace: 'PT-NEW-', simulation: true }, null, 2),
@@ -150,12 +155,39 @@ export interface LiveCadSession {
   version: string;
   target: string;
   year: number | null;
+  exePath?: string;
+  windowTitle?: string;
   isForeground: boolean;
   lastActivityUtcMs: number;
   authFailed: boolean;
   activeDocument: string | null;
   activeIdentity: string;
   documents: LiveOpenDoc[];
+}
+
+export interface UnbridgedCadProcess {
+  pid: number;
+  name: string;
+  exePath: string;
+  title: string;
+  year: number | null;
+  isLt: boolean;
+  supported: boolean;
+  pluginForThisVersion: boolean;
+  inferredDocument: string | null;
+}
+
+export interface InstalledCadVersion {
+  year: number | null;
+  series: string | null;
+  name: string;
+  exePath: string;
+  exeExists: boolean;
+  supported: boolean;
+  isLt: boolean;
+  pluginForThisVersion: boolean;
+  reason?: string | null;
+  runningInstances: number;
 }
 
 export interface BridgeCallResult {
@@ -547,6 +579,8 @@ async function probeDirectSessionPort(
     version: String(hd.version || ''),
     target,
     year: extractAcadYearFromTarget(target),
+    exePath: typeof hd.exePath === 'string' ? hd.exePath : '',
+    windowTitle: typeof hd.windowTitle === 'string' ? hd.windowTitle : '',
     isForeground: Boolean(hd.isForeground),
     lastActivityUtcMs: Number(hd.lastActivityUtcMs || 0),
     authFailed: false,
@@ -581,23 +615,35 @@ async function probeDirectSessionPort(
         : (activeEntry?.identity || '');
       if (typeof dd.isForeground === 'boolean') session.isForeground = dd.isForeground;
       if (Number(dd.lastActivityUtcMs || 0) > 0) session.lastActivityUtcMs = Number(dd.lastActivityUtcMs);
+      if (typeof dd.exePath === 'string' && dd.exePath && !session.exePath) session.exePath = dd.exePath;
+      if (typeof dd.windowTitle === 'string' && dd.windowTitle && !session.windowTitle) session.windowTitle = dd.windowTitle;
     }
   }
   return { session };
 }
 
+export interface DiscoverLiveSessionsResult {
+  ok: boolean;
+  sessions: LiveCadSession[];
+  conflicts: { port: number; service: string; appId: string }[];
+  unbridgedProcesses: UnbridgedCadProcess[];
+  installedVersions: InstalledCadVersion[];
+}
+
 /**
  * Découvre toutes les sessions AutoCAD actives hébergeant KJLAutomationStudioBridge
- * sur la plage de ports loopback (basePort..basePort+15) en mode direct ou via Flask `/api/bridge/sessions`.
+ * ainsi que les processus AutoCAD ouverts sans bridge via Flask `/api/bridge/sessions`
+ * (ou sonde directe en repli).
  */
 export async function discoverLiveSessions(
   settings: BridgeSettings,
   viaFlask = Boolean(settings.viaFlask),
-  opts: { basePort?: number; ports?: number[]; timeoutMs?: number } = {},
-): Promise<{ ok: boolean; sessions: LiveCadSession[]; conflicts: { port: number; service: string; appId: string }[] }> {
+  opts: { basePort?: number; ports?: number[]; timeoutMs?: number; force?: boolean } = {},
+): Promise<DiscoverLiveSessionsResult> {
   const timeoutMs = opts.timeoutMs ?? 1200;
-  if (viaFlask) {
-    const qs = `expectedAppId=${encodeURIComponent(settings.appId)}&expectedService=${encodeURIComponent(settings.bundleName)}`;
+  const shouldQueryFlask = viaFlask || (!opts.ports?.length && Boolean(settings.authToken) && Number(settings.flaskPort) > 0);
+  if (shouldQueryFlask) {
+    const qs = `expectedAppId=${encodeURIComponent(settings.appId)}&expectedService=${encodeURIComponent(settings.bundleName)}${opts.force ? '&force=1' : ''}`;
     const url = `http://127.0.0.1:${settings.flaskPort}/api/bridge/sessions?${qs}`;
     const ctrl = new AbortController();
     const timer = globalThis.setTimeout(() => ctrl.abort(), Math.max(timeoutMs, 2500));
@@ -613,12 +659,16 @@ export async function discoverLiveSessions(
           ok?: boolean; simulated?: boolean;
           sessions?: LiveCadSession[];
           conflicts?: { port: number; service: string; appId: string }[];
+          unbridgedProcesses?: UnbridgedCadProcess[];
+          installedVersions?: InstalledCadVersion[];
         };
         if (payload.ok && payload.simulated !== true && Array.isArray(payload.sessions)) {
           return {
             ok: true,
             sessions: payload.sessions,
             conflicts: Array.isArray(payload.conflicts) ? payload.conflicts : [],
+            unbridgedProcesses: Array.isArray(payload.unbridgedProcesses) ? payload.unbridgedProcesses : [],
+            installedVersions: Array.isArray(payload.installedVersions) ? payload.installedVersions : [],
           };
         }
       }
@@ -646,7 +696,40 @@ export async function discoverLiveSessions(
     if (b.lastActivityUtcMs !== a.lastActivityUtcMs) return b.lastActivityUtcMs - a.lastActivityUtcMs;
     return a.port - b.port;
   });
-  return { ok: true, sessions, conflicts };
+  return { ok: true, sessions, conflicts, unbridgedProcesses: [], installedVersions: [] };
+}
+
+/** Met au premier plan une fenêtre AutoCAD ouverte qui n'a pas encore chargé le plugin Bridge. */
+export async function focusUnbridgedCadProcess(
+  settings: BridgeSettings,
+  pid: number,
+): Promise<{ ok: boolean; focused?: boolean; error?: string }> {
+  if (!settings.flaskPort || !settings.authToken) {
+    return { ok: false, error: 'Backend Flask ou jeton API indisponible.' };
+  }
+  const ctrl = new AbortController();
+  const timer = globalThis.setTimeout(() => ctrl.abort(), 5000);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${settings.flaskPort}/api/bridge/sessions/focus-pid`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        [DEFAULT_AUTH_HEADER]: settings.authToken,
+      },
+      body: JSON.stringify({ pid }),
+      signal: ctrl.signal,
+      cache: 'no-store',
+    });
+    const data = await resp.json().catch(() => ({})) as { ok?: boolean; focused?: boolean; error?: string };
+    if (!resp.ok || !data.ok) {
+      return { ok: false, error: data.error || `HTTP ${resp.status}` };
+    }
+    return { ok: true, focused: Boolean(data.focused) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
 }
 
 /** Bascule en temps réel vers une session AutoCAD (port) et/ou un document DWG ouvert dans cette session. */
@@ -799,6 +882,11 @@ export function simulateBridgeCall(
     case '/api/v1/annotations/find-replace':
       data = { ok: true, simulated: true, simulation: true, count: 0, elapsedMs };
       break;
+    case '/api/v1/blocks/rename': {
+      const list = Array.isArray(req.renames) ? req.renames : [];
+      data = { ok: true, simulated: true, simulation: true, committed: false, count: list.length, renamed: list, elapsedMs };
+      break;
+    }
     case '/api/v1/transaction/execute':
       data = { ok: true, simulated: true, simulation: true, committed: false, count: Array.isArray(req.handles) ? req.handles.length : 0, status: 'Aperçu hors-ligne', elapsedMs };
       break;

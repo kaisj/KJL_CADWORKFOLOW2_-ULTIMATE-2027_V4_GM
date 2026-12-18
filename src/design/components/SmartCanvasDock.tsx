@@ -1,5 +1,5 @@
 import {
-  Eye, Grid3X3, LayoutGrid, Magnet, Map as MapIcon, Maximize2, Minus, Plus, Sparkles, Spline,
+  Eye, Grid3X3, Hand, LayoutGrid, Magnet, Map as MapIcon, Maximize2, Minus, MousePointer2, Plus, Sparkles, Spline,
 } from 'lucide-react';
 import { workspacePrefs, type CanvasGridStyle, type EdgeStyle } from '../WorkspacePrefs';
 import { useWorkspacePrefs } from '../useDesignSystem';
@@ -7,6 +7,8 @@ import { useWorkspacePrefs } from '../useDesignSystem';
 interface Props {
   zoom: number;
   showCad: boolean;
+  canvasTool?: 'select' | 'pan';
+  onChangeCanvasTool?: (tool: 'select' | 'pan') => void;
   onZoomIn: () => void;
   onZoomOut: () => void;
   onResetZoom: () => void;
@@ -30,7 +32,8 @@ const EDGE_LABEL: Record<EdgeStyle, string> = {
 };
 
 export function SmartCanvasDock({
-  zoom, showCad, onZoomIn, onZoomOut, onResetZoom, onFitView, onAutoLayout, onToggleCad, onOpenNlp,
+  zoom, showCad, canvasTool = 'select', onChangeCanvasTool,
+  onZoomIn, onZoomOut, onResetZoom, onFitView, onAutoLayout, onToggleCad, onOpenNlp,
 }: Props) {
   const prefs = useWorkspacePrefs();
 
@@ -44,6 +47,25 @@ export function SmartCanvasDock({
       onWheel={e => e.stopPropagation()}
       className="kjl-glass-strong hidden sm:flex items-center gap-0.5 px-1.5 py-1 rounded-2xl border border-slate-700/70 absolute top-3 right-3 z-20"
     >
+      {onChangeCanvasTool && (
+        <>
+          <button
+            onClick={() => onChangeCanvasTool('select')}
+            className={btn(canvasTool === 'select')}
+            title="Sélection par fenêtre AutoCAD (G→D Window / D→G Crossing)"
+          >
+            <MousePointer2 size={13} />
+          </button>
+          <button
+            onClick={() => onChangeCanvasTool('pan')}
+            className={btn(canvasTool === 'pan')}
+            title="Déplacer la vue (ou maintenir Espace / bouton milieu)"
+          >
+            <Hand size={13} />
+          </button>
+          <span className="w-px h-4 bg-slate-700/70 mx-1" />
+        </>
+      )}
       <button onClick={onZoomOut} className={btn()} title="Zoom arrière (−)">
         <Minus size={13} />
       </button>

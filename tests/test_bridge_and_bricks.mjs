@@ -597,6 +597,67 @@ try {
     }
   });
 
+  await test('discoverLiveSessions agrège sessions Bridge + AutoCAD sans bridge via Flask', async () => {
+    const flaskMock = await new Promise((resolve, reject) => {
+      const srv = http.createServer((req, res) => {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        if (u.pathname === '/api/bridge/sessions') {
+          assert.equal(req.headers[DEFAULT_AUTH_HEADER.toLowerCase()], 'kjl_flask_secret_456');
+          const body = JSON.stringify({
+            ok: true,
+            simulated: false,
+            sessions: [{
+              port: 5280, pid: 1001, appId: DEFAULT_APP_ID, service: DEFAULT_BUNDLE_NAME,
+              version: '3.0.0', target: 'R25.1 (2026 / net8.0-windows)', year: 2026,
+              isForeground: true, lastActivityUtcMs: 2000, authFailed: false,
+              activeDocument: 'ARCHI.dwg', activeIdentity: 'ID1',
+              documents: [{ name: 'ARCHI.dwg', path: 'C:\\ARCHI.dwg', identity: 'ID1', isReadOnly: false, isActive: true }],
+            }],
+            conflicts: [],
+            unbridgedProcesses: [{
+              pid: 2002, name: 'acad', exePath: 'C:\\Program Files\\Autodesk\\AutoCAD 2024\\acad.exe',
+              title: 'Autodesk AutoCAD 2024 - [MEP.dwg]', year: 2024, isLt: false,
+              supported: true, pluginForThisVersion: false, inferredDocument: 'MEP.dwg',
+            }],
+            installedVersions: [{
+              year: 2024, series: 'R24.3', name: 'AutoCAD 2024',
+              exePath: 'C:\\Program Files\\Autodesk\\AutoCAD 2024\\acad.exe',
+              exeExists: true, supported: true, isLt: false, pluginForThisVersion: false, runningInstances: 1,
+            }],
+          });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+          res.end(body);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      srv.on('error', reject);
+      srv.listen(0, '127.0.0.1', () => resolve({
+        port: srv.address().port,
+        close: () => new Promise(r => srv.close(r)),
+      }));
+    });
+
+    try {
+      const cfg = {
+        ...DEFAULT_BRIDGE_SETTINGS,
+        runMode: 'live',
+        viaFlask: false,
+        flaskPort: flaskMock.port,
+        authToken: 'kjl_flask_secret_456',
+      };
+      const res = await discoverLiveSessions(cfg, false, { timeoutMs: 1200, force: true });
+      assert.equal(res.sessions.length, 1);
+      assert.equal(res.sessions[0].activeDocument, 'ARCHI.dwg');
+      assert.equal(res.unbridgedProcesses.length, 1);
+      assert.equal(res.unbridgedProcesses[0].inferredDocument, 'MEP.dwg');
+      assert.equal(res.installedVersions.length, 1);
+    } finally {
+      await flaskMock.close();
+    }
+  });
+
   console.log(`\nTOUS LES TESTS PASSENT : ${passed}/${passed}`);
 } finally {
   fs.rmSync(outdir, { recursive: true, force: true });

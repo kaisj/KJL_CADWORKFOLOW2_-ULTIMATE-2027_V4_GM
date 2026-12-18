@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle, ArrowRightLeft, Box, CheckCircle2, Code, Crosshair, Download,
-  Eye, EyeOff, File, FileSpreadsheet, Filter, FolderOpen, Layers, Loader2,
-  Lock, Network, Play, Plus, RefreshCw, Save, Shapes, ShieldCheck, Snowflake,
-  Trash2, Unlock, XCircle,
+  AlertTriangle, ArrowRightLeft, Box, Check, CheckCircle2, Code, Crosshair, Download,
+  Eye, EyeOff, File, FileSpreadsheet, Filter, FolderOpen, History, Layers, Loader2,
+  Lock, Network, Pencil, Play, Plus, RefreshCw, RotateCcw, Save, Shapes, ShieldCheck, Snowflake,
+  Sparkles, Trash2, Unlock, X, XCircle,
 } from 'lucide-react';
 import { PRIMARY_DXF_TYPES } from '../cadEntities';
 import { BLOCK_ROWS, CadEnt, LayerRow, NODE_CATALOG } from '../catalog';
@@ -13,6 +13,23 @@ import {
 } from '../bridge/bridgeClient';
 import { dialogService } from '../design/DialogService';
 import { aciToHex } from '../utils/cadColors';
+import type { WEdge, WNode } from '../engine';
+import {
+  ACAD_ILLEGAL_CHARS_LIST, BatchRenameConfig, BlockRenameLogEntry, BlockRenamePreset,
+  CaseMode, DEFAULT_BATCH_RENAME_CONFIG, ExtractMode, NumberingMode,
+  appendRenameHistory, buildBatchRenamePreview, clearRenameHistory, cloneRenameConfig,
+  detectRecurringSegments, isSystemOrAnonymousBlockName, loadRenameHistory, loadRenamePresets,
+  saveCustomRenamePresets, validateNewBlockName,
+} from '../utils/blockRenameEngine';
+import {
+  type QaProfile, buildQaBridgePayload, cloneQaProfile, evaluateLocalQaWithProfile,
+  formatQaMarkdownReport, isQaRuleAutoFixable,
+} from '../utils/qaEngine';
+import {
+  type BatchJobConfig, type BatchOperationMode, type BatchResultRow,
+  DEMO_BATCH_FILES, buildBatchExportSheets, buildBatchProcessPayload,
+  compileWorkflowToBatchSpec, evaluateDemoBatchFile,
+} from '../utils/batchWorkflow';
 import { AciColorField } from './AciColorField';
 
 export type StudioLogKind = 'info' | 'success' | 'error' | 'warn' | 'node';
@@ -735,35 +752,208 @@ export function BlockStudio({
   const isLive = settings.runMode === 'live';
   const [busy, setBusy] = useState(false);
 
+  // Carte de renommages locaux en mode Démo (couvre aussi les blocs inutilisés sans occurrences)
+  const [demoNameMap, setDemoNameMap] = useState<Record<string, string>>({});
+
+  // Filtres et sélection multi-blocs
+  const [searchPat, setSearchPat] = useState('');
+  const [usageFilter, setUsageFilter] = useState<'all' | 'used' | 'unused'>('all');
+  const [kindFilter, setKindFilter] = useState<'all' | 'static' | 'dynamic' | 'xref'>('all');
+  const [selectedBlocks, setSelectedBlocks] = useState<string[]>([]);
+
+  // Renommage unitaire natif
+  const [inlineEditBlock, setInlineEditBlock] = useState<string | null>(null);
+  const [inlineNewName, setInlineNewName] = useState('');
+
+  // Panneau Batch Rename & Configuration chaînée
+  const [showBatch, setShowBatch] = useState(false);
+  const [showHistory, setShowHistory] = useState(false);
+  const [batchCfg, setBatchCfg] = useState<BatchRenameConfig>(() => cloneRenameConfig(DEFAULT_BATCH_RENAME_CONFIG));
+  const [manualOverrides, setManualOverrides] = useState<Record<string, string>>({});
+  const [presets, setPresets] = useState<BlockRenamePreset[]>(() => loadRenamePresets());
+  const [newPresetName, setNewPresetName] = useState('');
+  const [renameHistory, setRenameHistory] = useState<BlockRenameLogEntry[]>(() => loadRenameHistory());
+
   const rows: LiveBlockRow[] = useMemo(() => {
-    const src = isLive && blocks.length > 0 ? blocks : BLOCK_ROWS.map(b => ({
-      name: b.name,
-      count: entities.filter(e => e.block === b.name).length,
-      attrs: b.attrs,
-      dyn: b.dyn,
-      unused: entities.filter(e => e.block === b.name).length === 0,
-    }));
-    // Inclut aussi tout bloc présent sur les entités mais absent du catalogue démo
-    if (!isLive) {
-      const seen = new Set(src.map(r => r.name));
-      entities.forEach(e => {
-        if (e.block && !seen.has(e.block)) {
-          seen.add(e.block);
-          src.push({ name: e.block, count: entities.filter(x => x.block === e.block).length, attrs: e.mark ? 'MARK' : '—', dyn: false, unused: false });
-        }
-      });
-    }
-    return src;
-  }, [isLive, blocks, entities]);
+    if (isLive && blocks.length > 0) return blocks;
+    const base = BLOCK_ROWS.map(b => {
+      const displayName = demoNameMap[b.name] || b.name;
+      const cnt = entities.filter(e => e.block === displayName).length;
+      return {
+        name: displayName,
+        count: cnt,
+        attrs: b.attrs,
+        dyn: b.dyn,
+        unused: cnt === 0,
+      };
+    });
+    const seen = new Set(base.map(r => r.name.toLowerCase()));
+    entities.forEach(e => {
+      if (e.block && !seen.has(e.block.toLowerCase())) {
+        seen.add(e.block.toLowerCase());
+        base.push({
+          name: e.block,
+          count: entities.filter(x => x.block === e.block).length,
+          attrs: e.mark ? 'MARK' : '—',
+          dyn: false,
+          unused: false,
+        });
+      }
+    });
+    return base;
+  }, [isLive, blocks, entities, demoNameMap]);
+
+  const filteredRows = useMemo(() => {
+    const q = searchPat.trim().toLowerCase();
+    return rows.filter(b => {
+      if (q && !b.name.toLowerCase().includes(q)) return false;
+      if (usageFilter === 'used' && b.unused) return false;
+      if (usageFilter === 'unused' && !b.unused) return false;
+      if (kindFilter === 'xref' && !b.isXref) return false;
+      if (kindFilter === 'dynamic' && (!b.dyn || b.isXref)) return false;
+      if (kindFilter === 'static' && (b.dyn || b.isXref)) return false;
+      return true;
+    });
+  }, [rows, searchPat, usageFilter, kindFilter]);
+
+  const rowNamesSet = useMemo(() => new Set(rows.map(r => r.name)), [rows]);
+  const effectiveSelected = useMemo(
+    () => selectedBlocks.filter(n => rowNamesSet.has(n)),
+    [selectedBlocks, rowNamesSet],
+  );
+
+  const recurringSegments = useMemo(() => {
+    const scope = effectiveSelected.length >= 2
+      ? effectiveSelected
+      : filteredRows.filter(r => !isSystemOrAnonymousBlockName(r.name, Boolean(r.isXref)).blocked).map(r => r.name);
+    return detectRecurringSegments(scope);
+  }, [effectiveSelected, filteredRows]);
+
+  const batchTargetNames = useMemo(() => {
+    if (effectiveSelected.length > 0) return effectiveSelected;
+    return filteredRows.map(r => r.name);
+  }, [effectiveSelected, filteredRows]);
+
+  const batchPreview = useMemo(
+    () => buildBatchRenamePreview(rows, batchTargetNames, batchCfg, manualOverrides),
+    [rows, batchTargetNames, batchCfg, manualOverrides],
+  );
 
   const maxCount = Math.max(1, ...rows.map(r => r.count));
-  const nonXrefNames = rows.filter(r => !r.isXref).map(r => r.name);
+  const nonXrefNames = rows.filter(r => !r.isXref && !isSystemOrAnonymousBlockName(r.name).blocked).map(r => r.name);
   const [srcBlock, setSrcBlock] = useState<string>('');
   const [dstBlock, setDstBlock] = useState<string>('');
   const effectiveSrc = srcBlock && nonXrefNames.includes(srcBlock) ? srcBlock : (nonXrefNames[0] || '');
   const effectiveDst = dstBlock && nonXrefNames.includes(dstBlock) ? dstBlock : (nonXrefNames[1] || nonXrefNames[0] || '');
 
   const inserts = useMemo(() => entities.filter(e => e.type === 'INSERT'), [entities]);
+
+  const inlineValidationError = useMemo(() => {
+    if (!inlineEditBlock) return null;
+    const trimmed = inlineNewName.trim();
+    if (!trimmed) return 'Nom vide interdit.';
+    if (trimmed === inlineEditBlock) return 'Identique au nom actuel.';
+    const errs = validateNewBlockName(trimmed);
+    if (errs.length > 0) return errs[0].message;
+    const clash = rows.find(r => r.name.toLowerCase() === trimmed.toLowerCase() && r.name !== inlineEditBlock);
+    if (clash) return `Collision : "${clash.name}" existe déjà.`;
+    return null;
+  }, [inlineEditBlock, inlineNewName, rows]);
+
+  const applyDemoRenames = (pairs: { oldName: string; newName: string }[]) => {
+    const mapOldToNew = new Map(pairs.map(p => [p.oldName, p.newName]));
+    setEntities(es => es.map(e => {
+      if (e.type === 'INSERT' && e.block && mapOldToNew.has(e.block)) {
+        return { ...e, block: mapOldToNew.get(e.block)! };
+      }
+      return e;
+    }));
+    setDemoNameMap(prev => {
+      const next = { ...prev };
+      for (const b of BLOCK_ROWS) {
+        const curName = prev[b.name] || b.name;
+        if (mapOldToNew.has(curName)) {
+          next[b.name] = mapOldToNew.get(curName)!;
+        }
+      }
+      return next;
+    });
+  };
+
+  const commitRenames = async (pairs: { oldName: string; newName: string }[], sourceLabel: string) => {
+    if (!pairs.length) {
+      log('Aucun renommage effectif à exécuter.', 'warn');
+      return;
+    }
+
+    if (isLive && !simulation) {
+      const previewList = pairs.slice(0, 6).map(p => `${p.oldName} → ${p.newName}`).join(', ') + (pairs.length > 6 ? ` (+${pairs.length - 6})` : '');
+      const ok = await dialogService.confirm({
+        title: `Renommer ${pairs.length} bloc(s) dans AutoCAD`,
+        message: 'La définition dans BlockTableRecord sera renommée atomiquement (sans casser les insertions existantes).',
+        detail: previewList,
+        confirmLabel: 'Renommer (Commit)',
+        cancelLabel: 'Annuler',
+        tone: 'warning',
+      });
+      if (!ok) return;
+    }
+
+    if (!isLive) {
+      applyDemoRenames(pairs);
+      setRenameHistory(h => appendRenameHistory(h, {
+        mode: 'demo',
+        total: pairs.length,
+        committed: true,
+        pairs,
+        note: `${sourceLabel} (aperçu local démo)`,
+      }));
+      setSelectedBlocks([]);
+      setManualOverrides({});
+      setInlineEditBlock(null);
+      log(`${pairs.length} bloc(s) renommé(s) en mode Démo`, 'success');
+      return;
+    }
+
+    setBusy(true);
+    const res = await callStudioBridge<{ count?: number; simulation?: boolean; committed?: boolean; renamed?: { oldName: string; newName: string }[] }>(
+      settings,
+      'POST',
+      '/api/v1/blocks/rename',
+      { renames: pairs, simulation },
+    );
+    setBusy(false);
+
+    if (!res.ok) {
+      log(`Renommage AutoCAD refusé : ${res.error}`, 'error');
+      return;
+    }
+
+    if (res.data.simulation) {
+      setRenameHistory(h => appendRenameHistory(h, {
+        mode: 'live-dry-run',
+        total: pairs.length,
+        committed: false,
+        pairs,
+        note: `${sourceLabel} — Dry-Run vérifié sous Transaction Abort()`,
+      }));
+      log(`Dry-run C# validé : ${res.data.count ?? pairs.length} bloc(s) prêts à être renommés (activez Écriture pour commiter).`, 'warn');
+      return;
+    }
+
+    setRenameHistory(h => appendRenameHistory(h, {
+      mode: 'live-commit',
+      total: pairs.length,
+      committed: true,
+      pairs,
+      note: `${sourceLabel} — Commit BlockTableRecord`,
+    }));
+    setSelectedBlocks([]);
+    setManualOverrides({});
+    setInlineEditBlock(null);
+    await onRefreshLiveDwg();
+    log(`${res.data.count ?? pairs.length} bloc(s) renommé(s) dans AutoCAD`, 'success');
+  };
 
   const replaceBlock = async () => {
     if (!effectiveSrc || !effectiveDst || effectiveSrc === effectiveDst) {
@@ -809,11 +999,48 @@ export function BlockStudio({
     log(`${res.data.count ?? handles.length} bloc(s) ${effectiveSrc} remplacé(s) par ${effectiveDst} dans AutoCAD`, 'success');
   };
 
+  const toggleSelectBlock = (name: string) => {
+    setSelectedBlocks(prev => (prev.includes(name) ? prev.filter(n => n !== name) : [...prev, name]));
+  };
+
+  const selectAllFiltered = () => {
+    const editable = filteredRows
+      .filter(r => !isSystemOrAnonymousBlockName(r.name, Boolean(r.isXref)).blocked)
+      .map(r => r.name);
+    setSelectedBlocks(editable);
+    if (editable.length > 0) setShowBatch(true);
+  };
+
+  const handleSavePreset = () => {
+    const nm = newPresetName.trim();
+    if (!nm) { log('Saisissez un nom de preset avant d’enregistrer.', 'warn'); return; }
+    const next: BlockRenamePreset[] = [
+      ...presets.filter(p => p.builtin || p.name.toLowerCase() !== nm.toLowerCase()),
+      {
+        id: 'preset_' + Date.now().toString(36),
+        name: nm,
+        description: 'Preset personnalisé Batch Rename',
+        config: cloneRenameConfig(batchCfg),
+        createdAt: new Date().toISOString(),
+      },
+    ];
+    setPresets(next);
+    saveCustomRenamePresets(next);
+    setNewPresetName('');
+    log(`Preset « ${nm} » enregistré.`, 'success');
+  };
+
+  const handleDeletePreset = (id: string) => {
+    const next = presets.filter(p => p.id !== id || p.builtin);
+    setPresets(next);
+    saveCustomRenamePresets(next);
+  };
+
   return (
     <StudioShell
       icon={Box}
       title="Block Manager"
-      sub={isLive ? 'Définitions réelles AutoCAD (GET /api/v1/blocks, Block.Replace & attributs MARK)' : 'Inventaire local des blocs (mode Démo hors-ligne)'}
+      sub={isLive ? 'Définitions réelles AutoCAD (GET /api/v1/blocks, Renommage natif & Batch Rename, Replace)' : 'Inventaire local des blocs & Batch Rename (mode Démo hors-ligne)'}
       right={
         <>
           <ModeBadges
@@ -825,6 +1052,20 @@ export function BlockStudio({
             syncing={busy}
             onSyncLiveDwg={async () => { setBusy(true); await onRefreshLiveDwg(); setBusy(false); }}
           />
+          <button
+            className={showBatch ? btnPrimary : btnGhost}
+            onClick={() => setShowBatch(v => !v)}
+            title="Ouvrir le moteur de renommage par lot"
+          >
+            <Sparkles size={13} /> Batch Rename {effectiveSelected.length > 0 ? `(${effectiveSelected.length})` : ''}
+          </button>
+          <button
+            className={btnGhost}
+            onClick={() => setShowHistory(v => !v)}
+            title="Journal des renommages effectués"
+          >
+            <History size={13} /> Journal ({renameHistory.length})
+          </button>
           <button className={btnGhost} onClick={() => {
             downloadStudioFile('attributs_blocs.csv', toCsv(inserts.map(e => ({
               Handle: e.handle, Bloc: e.block || '', Calque: e.layer, MARK: e.mark || '',
@@ -841,33 +1082,671 @@ export function BlockStudio({
         </>
       }
     >
-      <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-3">
-        {rows.map(b => (
-          <div key={b.name} className={`rounded-lg border p-3 bg-[#0d1526] ${b.unused ? 'border-rose-500/40' : 'border-slate-800'}`}>
-            <div className="flex items-center gap-2">
-              <div className="w-8 h-8 rounded bg-pink-500/15 text-pink-300 flex items-center justify-center"><Box size={15} /></div>
-              <div className="flex-1 min-w-0">
-                <div className="font-bold text-sm font-mono truncate">{b.name}</div>
-                <div className="text-[10px] text-slate-500">
-                  {b.isXref ? 'XREF' : b.dyn ? 'Bloc dynamique' : 'Bloc statique'} · Attributs : {b.attrs}
-                </div>
+      {/* Barre de filtres & sélection ciblée */}
+      <div className="mb-3 rounded-lg border border-slate-800 bg-[#0d1526] p-2.5 flex flex-wrap items-center gap-2">
+        <div className="relative flex-1 min-w-[180px]">
+          <Filter size={12} className="text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2" />
+          <input
+            className={inpCls + ' pl-7 !py-1.5 text-xs'}
+            value={searchPat}
+            onChange={e => setSearchPat(e.target.value)}
+            placeholder="Filtrer par motif (ex. PT-, OLD_, ARCHI)…"
+          />
+        </div>
+        <select
+          className={inpCls + ' !w-auto !py-1.5 text-xs'}
+          value={usageFilter}
+          onChange={e => setUsageFilter(e.target.value as 'all' | 'used' | 'unused')}
+        >
+          <option value="all">Usage : Tous ({rows.length})</option>
+          <option value="used">En usage</option>
+          <option value="unused">Inutilisés</option>
+        </select>
+        <select
+          className={inpCls + ' !w-auto !py-1.5 text-xs'}
+          value={kindFilter}
+          onChange={e => setKindFilter(e.target.value as 'all' | 'static' | 'dynamic' | 'xref')}
+        >
+          <option value="all">Type : Tous</option>
+          <option value="static">Statiques</option>
+          <option value="dynamic">Dynamiques</option>
+          <option value="xref">XREF</option>
+        </select>
+        <button className={btnGhost + ' !py-1.5'} onClick={selectAllFiltered}>
+          Sélectionner filtrés ({filteredRows.filter(r => !isSystemOrAnonymousBlockName(r.name, Boolean(r.isXref)).blocked).length})
+        </button>
+        {effectiveSelected.length > 0 && (
+          <button className={btnGhost + ' !py-1.5'} onClick={() => setSelectedBlocks([])}>
+            Vider ({effectiveSelected.length})
+          </button>
+        )}
+      </div>
+
+      {/* Panneau Batch Rename & Sécurité CAO */}
+      {showBatch && (
+        <div className="mb-4 rounded-xl border border-cyan-500/35 bg-[#0b1220] p-4 space-y-4">
+          <div className="flex flex-wrap items-center gap-2 border-b border-slate-800 pb-2.5">
+            <Sparkles size={15} className="text-cyan-300 shrink-0" />
+            <div className="flex-1 min-w-[220px]">
+              <div className="text-sm font-bold text-slate-100">
+                Moteur de Renommage par Lot (Batch Rename)
               </div>
-              <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full shrink-0 ${b.unused ? 'bg-rose-500/20 text-rose-300' : 'bg-emerald-500/20 text-emerald-300'}`}>
-                {b.unused ? 'INUTILISÉ' : 'EN USAGE'}
-              </span>
+              <div className="text-[11px] text-slate-400">
+                Ordre déterministe : Extraction ciblée → Préfixe/Suffixe → Remplacements → Normalisation · Lot :{' '}
+                <span className="font-mono text-cyan-300 tabular-nums">{batchTargetNames.length} bloc(s)</span>
+                {effectiveSelected.length === 0 && ' (tous les blocs filtrés)'}
+              </div>
             </div>
-            <div className="mt-3 flex items-end justify-between">
-              <span className="text-[11px] text-slate-500">Occurrences dans le DWG</span>
-              <span className="text-2xl font-black text-slate-100">{b.count}</span>
+            <button
+              className={btnGhost}
+              onClick={() => { setBatchCfg(cloneRenameConfig(DEFAULT_BATCH_RENAME_CONFIG)); setManualOverrides({}); }}
+              title="Réinitialiser toutes les règles"
+            >
+              <RotateCcw size={12} /> Réinitialiser
+            </button>
+            <button className={btnGhost} onClick={() => setShowBatch(false)}><X size={13} /></button>
+          </div>
+
+          {/* Barre de presets réutilisables */}
+          <div className="flex flex-wrap items-center gap-2 text-xs bg-[#08101e] border border-slate-800 rounded-lg p-2.5">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 shrink-0">Presets</span>
+            <div className="flex flex-wrap gap-1.5 flex-1">
+              {presets.map(p => (
+                <div key={p.id} className="inline-flex items-center rounded border border-slate-700/80 bg-slate-900 overflow-hidden">
+                  <button
+                    onClick={() => { setBatchCfg(cloneRenameConfig(p.config)); setManualOverrides({}); log(`Preset appliqué : ${p.name}`, 'info'); }}
+                    className="px-2 py-1 text-[11px] text-slate-200 hover:bg-cyan-500/15 hover:text-cyan-200"
+                    title={p.description}
+                  >
+                    {p.name}
+                  </button>
+                  {!p.builtin && (
+                    <button
+                      onClick={() => handleDeletePreset(p.id)}
+                      className="px-1.5 py-1 text-slate-500 hover:text-rose-300 border-l border-slate-800"
+                      title="Supprimer ce preset"
+                    >
+                      <X size={10} />
+                    </button>
+                  )}
+                </div>
+              ))}
             </div>
-            <div className="mt-2 h-1.5 rounded bg-slate-800">
-              <div className="h-full rounded bg-pink-400" style={{ width: `${Math.round((b.count / maxCount) * 100)}%` }} />
+            <div className="flex items-center gap-1.5">
+              <input
+                className={inpCls + ' !w-40 !py-1 text-[11px]'}
+                value={newPresetName}
+                onChange={e => setNewPresetName(e.target.value)}
+                placeholder="Nom du preset…"
+              />
+              <button className={btnGhost + ' !py-1'} onClick={handleSavePreset}>
+                <Save size={12} /> Sauvegarder
+              </button>
             </div>
           </div>
-        ))}
-        {!rows.length && (
+
+          {/* Chaîne des 4 étapes déterministes */}
+          <div className="grid lg:grid-cols-2 gap-3">
+            {/* Étape 1 : Extraction + Transformation ciblée */}
+            <div className="rounded-lg border border-slate-800 bg-[#0d1526] p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-cyan-200">1. Extraction + Préfixe/Suffixe ciblé</span>
+                <select
+                  className={inpCls + ' !w-auto !py-1 text-[11px]'}
+                  value={batchCfg.extract.mode}
+                  onChange={e => setBatchCfg(c => ({ ...c, extract: { ...c.extract, mode: e.target.value as ExtractMode } }))}
+                >
+                  <option value="none">Désactivé</option>
+                  <option value="pattern">Par motif / texte</option>
+                  <option value="slice">Par position / longueur</option>
+                  <option value="separator">Par séparateur</option>
+                </select>
+              </div>
+              {batchCfg.extract.mode === 'pattern' && (
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="col-span-2">
+                    <label className="text-[10px] text-slate-400 block">Motif à extraire</label>
+                    <input
+                      className={inpCls + ' mt-0.5 !py-1 font-mono text-xs'}
+                      value={batchCfg.extract.pattern}
+                      onChange={e => setBatchCfg(c => ({ ...c, extract: { ...c.extract, pattern: e.target.value } }))}
+                      placeholder="ex. PT-"
+                    />
+                  </div>
+                  <label className="flex items-center gap-1.5 text-[11px] text-slate-300 pt-4 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchCfg.extract.caseSensitive}
+                      onChange={e => setBatchCfg(c => ({ ...c, extract: { ...c.extract, caseSensitive: e.target.checked } }))}
+                      className="accent-cyan-400"
+                    />
+                    Casse exacte
+                  </label>
+                </div>
+              )}
+              {batchCfg.extract.mode === 'slice' && (
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[10px] text-slate-400 block">Index départ (0-basé)</label>
+                    <input
+                      type="number"
+                      className={inpCls + ' mt-0.5 !py-1 font-mono text-xs tabular-nums'}
+                      value={batchCfg.extract.sliceStart}
+                      onChange={e => setBatchCfg(c => ({ ...c, extract: { ...c.extract, sliceStart: Number(e.target.value) || 0 } }))}
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-slate-400 block">Longueur extraite</label>
+                    <input
+                      type="number"
+                      min={1}
+                      className={inpCls + ' mt-0.5 !py-1 font-mono text-xs tabular-nums'}
+                      value={batchCfg.extract.sliceLength}
+                      onChange={e => setBatchCfg(c => ({ ...c, extract: { ...c.extract, sliceLength: Math.max(1, Number(e.target.value) || 1) } }))}
+                    />
+                  </div>
+                </div>
+              )}
+              {batchCfg.extract.mode === 'separator' && (
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label className="text-[10px] text-slate-400 block">Séparateur</label>
+                    <input
+                      className={inpCls + ' mt-0.5 !py-1 font-mono text-xs'}
+                      value={batchCfg.extract.separator}
+                      onChange={e => setBatchCfg(c => ({ ...c, extract: { ...c.extract, separator: e.target.value } }))}
+                      placeholder="ex. - ou _"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-slate-400 block">Index du segment (0, 1, -1…)</label>
+                    <input
+                      type="number"
+                      className={inpCls + ' mt-0.5 !py-1 font-mono text-xs tabular-nums'}
+                      value={batchCfg.extract.segmentIndex}
+                      onChange={e => setBatchCfg(c => ({ ...c, extract: { ...c.extract, segmentIndex: Number(e.target.value) || 0 } }))}
+                    />
+                  </div>
+                </div>
+              )}
+              {batchCfg.extract.mode !== 'none' && (
+                <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-800/80">
+                  <div>
+                    <label className="text-[10px] text-slate-400 block">Préfixe sur portion extraite</label>
+                    <input
+                      className={inpCls + ' mt-0.5 !py-1 font-mono text-xs'}
+                      value={batchCfg.extract.prefix}
+                      onChange={e => setBatchCfg(c => ({ ...c, extract: { ...c.extract, prefix: e.target.value } }))}
+                      placeholder="ex. NEW_"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-slate-400 block">Suffixe sur portion extraite</label>
+                    <input
+                      className={inpCls + ' mt-0.5 !py-1 font-mono text-xs'}
+                      value={batchCfg.extract.suffix}
+                      onChange={e => setBatchCfg(c => ({ ...c, extract: { ...c.extract, suffix: e.target.value } }))}
+                      placeholder="ex. _REV2"
+                    />
+                  </div>
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-2 pt-1 border-t border-slate-800/80">
+                <div>
+                  <label className="text-[10px] text-slate-400 block">2a. Préfixe global</label>
+                  <input
+                    className={inpCls + ' mt-0.5 !py-1 font-mono text-xs'}
+                    value={batchCfg.globalPrefix}
+                    onChange={e => setBatchCfg(c => ({ ...c, globalPrefix: e.target.value }))}
+                    placeholder="ex. KJL_"
+                  />
+                </div>
+                <div>
+                  <label className="text-[10px] text-slate-400 block">2b. Suffixe global</label>
+                  <input
+                    className={inpCls + ' mt-0.5 !py-1 font-mono text-xs'}
+                    value={batchCfg.globalSuffix}
+                    onChange={e => setBatchCfg(c => ({ ...c, globalSuffix: e.target.value }))}
+                    placeholder="ex. _2026"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Étapes 3 & 4 : Remplacement récurrent + Normalisation + Numérotation */}
+            <div className="rounded-lg border border-slate-800 bg-[#0d1526] p-3 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-bold text-cyan-200">3. Remplacement de segments récurrents</span>
+                <button
+                  className={btnGhost + ' !py-0.5 !px-2 text-[11px]'}
+                  onClick={() => setBatchCfg(c => ({
+                    ...c,
+                    replacements: [...c.replacements, { id: 'rep-' + Date.now().toString(36), find: '', replace: '', caseSensitive: false, enabled: true }],
+                  }))}
+                >
+                  <Plus size={11} /> Règle
+                </button>
+              </div>
+              {recurringSegments.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                  <span className="text-slate-500">Segments détectés :</span>
+                  {recurringSegments.map(seg => (
+                    <button
+                      key={seg.segment}
+                      onClick={() => setBatchCfg(c => {
+                        const reps = [...c.replacements];
+                        if (!reps.length) reps.push({ id: 'rep-1', find: seg.segment, replace: '', caseSensitive: false, enabled: true });
+                        else reps[0] = { ...reps[0], find: seg.segment, enabled: true };
+                        return { ...c, replacements: reps };
+                      })}
+                      className="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-cyan-500/20 border border-slate-700 text-cyan-200 font-mono"
+                      title={`Présent dans ${seg.count} bloc(s) — cliquer pour cibler`}
+                    >
+                      {seg.segment} ({seg.count})
+                    </button>
+                  ))}
+                </div>
+              )}
+              <div className="space-y-1.5 max-h-28 overflow-auto">
+                {batchCfg.replacements.map((rep, idx) => (
+                  <div key={rep.id} className="flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={rep.enabled}
+                      onChange={e => setBatchCfg(c => ({
+                        ...c,
+                        replacements: c.replacements.map((r, i) => i === idx ? { ...r, enabled: e.target.checked } : r),
+                      }))}
+                      className="accent-cyan-400 shrink-0"
+                      title="Activer cette règle"
+                    />
+                    <input
+                      className={inpCls + ' !py-1 font-mono text-xs'}
+                      value={rep.find}
+                      onChange={e => setBatchCfg(c => ({
+                        ...c,
+                        replacements: c.replacements.map((r, i) => i === idx ? { ...r, find: e.target.value } : r),
+                      }))}
+                      placeholder="Segment recherché…"
+                    />
+                    <span className="text-slate-500 text-xs">→</span>
+                    <input
+                      className={inpCls + ' !py-1 font-mono text-xs'}
+                      value={rep.replace}
+                      onChange={e => setBatchCfg(c => ({
+                        ...c,
+                        replacements: c.replacements.map((r, i) => i === idx ? { ...r, replace: e.target.value } : r),
+                      }))}
+                      placeholder="Nouveau segment…"
+                    />
+                    <label className="text-[10px] text-slate-400 inline-flex items-center gap-1 shrink-0 cursor-pointer" title="Sensible à la casse">
+                      <input
+                        type="checkbox"
+                        checked={rep.caseSensitive}
+                        onChange={e => setBatchCfg(c => ({
+                          ...c,
+                          replacements: c.replacements.map((r, i) => i === idx ? { ...r, caseSensitive: e.target.checked } : r),
+                        }))}
+                        className="accent-cyan-400"
+                      />
+                      Aa
+                    </label>
+                    {batchCfg.replacements.length > 1 && (
+                      <button
+                        onClick={() => setBatchCfg(c => ({ ...c, replacements: c.replacements.filter((_, i) => i !== idx) }))}
+                        className="p-1 text-slate-500 hover:text-rose-300"
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+
+              {/* Étape 4 : Normalisation & Numérotation */}
+              <div className="pt-2 border-t border-slate-800/80 space-y-2">
+                <div className="text-xs font-bold text-cyan-200">4. Normalisation &amp; Incrémentation</div>
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  <div>
+                    <label className="text-[10px] text-slate-400 block">Casse</label>
+                    <select
+                      className={inpCls + ' mt-0.5 !py-1 text-xs'}
+                      value={batchCfg.normalize.caseMode}
+                      onChange={e => setBatchCfg(c => ({ ...c, normalize: { ...c.normalize, caseMode: e.target.value as CaseMode } }))}
+                    >
+                      <option value="none">Inchangée</option>
+                      <option value="upper">MAJUSCULES</option>
+                      <option value="lower">minuscules</option>
+                      <option value="title">Titre</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-slate-400 block">Remplacer espaces par</label>
+                    <input
+                      className={inpCls + ' mt-0.5 !py-1 font-mono text-xs'}
+                      value={batchCfg.normalize.replaceSpacesWith}
+                      onChange={e => setBatchCfg(c => ({ ...c, normalize: { ...c.normalize, replaceSpacesWith: e.target.value } }))}
+                      placeholder="(laisser vide ou _)"
+                    />
+                  </div>
+                  <div>
+                    <label className="text-[10px] text-slate-400 block">Numérotation auto</label>
+                    <select
+                      className={inpCls + ' mt-0.5 !py-1 text-xs'}
+                      value={batchCfg.numbering.mode}
+                      onChange={e => setBatchCfg(c => ({ ...c, numbering: { ...c.numbering, mode: e.target.value as NumberingMode } }))}
+                    >
+                      <option value="none">Aucune</option>
+                      <option value="onCollision">En cas de collision</option>
+                      <option value="all">Toujours incrémenter</option>
+                    </select>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-3 text-[11px] text-slate-300">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchCfg.normalize.collapseSeparators}
+                      onChange={e => setBatchCfg(c => ({ ...c, normalize: { ...c.normalize, collapseSeparators: e.target.checked } }))}
+                      className="accent-cyan-400"
+                    />
+                    Compacter _ / -
+                  </label>
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={batchCfg.normalize.stripIllegal}
+                      onChange={e => setBatchCfg(c => ({ ...c, normalize: { ...c.normalize, stripIllegal: e.target.checked } }))}
+                      className="accent-cyan-400"
+                    />
+                    Assainir caractères interdits AutoCAD
+                  </label>
+                  {batchCfg.numbering.mode !== 'none' && (
+                    <div className="flex items-center gap-1.5 ml-auto font-mono text-[10.5px]">
+                      <span>Dép:</span>
+                      <input
+                        type="number"
+                        className={inpCls + ' !w-14 !py-0.5 text-center tabular-nums'}
+                        value={batchCfg.numbering.start}
+                        onChange={e => setBatchCfg(c => ({ ...c, numbering: { ...c.numbering, start: Number(e.target.value) || 1 } }))}
+                      />
+                      <span>Pad:</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={6}
+                        className={inpCls + ' !w-12 !py-0.5 text-center tabular-nums'}
+                        value={batchCfg.numbering.pad}
+                        onChange={e => setBatchCfg(c => ({ ...c, numbering: { ...c.numbering, pad: Math.max(1, Number(e.target.value) || 1) } }))}
+                      />
+                      <span>Sép:</span>
+                      <input
+                        className={inpCls + ' !w-10 !py-0.5 text-center'}
+                        value={batchCfg.numbering.separator}
+                        onChange={e => setBatchCfg(c => ({ ...c, numbering: { ...c.numbering, separator: e.target.value } }))}
+                      />
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Live Preview & Sécurité CAO */}
+          <div className="rounded-lg border border-slate-800 overflow-hidden bg-[#08101e]">
+            <div className="px-3 py-2 bg-slate-800/50 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="font-bold text-slate-200 flex items-center gap-2">
+                <span>Aperçu en temps réel (Ancien Nom → Nouveau Nom)</span>
+                <span className="font-mono text-[11px] text-cyan-300 tabular-nums">
+                  {batchPreview.readyCount} prêt(s) · {batchPreview.blockedCount} protégé(s) · {batchPreview.errorCount} erreur(s)
+                </span>
+              </div>
+              <div className="text-[10.5px] text-slate-400 font-mono">
+                Interdits : {ACAD_ILLEGAL_CHARS_LIST.join(' ')}
+              </div>
+            </div>
+
+            {batchPreview.errorCount > 0 && (
+              <div className="px-3 py-2 bg-rose-500/10 border-b border-rose-500/30 text-xs text-rose-200 flex items-center gap-2">
+                <AlertTriangle size={14} className="text-rose-300 shrink-0" />
+                <span>
+                  {batchPreview.collisionCount > 0
+                    ? `${batchPreview.collisionCount} collision(s) détectée(s) — activez « En cas de collision » dans Numérotation ou modifiez les règles.`
+                    : `${batchPreview.errorCount} nom(s) invalide(s) bloquent la validation du lot.`}
+                </span>
+              </div>
+            )}
+
+            <div className="max-h-60 overflow-auto">
+              <table className="w-full text-xs">
+                <thead className="bg-slate-800/70 text-slate-400 sticky top-0">
+                  <tr>
+                    <th className="text-left px-3 py-1.5 font-semibold">Ancien Nom</th>
+                    <th className="text-left px-3 py-1.5 font-semibold">Portion extraite</th>
+                    <th className="text-left px-3 py-1.5 font-semibold">Nouveau Nom (éditable)</th>
+                    <th className="text-left px-3 py-1.5 font-semibold">Contrôle &amp; Sécurité CAO</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {batchPreview.items.map(it => {
+                    const errIssues = it.issues.filter(x => x.severity === 'error');
+                    const warnIssues = it.issues.filter(x => x.severity === 'warn');
+                    return (
+                      <tr key={it.oldName} className={`border-t border-slate-800/60 ${errIssues.length ? 'bg-rose-500/8' : it.willRename ? 'bg-emerald-500/5' : ''}`}>
+                        <td className="px-3 py-1.5 font-mono text-slate-300">{it.oldName}</td>
+                        <td className="px-3 py-1.5 font-mono text-amber-300">{it.extractedMatch ?? '—'}</td>
+                        <td className="px-3 py-1.5 font-mono">
+                          {it.blocked ? (
+                            <span className="text-slate-500">{it.newName}</span>
+                          ) : (
+                            <input
+                              className={`kjl-input !py-0.5 font-mono text-xs ${errIssues.length ? '!border-rose-500/60' : it.willRename ? '!border-emerald-500/50 text-emerald-200' : ''}`}
+                              value={it.newName}
+                              onChange={e => setManualOverrides(ov => ({ ...ov, [it.oldName]: e.target.value }))}
+                            />
+                          )}
+                        </td>
+                        <td className="px-3 py-1.5 text-[11px]">
+                          {errIssues.length > 0 ? (
+                            <span className="text-rose-300 font-semibold">{errIssues.map(x => x.message).join(' · ')}</span>
+                          ) : warnIssues.length > 0 ? (
+                            <span className="text-amber-300">{warnIssues.map(x => x.message).join(' · ')}</span>
+                          ) : it.willRename ? (
+                            <span className="text-emerald-300 font-semibold inline-flex items-center gap-1"><CheckCircle2 size={12} /> Valide</span>
+                          ) : (
+                            <span className="text-slate-500">Inchangé</span>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                  {!batchPreview.items.length && (
+                    <tr><td colSpan={4} className="px-3 py-5 text-center text-slate-500">Aucun bloc sélectionné dans le filtre actuel.</td></tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+
+            <div className="px-3 py-2.5 bg-[#0d1526] border-t border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div className="text-[11px] text-slate-400">
+                {Object.keys(manualOverrides).length > 0 && (
+                  <button className="underline text-cyan-300 mr-3" onClick={() => setManualOverrides({})}>
+                    Réinitialiser éditions manuelles
+                  </button>
+                )}
+                {isLive
+                  ? (simulation ? 'Mode Dry-Run actif : Transaction Abort() vérifiera les définitions sans modifier le DWG.' : 'Mode Écriture actif : renommage atomique BlockTableRecord.Name dans AutoCAD.')
+                  : 'Mode Démo local : aperçu instantané sans AutoCAD.'}
+              </div>
+              <button
+                className={btnPrimary}
+                disabled={busy || !batchPreview.canApply}
+                onClick={() => void commitRenames(
+                  batchPreview.items.filter(x => x.willRename).map(x => ({ oldName: x.oldName, newName: x.newName })),
+                  'Batch Rename',
+                )}
+              >
+                {busy ? <Loader2 size={13} className="animate-spin" /> : <Check size={13} />}
+                Appliquer {batchPreview.readyCount} renommage(s) {isLive && simulation ? '(Dry-Run)' : ''}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Journal traçable des renommages */}
+      {showHistory && (
+        <div className="mb-4 rounded-xl border border-slate-800 bg-[#0b1220] overflow-hidden">
+          <div className="px-3 py-2 bg-slate-800/50 border-b border-slate-800 flex items-center justify-between">
+            <span className="text-xs font-bold text-slate-200 inline-flex items-center gap-1.5">
+              <History size={13} className="text-cyan-300" /> Traçabilité des renommages ({renameHistory.length})
+            </span>
+            <div className="flex items-center gap-2">
+              {renameHistory.length > 0 && (
+                <>
+                  <button
+                    className={btnGhost + ' !py-0.5 !px-2 text-[11px]'}
+                    onClick={() => {
+                      downloadStudioFile('journal_renommage_blocs.csv', toCsv(renameHistory.flatMap(entry => entry.pairs.map(p => ({
+                        Date: entry.timestamp,
+                        Mode: entry.mode,
+                        Commite: entry.committed ? 'Oui' : 'Non',
+                        AncienNom: p.oldName,
+                        NouveauNom: p.newName,
+                        Note: entry.note,
+                      })))), 'text/csv');
+                    }}
+                  >
+                    <Download size={11} /> Export CSV
+                  </button>
+                  <button
+                    className={btnGhost + ' !py-0.5 !px-2 text-[11px] text-rose-300'}
+                    onClick={() => setRenameHistory(clearRenameHistory())}
+                  >
+                    <Trash2 size={11} /> Effacer
+                  </button>
+                </>
+              )}
+              <button className={btnGhost + ' !py-0.5'} onClick={() => setShowHistory(false)}><X size={12} /></button>
+            </div>
+          </div>
+          <div className="max-h-48 overflow-auto divide-y divide-slate-800/70">
+            {renameHistory.map(entry => (
+              <div key={entry.id} className="px-3 py-2 text-xs space-y-1">
+                <div className="flex items-center gap-2 text-[11px]">
+                  <span className="font-mono text-slate-400 tabular-nums">{new Date(entry.timestamp).toLocaleString('fr-FR')}</span>
+                  <span className={`font-semibold ${entry.mode === 'live-commit' ? 'text-emerald-300' : entry.mode === 'live-dry-run' ? 'text-amber-300' : 'text-cyan-300'}`}>
+                    {entry.mode === 'live-commit' ? 'LIVE COMMIT' : entry.mode === 'live-dry-run' ? 'DRY-RUN' : 'DÉMO'}
+                  </span>
+                  <span className="text-slate-300 font-semibold">{entry.total} bloc(s)</span>
+                  <span className="text-slate-500 truncate flex-1">{entry.note}</span>
+                </div>
+                <div className="flex flex-wrap gap-1.5 font-mono text-[10.5px]">
+                  {entry.pairs.slice(0, 8).map(p => (
+                    <span key={`${p.oldName}-${p.newName}`} className="px-1.5 py-0.5 rounded bg-[#08101e] border border-slate-800 text-slate-300">
+                      {p.oldName} → <span className="text-emerald-300">{p.newName}</span>
+                    </span>
+                  ))}
+                  {entry.pairs.length > 8 && <span className="text-slate-500">+{entry.pairs.length - 8} autres</span>}
+                </div>
+              </div>
+            ))}
+            {!renameHistory.length && (
+              <div className="px-3 py-5 text-center text-xs text-slate-500">Aucun renommage enregistré dans cette session.</div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Grille des définitions de blocs avec sélection & renommage unitaire natif */}
+      <div className="grid sm:grid-cols-2 xl:grid-cols-3 gap-3">
+        {filteredRows.map(b => {
+          const sys = isSystemOrAnonymousBlockName(b.name, Boolean(b.isXref));
+          const isChecked = effectiveSelected.includes(b.name);
+          const isInline = inlineEditBlock === b.name;
+          return (
+            <div key={b.name} className={`rounded-lg border p-3 bg-[#0d1526] transition-colors ${isChecked ? 'border-cyan-400/70 bg-cyan-500/5' : b.unused ? 'border-rose-500/40' : 'border-slate-800'}`}>
+              <div className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  disabled={sys.blocked}
+                  checked={isChecked}
+                  onChange={() => toggleSelectBlock(b.name)}
+                  className="accent-cyan-400 w-3.5 h-3.5 shrink-0 cursor-pointer disabled:opacity-30"
+                  title={sys.blocked ? (sys.reason || 'Protégé') : 'Sélectionner pour Batch Rename'}
+                />
+                <div className="w-8 h-8 rounded bg-pink-500/15 text-pink-300 flex items-center justify-center shrink-0"><Box size={15} /></div>
+                <div className="flex-1 min-w-0">
+                  <div className="font-bold text-sm font-mono truncate">{b.name}</div>
+                  <div className="text-[10px] text-slate-500">
+                    {b.isXref ? 'XREF' : b.dyn ? 'Bloc dynamique' : 'Bloc statique'} · Attributs : {b.attrs}
+                  </div>
+                </div>
+                {!sys.blocked && !isInline && (
+                  <button
+                    onClick={() => { setInlineEditBlock(b.name); setInlineNewName(b.name); }}
+                    className="p-1.5 rounded hover:bg-slate-800 text-slate-400 hover:text-cyan-300 shrink-0"
+                    title="Renommage unitaire natif"
+                  >
+                    <Pencil size={13} />
+                  </button>
+                )}
+                <span className={`text-[10px] font-bold shrink-0 ${b.unused ? 'text-rose-300' : 'text-emerald-300'}`}>
+                  {b.unused ? 'INUTILISÉ' : 'EN USAGE'}
+                </span>
+              </div>
+
+              {isInline && (
+                <div className="mt-2.5 pt-2 border-t border-slate-800 space-y-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      autoFocus
+                      className={inpCls + ' !py-1 font-mono text-xs flex-1'}
+                      value={inlineNewName}
+                      onChange={e => setInlineNewName(e.target.value)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' && !inlineValidationError) {
+                          void commitRenames([{ oldName: b.name, newName: inlineNewName.trim() }], 'Renommage unitaire');
+                        } else if (e.key === 'Escape') {
+                          setInlineEditBlock(null);
+                        }
+                      }}
+                    />
+                    <button
+                      disabled={busy || Boolean(inlineValidationError)}
+                      onClick={() => void commitRenames([{ oldName: b.name, newName: inlineNewName.trim() }], 'Renommage unitaire')}
+                      className="p-1.5 rounded bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/30 disabled:opacity-40"
+                      title="Valider le renommage natif"
+                    >
+                      <Check size={13} />
+                    </button>
+                    <button
+                      onClick={() => setInlineEditBlock(null)}
+                      className="p-1.5 rounded hover:bg-slate-800 text-slate-400"
+                      title="Annuler"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                  {inlineValidationError && (
+                    <div className="text-[10.5px] text-rose-300">{inlineValidationError}</div>
+                  )}
+                </div>
+              )}
+
+              <div className="mt-3 flex items-end justify-between">
+                <span className="text-[11px] text-slate-500">Occurrences dans le DWG</span>
+                <span className="text-2xl font-black text-slate-100 tabular-nums">{b.count}</span>
+              </div>
+              <div className="mt-2 h-1.5 rounded bg-slate-800">
+                <div className="h-full rounded bg-pink-400" style={{ width: `${Math.round((b.count / maxCount) * 100)}%` }} />
+              </div>
+            </div>
+          );
+        })}
+        {!filteredRows.length && (
           <div className="col-span-full text-center text-xs text-slate-500 py-8 border border-dashed border-slate-800 rounded-lg">
-            Aucune définition de bloc trouvée — cliquez sur Sync DWG si un dessin vient d’être ouvert dans AutoCAD.
+            Aucune définition de bloc ne correspond aux critères — ajustez le filtre ou cliquez sur Sync DWG.
           </div>
         )}
       </div>
@@ -875,7 +1754,7 @@ export function BlockStudio({
       {nonXrefNames.length >= 2 && (
         <div className="mt-4 rounded-lg border border-slate-800 bg-[#0d1526] p-3 flex flex-wrap items-end gap-3">
           <div>
-            <div className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold">Bloc source à remplacer</div>
+            <div className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold">Bloc source à remplacer (INSERT)</div>
             <select className={inpCls + ' mt-1 min-w-[160px]'} value={effectiveSrc} onChange={e => setSrcBlock(e.target.value)}>
               {nonXrefNames.map(n => <option key={n} value={n}>{n}</option>)}
             </select>
@@ -910,9 +1789,9 @@ export function BlockStudio({
                   <td className="px-3 py-1.5 font-mono">{e.block || '—'}</td>
                   <td className="px-3 py-1.5">{e.layer}</td>
                   <td className="px-3 py-1.5">{e.mark || '—'}</td>
-                  <td className="px-3 py-1.5 font-mono">{Math.round(e.x)}</td>
-                  <td className="px-3 py-1.5 font-mono">{Math.round(e.y)}</td>
-                  <td className="px-3 py-1.5 font-mono">{e.rot}°</td>
+                  <td className="px-3 py-1.5 font-mono tabular-nums">{Math.round(e.x)}</td>
+                  <td className="px-3 py-1.5 font-mono tabular-nums">{Math.round(e.y)}</td>
+                  <td className="px-3 py-1.5 font-mono tabular-nums">{e.rot}°</td>
                 </tr>
               ))}
               {!inserts.length && <tr><td colSpan={7} className="px-3 py-5 text-center text-slate-500">Aucune insertion de bloc dans les entités synchronisées.</td></tr>}
@@ -1329,6 +2208,11 @@ export function QaStudio({
   entities,
   setEntities,
   layers,
+  qaProfiles,
+  activeQaProfileId,
+  onSelectQaProfile,
+  onSaveCustomQaProfile,
+  onDeleteCustomQaProfile,
   settings,
   connected,
   simulation,
@@ -1340,6 +2224,11 @@ export function QaStudio({
   entities: CadEnt[];
   setEntities: React.Dispatch<React.SetStateAction<CadEnt[]>>;
   layers: LayerRow[];
+  qaProfiles: QaProfile[];
+  activeQaProfileId: string;
+  onSelectQaProfile: (id: string) => void;
+  onSaveCustomQaProfile: (profile: QaProfile) => void;
+  onDeleteCustomQaProfile: (id: string) => void;
   settings: BridgeSettings;
   connected: boolean;
   simulation: boolean;
@@ -1349,46 +2238,64 @@ export function QaStudio({
   log: (m: string, k?: StudioLogKind) => void;
 }) {
   const isLive = settings.runMode === 'live';
+  const activeProfile = useMemo(
+    () => qaProfiles.find(p => p.id === activeQaProfileId) || qaProfiles[0],
+    [qaProfiles, activeQaProfileId],
+  );
+  const [draft, setDraft] = useState<QaProfile>(() => cloneQaProfile(activeProfile));
+  useEffect(() => {
+    setDraft(cloneQaProfile(activeProfile));
+  }, [activeProfile]);
+
   const [ran, setRan] = useState(false);
   const [busy, setBusy] = useState(false);
   const [fixed, setFixed] = useState<Set<string>>(new Set());
-  const [checkDuplicates, setCheckDuplicates] = useState(true);
-  const [checkMissingMark, setCheckMissingMark] = useState(true);
-  const [checkOpenPolylines, setCheckOpenPolylines] = useState(false);
-  const [fallbackLayer, setFallbackLayer] = useState('STRUCTURE');
+  const [severityFilter, setSeverityFilter] = useState<'all' | 'Critique' | 'Majeure' | 'Mineure'>('all');
   const [liveIssues, setLiveIssues] = useState<QaIssueRow[] | null>(null);
   const [liveScore, setLiveScore] = useState<number | null>(null);
+  const [newProfileName, setNewProfileName] = useState('');
+  const [showSaveAs, setShowSaveAs] = useState(false);
 
-  const localIssues = useMemo(() => computeLocalQaIssues(entities, { checkDuplicates }), [entities, checkDuplicates]);
-  const issues = isLive && liveIssues !== null ? liveIssues : localIssues;
-  const score = isLive && liveScore !== null ? liveScore : Math.max(0, 100 - issues.filter(i => !fixed.has(i.handle + i.rule)).length * 9);
+  const localSummary = useMemo(() => evaluateLocalQaWithProfile(entities, draft, fixed), [entities, draft, fixed]);
+  const allIssues: QaIssueRow[] = isLive && liveIssues !== null ? liveIssues : localSummary.issues;
+  const visibleIssues = useMemo(
+    () => (severityFilter === 'all' ? allIssues : allIssues.filter(i => i.severity === severityFilter)),
+    [allIssues, severityFilter],
+  );
+  const score = isLive && liveScore !== null ? liveScore : localSummary.score;
 
-  const sevColor = (s: string) => s === 'Critique' ? 'bg-rose-500/20 text-rose-300' : s === 'Majeure' ? 'bg-amber-500/20 text-amber-300' : 'bg-sky-500/20 text-sky-300';
-  const canFix = (rule: string) => rule === 'QA-01' || rule === 'QA-02';
+  const sevColor = (s: string) => s === 'Critique' ? 'text-rose-300' : s === 'Majeure' ? 'text-amber-300' : 'text-sky-300';
+  const canFix = isQaRuleAutoFixable;
+
+  const saveProfileChanges = (asNew: boolean) => {
+    const cleanName = (asNew ? newProfileName : draft.name).trim();
+    if (!cleanName) {
+      log('Indiquez un nom de profil QA/QC valide.', 'warn');
+      return;
+    }
+    const nextProfile: QaProfile = {
+      ...cloneQaProfile(draft),
+      id: asNew || draft.builtin ? 'qa-custom-' + Date.now().toString(36) : draft.id,
+      name: cleanName,
+      builtin: false,
+      createdAt: new Date().toISOString(),
+    };
+    onSaveCustomQaProfile(nextProfile);
+    setShowSaveAs(false);
+    setNewProfileName('');
+    log(`Profil QA/QC enregistré : « ${nextProfile.name} »`, 'success');
+  };
 
   const runAudit = async () => {
     setRan(true);
     if (!isLive) {
-      log(`QA/QC local (Démo) : ${localIssues.length} anomalie(s) — score ${score}/100`, localIssues.length ? 'warn' : 'success');
+      log(`QA/QC [${draft.name}] (Démo) : ${localSummary.totalIssues} anomalie(s) — score ${localSummary.score}/100`, localSummary.totalIssues ? 'warn' : 'success');
       return;
     }
     setBusy(true);
     const res = await callStudioBridge<{ score?: number; issues?: { rule?: string; handle?: string; severity?: string; msg?: string }[] }>(
       settings, 'POST', '/api/v1/qa/audit',
-      {
-        checkDefpoints: true,
-        checkLayer0: true,
-        checkZeroLength: true,
-        checkEmptyText: true,
-        checkMissingMark,
-        checkOpenPolylines,
-        checkDuplicates,
-        minTextHeight: 15,
-        tolerance: 0.01,
-        autoFix: false,
-        simulation: true,
-        fallbackLayer,
-      },
+      buildQaBridgePayload(draft, { autoFix: false, simulation: true }),
     );
     setBusy(false);
     if (!res.ok) {
@@ -1400,13 +2307,13 @@ export function QaStudio({
       handle: String(x.handle || '—'),
       msg: String(x.msg || ''),
       severity: String(x.severity || 'Majeure'),
-      expected: x.rule === 'QA-01' || x.rule === 'QA-02' ? fallbackLayer : 'Conforme',
+      expected: x.rule === 'QA-01' || x.rule === 'QA-02' ? draft.fallbackLayer : 'Conforme',
       actual: x.rule === 'QA-01' ? 'DEFPOINTS' : x.rule === 'QA-02' ? '0' : 'Non conforme',
-      fix: canFix(String(x.rule || '')) ? `Déplacer vers ${fallbackLayer}` : 'Manuel / OVERKILL',
+      fix: canFix(String(x.rule || '')) ? `Déplacer vers ${draft.fallbackLayer}` : 'Manuel / OVERKILL',
     }));
     setLiveIssues(mapped);
     setLiveScore(Number(res.data.score ?? Math.max(0, 100 - mapped.length * 9)));
-    log(`QA/QC AutoCAD réel : ${mapped.length} anomalie(s) — score ${res.data.score ?? '—'}/100 (${res.elapsedMs} ms)`, mapped.length ? 'warn' : 'success');
+    log(`QA/QC AutoCAD réel [${draft.name}] : ${mapped.length} anomalie(s) — score ${res.data.score ?? '—'}/100 (${res.elapsedMs} ms)`, mapped.length ? 'warn' : 'success');
   };
 
   const fixAutoCad = async () => {
@@ -1414,7 +2321,7 @@ export function QaStudio({
     if (!simulation) {
       const ok = await dialogService.confirm({
         title: 'Correction automatique QA/QC dans AutoCAD',
-        message: `Déplacer automatiquement les entités QA-01 (DEFPOINTS) et QA-02 (calque 0) vers "${fallbackLayer}" dans le DWG actif ?`,
+        message: `Déplacer automatiquement les entités QA-01 (DEFPOINTS) et QA-02 (calque 0) vers "${draft.fallbackLayer}" dans le DWG actif ?`,
         confirmLabel: 'Corriger dans AutoCAD',
         cancelLabel: 'Annuler',
         tone: 'danger',
@@ -1424,20 +2331,7 @@ export function QaStudio({
     setBusy(true);
     const res = await callStudioBridge<{ fixedCount?: number; simulation?: boolean; score?: number }>(
       settings, 'POST', '/api/v1/qa/audit',
-      {
-        checkDefpoints: true,
-        checkLayer0: true,
-        checkZeroLength: true,
-        checkEmptyText: true,
-        checkMissingMark,
-        checkOpenPolylines,
-        checkDuplicates,
-        minTextHeight: 15,
-        tolerance: 0.01,
-        autoFix: true,
-        simulation,
-        fallbackLayer,
-      },
+      buildQaBridgePayload(draft, { autoFix: true, simulation }),
     );
     setBusy(false);
     if (!res.ok) {
@@ -1453,11 +2347,40 @@ export function QaStudio({
     await runAudit();
   };
 
+  const exportCsv = () => {
+    downloadStudioFile(
+      'rapport_qa_qc.csv',
+      toCsv(allIssues.map(i => ({
+        Profil: draft.name,
+        Règle: i.rule,
+        Handle: i.handle,
+        Sévérité: i.severity,
+        Description: i.msg,
+        Attendu: i.expected,
+        Réel: i.actual,
+        Correction: i.fix,
+      }))),
+      'text/csv;charset=utf-8',
+    );
+    log('Rapport QA/QC exporté en CSV', 'success');
+  };
+
+  const exportMarkdown = () => {
+    const md = formatQaMarkdownReport(isLive ? 'DWG AutoCAD actif' : 'DWG Démo', {
+      ...localSummary,
+      score,
+      totalIssues: allIssues.length,
+      issues: allIssues as typeof localSummary.issues,
+    });
+    downloadStudioFile('RAPPORT_QA_QC.md', md, 'text/markdown;charset=utf-8');
+    log('Rapport QA/QC exporté en Markdown', 'success');
+  };
+
   return (
     <StudioShell
       icon={ShieldCheck}
-      title="QA/QC Studio"
-      sub={isLive ? 'Contrôle et correction atomique réels dans AutoCAD (POST /api/v1/qa/audit)' : 'Contrôle local sur maquette (mode Démo hors-ligne)'}
+      title="QA/QC Studio — Profils & Règles configurables"
+      sub={isLive ? 'Contrôle et correction atomique réels dans AutoCAD (POST /api/v1/qa/audit)' : 'Contrôle local sur maquette avec profils personnalisables'}
       right={
         <>
           <ModeBadges
@@ -1469,13 +2392,13 @@ export function QaStudio({
             syncing={busy}
             onSyncLiveDwg={async () => { setBusy(true); await onRefreshLiveDwg(); setBusy(false); }}
           />
-          <div className="flex items-center gap-2 text-xs">
-            <span className="text-slate-500">Score conformité</span>
-            <span className={`text-lg font-black ${score >= 80 ? 'text-emerald-300' : score >= 55 ? 'text-amber-300' : 'text-rose-300'}`}>{score}/100</span>
+          <div className="flex items-center gap-2 text-xs tabular-nums">
+            <span className="text-slate-500">Conformité</span>
+            <span className={`text-lg font-black font-mono ${score >= 80 ? 'text-emerald-300' : score >= 55 ? 'text-amber-300' : 'text-rose-300'}`}>{score}/100</span>
           </div>
           {isLive && (
             <button className={btnGhost} disabled={busy} onClick={() => void fixAutoCad()}>
-              <ShieldCheck size={13} /> Corriger QA-01/02 (AutoCAD)
+              <ShieldCheck size={13} /> Corriger QA-01/02
             </button>
           )}
           <button className={btnPrimary} disabled={busy} onClick={() => void runAudit()}>
@@ -1484,24 +2407,131 @@ export function QaStudio({
         </>
       }
     >
-      <div className="flex flex-wrap items-center gap-3 mb-3 px-3 py-2 rounded-lg border border-slate-800 bg-[#0d1526] text-xs">
-        <label className="inline-flex items-center gap-1.5 text-slate-300">
-          <input type="checkbox" checked={checkDuplicates} onChange={e => setCheckDuplicates(e.target.checked)} className="accent-cyan-400" />
-          Doublons (CL-01)
-        </label>
-        <label className="inline-flex items-center gap-1.5 text-slate-300">
-          <input type="checkbox" checked={checkMissingMark} onChange={e => setCheckMissingMark(e.target.checked)} className="accent-cyan-400" />
-          MARK manquant (QA-05)
-        </label>
-        <label className="inline-flex items-center gap-1.5 text-slate-300">
-          <input type="checkbox" checked={checkOpenPolylines} onChange={e => setCheckOpenPolylines(e.target.checked)} className="accent-cyan-400" />
-          Polylignes ouvertes (QA-08)
-        </label>
-        <div className="ml-auto flex items-center gap-1.5">
-          <span className="text-slate-500">Calque repli :</span>
-          <select className="bg-[#08101e] border border-slate-700 rounded px-2 py-1 text-xs text-slate-200" value={fallbackLayer} onChange={e => setFallbackLayer(e.target.value)}>
-            {layers.map(l => <option key={l.name} value={l.name}>{l.name}</option>)}
+      {/* Barre de profil QA/QC */}
+      <div className="rounded-lg border border-slate-800 bg-[#0d1526] p-3 mb-3 space-y-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-bold text-slate-300">Profil QA/QC :</span>
+          <select
+            className={inpCls + ' !w-auto min-w-[220px] text-xs font-semibold'}
+            value={activeProfile.id}
+            onChange={e => { onSelectQaProfile(e.target.value); setLiveIssues(null); setLiveScore(null); }}
+          >
+            {qaProfiles.map(p => (
+              <option key={p.id} value={p.id}>{p.name}{p.builtin ? ' (intégré)' : ' (perso)'}</option>
+            ))}
           </select>
+          {!draft.builtin && (
+            <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={() => saveProfileChanges(false)}>
+              <Save size={12} /> Mettre à jour
+            </button>
+          )}
+          <button
+            className={btnGhost + ' !py-1 !px-2 text-[11px]'}
+            onClick={() => { setNewProfileName(`${draft.name} (copie)`); setShowSaveAs(v => !v); }}
+          >
+            <Plus size={12} /> Enregistrer sous…
+          </button>
+          {!draft.builtin && (
+            <button
+              className={btnGhost + ' !py-1 !px-2 text-[11px] text-rose-300 hover:!border-rose-500/40'}
+              onClick={() => { onDeleteCustomQaProfile(draft.id); log(`Profil supprimé : ${draft.name}`, 'info'); }}
+            >
+              <Trash2 size={12} /> Supprimer
+            </button>
+          )}
+          <div className="ml-auto flex items-center gap-1.5">
+            <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={exportCsv}>
+              <Download size={12} /> CSV
+            </button>
+            <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={exportMarkdown}>
+              <Download size={12} /> Rapport MD
+            </button>
+          </div>
+        </div>
+
+        {showSaveAs && (
+          <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-800/80">
+            <input
+              className={inpCls + ' !py-1 text-xs max-w-xs'}
+              value={newProfileName}
+              onChange={e => setNewProfileName(e.target.value)}
+              placeholder="Nom du nouveau profil QA/QC…"
+            />
+            <button className={btnPrimary + ' !py-1 text-xs'} onClick={() => saveProfileChanges(true)}>
+              <Check size={12} /> Valider le profil
+            </button>
+            <button className={btnGhost + ' !py-1 text-xs'} onClick={() => setShowSaveAs(false)}>Annuler</button>
+          </div>
+        )}
+
+        <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-2 border-t border-slate-800/80 text-xs">
+          {([
+            ['checkDefpoints', 'QA-01 · DEFPOINTS interdit'],
+            ['checkLayer0', 'QA-02 · Polylignes sur calque 0'],
+            ['checkEmptyText', 'QA-03 · Textes vides'],
+            ['checkZeroLength', 'QA-04 · Lignes longueur nulle'],
+            ['checkMissingMark', 'QA-05 · Attribut MARK manquant'],
+            ['checkOutOfBounds', 'QA-06 · Entités hors limites'],
+            ['checkTextHeight', 'QA-07 · Hauteur texte minimum'],
+            ['checkOpenPolylines', 'QA-08 · Polylignes ouvertes'],
+            ['checkDuplicates', 'CL-01 · Doublons géométriques'],
+          ] as [keyof QaProfile['rules'], string][]).map(([key, label]) => (
+            <label key={key} className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={draft.rules[key]}
+                onChange={e => setDraft(d => ({ ...d, rules: { ...d.rules, [key]: e.target.checked } }))}
+                className="accent-cyan-400"
+              />
+              <span className="truncate">{label}</span>
+            </label>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-4 pt-2 border-t border-slate-800/80 text-xs">
+          <label className="inline-flex items-center gap-1.5 text-slate-400">
+            <span>Calque repli :</span>
+            <select
+              className="bg-[#08101e] border border-slate-700 rounded px-2 py-1 text-xs text-slate-200"
+              value={draft.fallbackLayer}
+              onChange={e => setDraft(d => ({ ...d, fallbackLayer: e.target.value }))}
+            >
+              {layers.map(l => <option key={l.name} value={l.name}>{l.name}</option>)}
+            </select>
+          </label>
+          <label className="inline-flex items-center gap-1.5 text-slate-400">
+            <span>H. texte min (mm) :</span>
+            <input
+              type="number"
+              min={0}
+              step={1}
+              className="bg-[#08101e] border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 font-mono w-20 tabular-nums"
+              value={draft.minTextHeight}
+              onChange={e => setDraft(d => ({ ...d, minTextHeight: Math.max(0, Number(e.target.value) || 0) }))}
+            />
+          </label>
+          <label className="inline-flex items-center gap-1.5 text-slate-400">
+            <span>Tolérance OVERKILL :</span>
+            <input
+              type="number"
+              min={0.0001}
+              step={0.005}
+              className="bg-[#08101e] border border-slate-700 rounded px-2 py-1 text-xs text-slate-200 font-mono w-24 tabular-nums"
+              value={draft.tolerance}
+              onChange={e => setDraft(d => ({ ...d, tolerance: Math.max(0.0001, Number(e.target.value) || 0.01) }))}
+            />
+          </label>
+          <div className="ml-auto flex items-center gap-1 p-0.5 rounded-lg bg-[#08101e] border border-slate-800">
+            {(['all', 'Critique', 'Majeure', 'Mineure'] as const).map(sev => (
+              <button
+                key={sev}
+                onClick={() => setSeverityFilter(sev)}
+                className={`px-2 py-0.5 rounded text-[11px] font-semibold transition-colors ${severityFilter === sev ? 'bg-slate-800 text-slate-100' : 'text-slate-500 hover:text-slate-300'}`}
+              >
+                {sev === 'all' ? `Toutes (${allIssues.length})` : sev}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -1511,7 +2541,7 @@ export function QaStudio({
             <tr>{['Règle', 'Handle', 'Description', 'Sévérité', 'Attendu', 'Réel', 'Correction suggérée', ''].map(h => <th key={h} className="text-left px-3 py-2 font-semibold">{h}</th>)}</tr>
           </thead>
           <tbody>
-            {(ran ? issues : issues.slice(0, 5)).map((i, ix) => {
+            {(ran ? visibleIssues : visibleIssues.slice(0, 6)).map((i, ix) => {
               const key = i.handle + i.rule;
               const isFixed = fixed.has(key);
               return (
@@ -1519,9 +2549,9 @@ export function QaStudio({
                   <td className="px-3 py-2 font-mono text-rose-300">{i.rule}</td>
                   <td className="px-3 py-2 font-mono text-cyan-300 cursor-pointer hover:underline" onClick={() => i.handle !== '—' && onHighlightHandles([i.handle], `Entité ${i.handle} localisée`)}>{i.handle}</td>
                   <td className="px-3 py-2 text-slate-200">{i.msg}</td>
-                  <td className="px-3 py-2"><span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${sevColor(i.severity)}`}>{i.severity}</span></td>
+                  <td className={`px-3 py-2 font-semibold ${sevColor(i.severity)}`}>{i.severity}</td>
                   <td className="px-3 py-2 text-slate-400">{i.expected}</td>
-                  <td className="px-3 py-2 font-mono text-amber-200">{i.actual}</td>
+                  <td className="px-3 py-2 font-mono text-amber-200 tabular-nums">{i.actual}</td>
                   <td className="px-3 py-2 text-slate-400">{i.fix}</td>
                   <td className="px-3 py-2">
                     {isLive ? (
@@ -1532,7 +2562,7 @@ export function QaStudio({
                       <button
                         className="text-[11px] font-bold px-2 py-1 rounded bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/35"
                         onClick={() => {
-                          setEntities(es => es.map(e => e.handle === i.handle ? { ...e, layer: i.rule === 'QA-01' ? fallbackLayer : 'ELECTRICITE' } : e));
+                          setEntities(es => es.map(e => e.handle === i.handle ? { ...e, layer: draft.fallbackLayer || 'STRUCTURE' } : e));
                           setFixed(s => new Set(s).add(key));
                           log(`Correction locale ${i.rule} sur ${i.handle} (Démo)`, 'success');
                         }}
@@ -1546,30 +2576,35 @@ export function QaStudio({
                 </tr>
               );
             })}
-            {!issues.length && <tr><td colSpan={8} className="px-3 py-8 text-center text-emerald-300">✓ Aucune anomalie — dessin conforme aux règles actives.</td></tr>}
+            {!visibleIssues.length && <tr><td colSpan={8} className="px-3 py-8 text-center text-emerald-300">✓ Aucune anomalie — dessin conforme au profil « {draft.name} ».</td></tr>}
           </tbody>
         </table>
       </div>
-      {!ran && issues.length > 0 && <p className="mt-3 text-xs text-slate-500">Aperçu : {issues.length} anomalies locales. Cliquez « Lancer les contrôles » pour exécuter {isLive ? 'l’audit AutoCAD complet' : 'le rapport complet'}.</p>}
+      {!ran && visibleIssues.length > 0 && <p className="mt-3 text-xs text-slate-500">Aperçu : {visibleIssues.length} anomalie(s) selon le profil actif. Cliquez « Lancer les contrôles » pour exécuter {isLive ? 'l’audit AutoCAD complet' : 'le rapport complet'}.</p>}
     </StudioShell>
   );
 }
 
 /* ==================== 8. BATCH STUDIO ==================== */
-interface BatchResultRow {
-  Fichier: string;
-  Statut: string;
-  Entités: number;
-  Version?: string;
-}
-
 export function BatchStudio({
+  workflowName,
+  nodes,
+  edges,
+  qaProfiles,
+  batchConfig,
+  setBatchConfig,
   settings,
   connected,
   simulation,
   onToggleSimulation,
   log,
 }: {
+  workflowName: string;
+  nodes: WNode[];
+  edges: WEdge[];
+  qaProfiles: QaProfile[];
+  batchConfig: BatchJobConfig;
+  setBatchConfig: React.Dispatch<React.SetStateAction<BatchJobConfig>>;
   settings: BridgeSettings;
   connected: boolean;
   simulation: boolean;
@@ -1577,28 +2612,42 @@ export function BatchStudio({
   log: (m: string, k?: StudioLogKind) => void;
 }) {
   const isLive = settings.runMode === 'live';
-  const [folder, setFolder] = useState('C:\\Plans\\R+2');
-  const [limit, setLimit] = useState(25);
-  const [liveRows, setLiveRows] = useState<BatchResultRow[]>([]);
+  const [results, setResults] = useState<BatchResultRow[]>([]);
   const [busy, setBusy] = useState(false);
-
-  // État Démo
-  const demoFiles = [
-    { name: 'PLAN_ETAGE_R+2.dwg', size: '4,2 Mo', status: 'En attente' },
-    { name: 'PLAN_ETAGE_R+3.dwg', size: '3,8 Mo', status: 'En attente' },
-    { name: 'COUPE_A-A.dwg', size: '2,1 Mo', status: 'En attente' },
-    { name: 'FAUX_PLAFOND.dwg', size: '1,4 Mo', status: 'En attente' },
-  ];
-  const [files, setFiles] = useState(demoFiles);
-  const [sel, setSel] = useState<Set<number>>(new Set(demoFiles.map((_, i) => i)));
   const [done, setDone] = useState(false);
+  const [expandedFile, setExpandedFile] = useState<string | null>(null);
+  const [selectedDemoNames, setSelectedDemoNames] = useState<Set<string>>(
+    () => new Set(DEMO_BATCH_FILES.map(f => f.name)),
+  );
+
+  const selectedQaProfile = useMemo(
+    () => qaProfiles.find(p => p.id === batchConfig.qaProfileId) || qaProfiles[0],
+    [qaProfiles, batchConfig.qaProfileId],
+  );
+  const compiledWorkflow = useMemo(
+    () => compileWorkflowToBatchSpec(nodes, edges, workflowName),
+    [nodes, edges, workflowName],
+  );
 
   const runLiveBatch = async () => {
-    if (!folder.trim()) return;
+    if (!batchConfig.folder.trim()) return;
+    if (!simulation && batchConfig.saveInPlace && !batchConfig.outputFolder.trim() && (batchConfig.autoFix || compiledWorkflow.isMutating)) {
+      const ok = await dialogService.confirm({
+        title: 'Écriture directe sur les fichiers DWG sources ?',
+        message: `Attention : sans dossier de sortie distinct, SideDatabase écrasera directement les DWG dans « ${batchConfig.folder} ».`,
+        detail: 'Conseil : indiquez plutôt un dossier de sortie pour préserver les originaux.',
+        confirmLabel: 'Écrire dans les DWG sources',
+        cancelLabel: 'Annuler',
+        tone: 'danger',
+      });
+      if (!ok) return;
+    }
+
     setBusy(true);
     setDone(false);
-    const res = await callStudioBridge<{ folder?: string; count?: number; rows?: BatchResultRow[]; simulation?: boolean }>(
-      settings, 'POST', '/api/v1/batch/process', { folder: folder.trim(), limit, simulation }, 60000,
+    const payload = buildBatchProcessPayload(batchConfig, selectedQaProfile, compiledWorkflow, simulation);
+    const res = await callStudioBridge<{ folder?: string; count?: number; rows?: BatchResultRow[] }>(
+      settings, 'POST', '/api/v1/batch/process', payload, 60000,
     );
     setBusy(false);
     if (!res.ok) {
@@ -1606,100 +2655,349 @@ export function BatchStudio({
       return;
     }
     const rows = res.data.rows || [];
-    setLiveRows(rows);
+    setResults(rows);
     setDone(true);
-    log(`Batch SideDatabase (${res.data.folder || folder}) : ${rows.length} fichier(s) analysé(s) (${res.elapsedMs} ms)`, 'success');
+    const totalAnom = rows.reduce((s, r) => s + Number(r.Anomalies ?? 0), 0);
+    const totalFixed = rows.reduce((s, r) => s + Number(r.Corrigées ?? 0) + Number(r.Modifiées ?? 0), 0);
+    log(`Batch SideDatabase (${res.data.folder || batchConfig.folder}) : ${rows.length} DWG · ${totalAnom} anomalie(s) · ${totalFixed} action(s) (${res.elapsedMs} ms)`, 'success');
   };
 
-  const runDemo = async () => {
-    setBusy(true); setDone(false); setFiles(demoFiles);
-    log(`Simulation batch (Démo hors-ligne) : ${sel.size} DWG fictifs — aucun accès disque`, 'node');
-    for (let i = 0; i < demoFiles.length; i++) {
-      if (!sel.has(i)) continue;
-      setFiles(fs => fs.map((f, ix) => ix === i ? { ...f, status: 'Traitement…' } : f));
-      await sleep(500);
-      const fail = i === 2;
-      setFiles(fs => fs.map((f, ix) => ix === i ? { ...f, status: fail ? 'Échec simulé — XREF manquante' : 'OK — simulé' } : f));
+  const runDemoBatch = async () => {
+    const chosen = DEMO_BATCH_FILES.filter(f => selectedDemoNames.has(f.name));
+    if (!chosen.length) {
+      log('Sélectionnez au moins un fichier DWG maquette.', 'warn');
+      return;
     }
-    setBusy(false); setDone(true);
+    setBusy(true);
+    setDone(false);
+    setResults([]);
+    log(`Batch Multi-DWG (Démo locale · ${batchConfig.mode}) sur ${chosen.length} DWG avec profil « ${selectedQaProfile.name} »…`, 'node');
+    const out: BatchResultRow[] = [];
+    for (const f of chosen) {
+      await sleep(220);
+      out.push(evaluateDemoBatchFile(f, batchConfig, selectedQaProfile, compiledWorkflow, simulation));
+      setResults([...out]);
+    }
+    setBusy(false);
+    setDone(true);
+    const avgScore = out.length ? Math.round(out.reduce((s, r) => s + Number(r.Score ?? 100), 0) / out.length) : 100;
+    log(`Batch Démo terminé : ${out.length} DWG · score moyen ${avgScore}/100`, 'success');
   };
+
+  const exportCsvReport = () => {
+    downloadStudioFile(
+      'rapport_batch_multi_dwg.csv',
+      toCsv(results.map(r => ({
+        Fichier: r.Fichier,
+        Statut: r.Statut,
+        Entités: r.Entités,
+        ScoreQA: r.Score ?? 100,
+        Anomalies: r.Anomalies ?? 0,
+        Corrigées: r.Corrigées ?? 0,
+        Modifiées: r.Modifiées ?? 0,
+        Workflow: r.RésuméWorkflow || '—',
+        Version: r.Version || '—',
+        Sauvegardé: r.Sauvegardé || '—',
+      }))),
+      'text/csv;charset=utf-8',
+    );
+    log('Rapport batch exporté en CSV', 'success');
+  };
+
+  const exportXlsxReport = async () => {
+    const sheets = buildBatchExportSheets(results, {
+      folder: batchConfig.folder,
+      profileName: selectedQaProfile.name,
+      workflowName,
+    });
+    const res = await downloadXlsxFromBackend(settings, sheets, 'rapport_batch_multi_dwg.xlsx');
+    if (res.ok) {
+      log(`Classeur Excel multi-DWG généré via OpenPyXL (${res.rows || results.length} lignes)`, 'success');
+    } else {
+      log(`Export XLSX batch : ${res.error || 'backend Flask indisponible'}`, 'error');
+    }
+  };
+
+  const avgScore = results.length
+    ? Math.round(results.reduce((s, r) => s + Number(r.Score ?? 100), 0) / results.length)
+    : null;
+  const totalAnomalies = results.reduce((s, r) => s + Number(r.Anomalies ?? 0), 0);
+  const totalActions = results.reduce((s, r) => s + Number(r.Corrigées ?? 0) + Number(r.Modifiées ?? 0), 0);
 
   return (
     <StudioShell
       icon={FolderOpen}
-      title={isLive ? 'Batch Processing Studio — AutoCAD SideDatabase' : 'Batch Processing Studio — DÉMONSTRATION'}
-      sub={isLive ? 'Analyse réelle des fichiers *.dwg d’un dossier Windows via Database.ReadDwgFile (POST /api/v1/batch/process)' : 'Maquette locale avec fichiers fictifs · activez le Bridge Réel pour scanner un dossier réel'}
+      title={isLive ? 'Batch Multi-DWG Studio — AutoCAD SideDatabase' : 'Batch Multi-DWG Studio — Simulation Workflow & QA'}
+      sub={isLive ? 'Exécute le workflow du canvas + audit/correction QA/QC sur tout un dossier Windows via Database.ReadDwgFile' : 'Exécution déterministe sur maquette multi-DWG avec workflow compilé & profil QA/QC'}
       right={
         <>
           <ModeBadges settings={settings} connected={connected} simulation={simulation} onToggleSimulation={onToggleSimulation} showWriteToggle />
-          <button className={btnPrimary} disabled={busy} onClick={() => void (isLive ? runLiveBatch() : runDemo())}>
-            {busy ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />} {isLive ? 'Analyser le dossier DWG' : 'Simuler le batch'}
+          <button className={btnPrimary} disabled={busy} onClick={() => void (isLive ? runLiveBatch() : runDemoBatch())}>
+            {busy ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />}
+            {isLive ? 'Exécuter le batch DWG' : 'Lancer la simulation multi-DWG'}
           </button>
         </>
       }
     >
-      {isLive ? (
-        <>
-          <div className="flex flex-wrap items-end gap-3 mb-4">
-            <div className="flex-1 min-w-[260px]">
-              <span className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold">Dossier Windows contenant des *.dwg</span>
-              <input className={inpCls + ' mt-1 font-mono'} value={folder} onChange={e => setFolder(e.target.value)} placeholder="C:\Plans\R+2" />
+      {/* Panneau de configuration Batch & Workflow compilé */}
+      <div className="grid lg:grid-cols-[1.2fr_0.8fr] gap-3 mb-4">
+        <div className="rounded-lg border border-slate-800 bg-[#0d1526] p-3.5 space-y-3">
+          <div className="grid sm:grid-cols-[1fr_110px] gap-2.5">
+            <div>
+              <span className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold">Dossier source contenant des *.dwg</span>
+              <input
+                className={inpCls + ' mt-1 font-mono text-xs'}
+                value={batchConfig.folder}
+                onChange={e => setBatchConfig(c => ({ ...c, folder: e.target.value }))}
+                placeholder="C:\Plans\R+2"
+              />
             </div>
-            <div className="w-28">
+            <div>
               <span className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold">Limite (1–50)</span>
-              <input type="number" min={1} max={50} className={inpCls + ' mt-1 font-mono'} value={limit} onChange={e => setLimit(Math.max(1, Math.min(50, Number(e.target.value) || 25)))} />
+              <input
+                type="number"
+                min={1}
+                max={50}
+                className={inpCls + ' mt-1 font-mono text-xs tabular-nums'}
+                value={batchConfig.limit}
+                onChange={e => setBatchConfig(c => ({ ...c, limit: Math.max(1, Math.min(50, Number(e.target.value) || 25)) }))}
+              />
             </div>
-            {done && liveRows.length > 0 && (
-              <button className={btnGhost} onClick={() => { downloadStudioFile('rapport_batch_autocad.json', JSON.stringify({ folder, rows: liveRows }, null, 2)); log('Rapport batch réel téléchargé (JSON)', 'success'); }}>
-                <Download size={13} /> Rapport JSON
-              </button>
-            )}
           </div>
-          <div className="rounded-lg border border-slate-800 overflow-hidden">
-            <table className="w-full text-xs">
-              <thead className="bg-slate-800/70 text-slate-400">
-                <tr><th className="text-left px-3 py-2 font-semibold">Fichier DWG</th><th className="text-left px-3 py-2 font-semibold">Entités ModelSpace</th><th className="text-left px-3 py-2 font-semibold">Version DWG</th><th className="text-left px-3 py-2 font-semibold">Statut</th></tr>
-              </thead>
-              <tbody>
-                {liveRows.map((r, i) => (
-                  <tr key={i} className="border-t border-slate-800/60">
-                    <td className="px-3 py-2 font-mono text-slate-200 flex items-center gap-2"><File size={13} className="text-cyan-400" />{r.Fichier}</td>
-                    <td className="px-3 py-2 font-mono">{r.Entités}</td>
-                    <td className="px-3 py-2 font-mono text-slate-400">{r.Version || '—'}</td>
-                    <td className="px-3 py-2">{r.Statut.startsWith('Échec') ? <span className="text-rose-300 inline-flex items-center gap-1"><XCircle size={13} />{r.Statut}</span> : <span className="text-emerald-300 inline-flex items-center gap-1"><CheckCircle2 size={13} />{r.Statut}</span>}</td>
-                  </tr>
+
+          <div className="grid sm:grid-cols-2 gap-2.5">
+            <div>
+              <span className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold">Pipeline appliqué à chaque DWG</span>
+              <select
+                className={inpCls + ' mt-1 text-xs'}
+                value={batchConfig.mode}
+                onChange={e => setBatchConfig(c => ({ ...c, mode: e.target.value as BatchOperationMode }))}
+              >
+                <option value="workflow_and_qa">Workflow actif + Audit QA/QC</option>
+                <option value="qa_only">Audit QA/QC Multi-DWG uniquement</option>
+                <option value="workflow_only">Workflow actif uniquement</option>
+              </select>
+            </div>
+            <div>
+              <span className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold">Profil QA/QC appliqué</span>
+              <select
+                className={inpCls + ' mt-1 text-xs'}
+                value={selectedQaProfile.id}
+                onChange={e => setBatchConfig(c => ({ ...c, qaProfileId: e.target.value }))}
+                disabled={batchConfig.mode === 'workflow_only'}
+              >
+                {qaProfiles.map(p => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
                 ))}
-                {!liveRows.length && (
-                  <tr><td colSpan={4} className="px-3 py-8 text-center text-slate-500">Indiquez un dossier Windows contenant des fichiers .dwg et cliquez sur « Analyser le dossier DWG ».</td></tr>
-                )}
-              </tbody>
-            </table>
+              </select>
+            </div>
           </div>
-        </>
-      ) : (
-        <>
-          <div className="flex flex-wrap items-center gap-2 mb-4">
-            <FolderOpen size={15} className="text-slate-400" />
-            <span className="text-xs text-slate-400 font-mono">Maquette locale · {sel.size}/{demoFiles.length} sélectionné(s)</span>
-            {done && <button className={btnGhost} onClick={() => { downloadStudioFile('rapport_batch_demo.json', JSON.stringify({ files }, null, 2)); }}><Download size={13} /> Rapport JSON</button>}
+
+          <div className="grid sm:grid-cols-[1fr_auto] gap-2.5 items-end pt-1 border-t border-slate-800/80">
+            <div>
+              <span className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold">
+                Dossier de sortie DWG (optionnel — recommandé pour sauvegarder sans écraser)
+              </span>
+              <input
+                className={inpCls + ' mt-1 font-mono text-xs'}
+                value={batchConfig.outputFolder}
+                onChange={e => setBatchConfig(c => ({ ...c, outputFolder: e.target.value }))}
+                placeholder="ex. C:\Plans\R+2\Corriges (vide = lecture / en place)"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5 text-xs pb-1">
+              <label className="inline-flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={batchConfig.autoFix}
+                  onChange={e => setBatchConfig(c => ({ ...c, autoFix: e.target.checked }))}
+                  className="accent-cyan-400"
+                />
+                Corriger QA-01/02 ({selectedQaProfile.fallbackLayer})
+              </label>
+              {!batchConfig.outputFolder.trim() && (
+                <label className="inline-flex items-center gap-1.5 text-amber-300 cursor-pointer text-[11px]">
+                  <input
+                    type="checkbox"
+                    checked={batchConfig.saveInPlace}
+                    onChange={e => setBatchConfig(c => ({ ...c, saveInPlace: e.target.checked }))}
+                    className="accent-amber-400"
+                  />
+                  Enregistrer sur les originaux (hors Dry-Run)
+                </label>
+              )}
+            </div>
           </div>
-          <div className="rounded-lg border border-slate-800 overflow-hidden">
-            <table className="w-full text-xs">
-              <thead className="bg-slate-800/70 text-slate-400"><tr><th className="px-3 py-2 w-8"></th><th className="text-left px-3 py-2 font-semibold">Fichier DWG</th><th className="text-left px-3 py-2 font-semibold">Taille</th><th className="text-left px-3 py-2 font-semibold">Statut</th></tr></thead>
-              <tbody>
-                {files.map((f, i) => (
-                  <tr key={f.name} className="border-t border-slate-800/60">
-                    <td className="px-3 py-2"><input type="checkbox" checked={sel.has(i)} onChange={() => setSel(s => { const n = new Set(s); if (n.has(i)) n.delete(i); else n.add(i); return n; })} className="accent-cyan-400" /></td>
-                    <td className="px-3 py-2 font-mono text-slate-200 flex items-center gap-2"><File size={13} className="text-slate-500" />{f.name}</td>
-                    <td className="px-3 py-2 text-slate-400">{f.size}</td>
-                    <td className="px-3 py-2">{f.status.startsWith('OK') ? <span className="text-emerald-300 inline-flex items-center gap-1"><CheckCircle2 size={13} />{f.status}</span> : f.status.startsWith('Échec') ? <span className="text-rose-300 inline-flex items-center gap-1"><XCircle size={13} />{f.status}</span> : <span className="text-slate-500">{f.status}</span>}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+        </div>
+
+        {/* Résumé du Workflow compilé pour SideDatabase */}
+        <div className="rounded-lg border border-slate-800 bg-[#0d1526] p-3.5 flex flex-col justify-between space-y-2">
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-cyan-200 truncate">Workflow compilé : {compiledWorkflow.workflowName}</span>
+              <span className="text-[10.5px] font-mono text-slate-400 tabular-nums shrink-0">{compiledWorkflow.steps.length} étape(s)</span>
+            </div>
+            <div className="mt-2 space-y-1 max-h-28 overflow-auto">
+              {compiledWorkflow.steps.map((st, idx) => (
+                <div key={st.id} className="flex items-center gap-2 text-[11px] font-mono text-slate-300 bg-[#08101e] px-2 py-1 rounded border border-slate-800/80">
+                  <span className="text-cyan-400 tabular-nums">{idx + 1}.</span>
+                  <span className="text-amber-300 shrink-0">{st.op}</span>
+                  <span className="truncate text-slate-400">{st.label}</span>
+                </div>
+              ))}
+              {!compiledWorkflow.steps.length && (
+                <div className="text-[11px] text-slate-500 py-2">
+                  Aucune étape SideDatabase compilée depuis le canvas — seul l’audit QA/QC sera exécuté par DWG.
+                </div>
+              )}
+            </div>
           </div>
-        </>
+          {compiledWorkflow.skippedNodeCodes.length > 0 && (
+            <div className="text-[10px] text-slate-500">
+              Nœuds ignorés hors SideDatabase : {compiledWorkflow.skippedNodeCodes.join(', ')}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Sélection des DWG maquettes en mode Démo */}
+      {!isLive && (
+        <div className="rounded-lg border border-slate-800 bg-[#0d1526] px-3 py-2 mb-3 flex flex-wrap items-center gap-3 text-xs">
+          <span className="text-slate-400 font-semibold">Jeu maquette local :</span>
+          {DEMO_BATCH_FILES.map(f => (
+            <label key={f.name} className="inline-flex items-center gap-1.5 text-slate-300 font-mono cursor-pointer">
+              <input
+                type="checkbox"
+                checked={selectedDemoNames.has(f.name)}
+                onChange={() => setSelectedDemoNames(prev => {
+                  const next = new Set(prev);
+                  if (next.has(f.name)) next.delete(f.name); else next.add(f.name);
+                  return next;
+                })}
+                className="accent-cyan-400"
+              />
+              {f.name} <span className="text-slate-500">({f.entities.length})</span>
+            </label>
+          ))}
+        </div>
       )}
+
+      {/* Synthèse & Exports */}
+      {results.length > 0 && (
+        <div className="flex flex-wrap items-center justify-between gap-2 mb-3 px-3 py-2 rounded-lg border border-slate-800 bg-[#0d1526] text-xs">
+          <div className="flex flex-wrap items-center gap-4 tabular-nums">
+            <span className="text-slate-300 font-semibold">{results.length} fichier(s) traité(s)</span>
+            <span className="text-slate-500">·</span>
+            <span className={`font-mono font-bold ${(avgScore ?? 100) >= 80 ? 'text-emerald-300' : 'text-amber-300'}`}>
+              Score moyen : {avgScore}/100
+            </span>
+            <span className="text-slate-500">·</span>
+            <span className="text-amber-200 font-mono">{totalAnomalies} anomalie(s)</span>
+            <span className="text-slate-500">·</span>
+            <span className="text-cyan-300 font-mono">{totalActions} action(s)</span>
+          </div>
+          {done && (
+            <div className="flex items-center gap-1.5">
+              <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={exportCsvReport}>
+                <Download size={12} /> CSV
+              </button>
+              <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={() => { downloadStudioFile('rapport_batch_multi_dwg.json', JSON.stringify({ folder: batchConfig.folder, profile: selectedQaProfile.name, rows: results }, null, 2)); log('Rapport JSON batch téléchargé', 'success'); }}>
+                <Download size={12} /> JSON
+              </button>
+              <button className={btnGhost + ' !py-1 !px-2 text-[11px] text-emerald-300'} onClick={() => void exportXlsxReport()}>
+                <FileSpreadsheet size={12} /> Export Excel (.xlsx)
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Tableau des résultats + drill-down */}
+      <div className="rounded-lg border border-slate-800 overflow-hidden">
+        <table className="w-full text-xs">
+          <thead className="bg-slate-800/70 text-slate-400">
+            <tr>
+              <th className="text-left px-3 py-2 font-semibold">Fichier DWG</th>
+              <th className="text-right px-3 py-2 font-semibold">Entités</th>
+              <th className="text-right px-3 py-2 font-semibold">Score QA</th>
+              <th className="text-right px-3 py-2 font-semibold">Anomalies</th>
+              <th className="text-right px-3 py-2 font-semibold">Actions</th>
+              <th className="text-left px-3 py-2 font-semibold">Workflow</th>
+              <th className="text-left px-3 py-2 font-semibold">Version</th>
+              <th className="text-left px-3 py-2 font-semibold">Statut</th>
+            </tr>
+          </thead>
+          <tbody>
+            {results.map((r, i) => {
+              const isOpen = expandedFile === r.Fichier;
+              const isErr = r.Statut.startsWith('Échec');
+              const sc = Number(r.Score ?? 100);
+              return (
+                <Fragment key={`${r.Fichier}-${i}`}>
+                  <tr
+                    onClick={() => setExpandedFile(isOpen ? null : r.Fichier)}
+                    className="border-t border-slate-800/60 hover:bg-slate-800/35 cursor-pointer"
+                  >
+                    <td className="px-3 py-2 font-mono text-slate-200 flex items-center gap-2">
+                      <File size={13} className="text-cyan-400 shrink-0" />
+                      <span className="truncate">{r.Fichier}</span>
+                    </td>
+                    <td className="px-3 py-2 font-mono text-right tabular-nums">{r.Entités}</td>
+                    <td className={`px-3 py-2 font-mono font-bold text-right tabular-nums ${sc >= 80 ? 'text-emerald-300' : sc >= 55 ? 'text-amber-300' : 'text-rose-300'}`}>
+                      {r.Score ?? '—'}
+                    </td>
+                    <td className="px-3 py-2 font-mono text-right tabular-nums text-amber-200">{r.Anomalies ?? 0}</td>
+                    <td className="px-3 py-2 font-mono text-right tabular-nums text-cyan-300">{(r.Corrigées ?? 0) + (r.Modifiées ?? 0)}</td>
+                    <td className="px-3 py-2 font-mono text-slate-400 truncate max-w-[180px]">{r.RésuméWorkflow || '—'}</td>
+                    <td className="px-3 py-2 font-mono text-slate-400">{r.Version || '—'}</td>
+                    <td className="px-3 py-2">
+                      {isErr ? (
+                        <span className="text-rose-300 inline-flex items-center gap-1"><XCircle size={13} />{r.Statut}</span>
+                      ) : (
+                        <span className="text-emerald-300 inline-flex items-center gap-1"><CheckCircle2 size={13} />{r.Statut}</span>
+                      )}
+                    </td>
+                  </tr>
+                  {isOpen && (
+                    <tr className="bg-[#08101e] border-t border-slate-800/80">
+                      <td colSpan={8} className="px-4 py-3 text-[11px] space-y-2">
+                        <div className="flex flex-wrap gap-4 font-mono text-slate-400">
+                          <span>Chemin : {r.Chemin || '—'}</span>
+                          <span>Calques : {r.Calques ?? '—'}</span>
+                          <span>Blocs : {r.Blocs ?? '—'}</span>
+                          <span>Sauvegarde : {r.Sauvegardé || '—'}</span>
+                          <span>Durée : {r.DuréeMs ?? '—'} ms</span>
+                        </div>
+                        {r.Issues && r.Issues.length > 0 ? (
+                          <div className="grid sm:grid-cols-2 gap-1.5">
+                            {r.Issues.slice(0, 12).map((iss, j) => (
+                              <div key={j} className="px-2 py-1 rounded border border-slate-800 bg-[#0d1526] font-mono text-[10.5px] flex items-center gap-2">
+                                <span className="text-rose-300 font-bold">{iss.rule}</span>
+                                <span className="text-cyan-300">{iss.handle}</span>
+                                <span className="text-slate-300 truncate flex-1">{iss.msg}</span>
+                              </div>
+                            ))}
+                            {r.Issues.length > 12 && <div className="text-slate-500">+{r.Issues.length - 12} autre(s) anomalie(s)…</div>}
+                          </div>
+                        ) : (
+                          <div className="text-emerald-300">Aucune anomalie QA/QC détectée dans ce dessin.</div>
+                        )}
+                      </td>
+                    </tr>
+                  )}
+                </Fragment>
+              );
+            })}
+            {!results.length && (
+              <tr>
+                <td colSpan={8} className="px-3 py-8 text-center text-slate-500">
+                  Configurez le dossier source et le profil QA/QC puis cliquez « {isLive ? 'Exécuter le batch DWG' : 'Lancer la simulation multi-DWG'} ».
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
     </StudioShell>
   );
 }

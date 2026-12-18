@@ -14,7 +14,7 @@ export const TYPE_COLORS: Record<string, string> = {
 };
 
 export interface PortDef { name: string; type: DataType; def?: string | number | boolean; required?: boolean }
-export interface ParamDef { key: string; label: string; type: 'text' | 'number' | 'select' | 'bool' | 'textarea'; def: string | number | boolean; options?: string[] }
+export interface ParamDef { key: string; label: string; type: 'text' | 'number' | 'select' | 'bool' | 'textarea' | 'block'; def: string | number | boolean; options?: string[] }
 export interface NodeDef {
   id: string; code: string; name: string; cat: string; desc: string;
   ins: PortDef[]; outs: PortDef[]; params?: ParamDef[]; destructive?: boolean; engine: 'AutoCAD' | 'Python' | 'C#' | 'Excel' | 'Core';
@@ -110,7 +110,7 @@ export const NODE_CATALOG: NodeDef[] = [
   { id: 'layer.groupBy', code: 'Layer.GroupEntitiesByLayer', name: 'Grouper par calque', cat: 'layer', engine: 'AutoCAD', desc: 'Dictionnaire calque → entités.', ins: [P('entities', 'CadEntityCollection')], outs: [P('groups', 'Dictionary')] },
   // BLOCK
   { id: 'block.list', code: 'Block.ListBlocks', name: 'Lister les blocs', cat: 'block', engine: 'AutoCAD', desc: 'Définitions de blocs du document.', ins: [P('document', 'CadDocument')], outs: [P('blocks', 'List')] },
-  { id: 'block.count', code: 'Block.CountByName', name: 'Compter un bloc', cat: 'block', engine: 'AutoCAD', desc: 'Nombre d’INSERT d’un nom donné.', ins: [P('entities', 'CadEntityCollection')], outs: [P('count', 'Integer')], params: [par('blockName', 'Nom du bloc', 'select', 'PT-A1', ['PT-A1', 'PT-B2', 'COL-300', 'BEAM-01', 'GRID-BUBBLE', 'OLD-SYM'])] },
+  { id: 'block.count', code: 'Block.CountByName', name: 'Compter un bloc', cat: 'block', engine: 'AutoCAD', desc: 'Nombre d’INSERT d’un nom donné.', ins: [P('entities', 'CadEntityCollection')], outs: [P('count', 'Integer')], params: [par('blockName', 'Nom du bloc', 'block', 'PT-A1')] },
   { id: 'block.groupBy', code: 'Block.GroupByName', name: 'Grouper par bloc', cat: 'block', engine: 'AutoCAD', desc: 'Comptage par nom de bloc.', ins: [P('entities', 'CadEntityCollection')], outs: [P('groups', 'Dictionary')] },
   { id: 'block.attributes', code: 'Block.ExtractAttributes', name: 'Extraire les attributs', cat: 'block', engine: 'AutoCAD', desc: 'Table MARK / TYPE / NIVEAU de chaque INSERT.', ins: [P('entities', 'CadEntityCollection')], outs: [P('table', 'DataTable')] },
   { id: 'block.unused', code: 'Block.FindUnused', name: 'Blocs inutilisés', cat: 'block', engine: 'AutoCAD', desc: 'Définitions sans référence dans le dessin.', ins: [P('document', 'CadDocument')], outs: [P('blocks', 'List')] },

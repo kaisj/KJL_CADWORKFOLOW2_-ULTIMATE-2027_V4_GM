@@ -251,6 +251,79 @@ try {
     assert.equal(BRICK_CATALOG.length, 40, 'catalogue de briques inchangé');
   });
 
+  await test('Module Apprentissage (Déclencheur -> Action/Commande), sécurité CAO, collisions & priorité', async () => {
+    const store = {};
+    const fake = { getItem: k => store[k] ?? null, setItem: (k, v) => { store[k] = v; } };
+    let m = mem.loadMemory(fake);
+
+    // 1. Mapping vers action Studio
+    const rStudio = mem.addMappingRule(m, {
+      pattern: 'contrôle hebdo',
+      actionInput: 'Auditer le dessin et corriger les anomalies',
+      priority: 100,
+    });
+    assert.equal(rStudio.ok, true);
+    m = rStudio.memory;
+    const hitStudio = plan('Lance mon contrôle hebdo stp', { learnedRules: m.rules });
+    assert.equal(hitStudio.engine, 'learned_rule');
+    assert.ok(hitStudio.steps.some(s => s.defId === 'qa.audit'));
+
+    // 2. Mapping vers commande native AutoCAD (validée + compilée en doc.active -> cs.bridgeCommand -> core.watch)
+    const rCmd = mem.addMappingRule(m, {
+      pattern: 'nettoyage natif',
+      actionInput: 'REGEN',
+      priority: 200,
+    });
+    assert.equal(rCmd.ok, true);
+    assert.equal(rCmd.rule.actionKind, 'acad_command');
+    m = rCmd.memory;
+    const hitCmd = plan('nettoyage natif', { learnedRules: m.rules });
+    assert.equal(hitCmd.engine, 'learned_rule');
+    assert.deepEqual(hitCmd.steps.map(s => s.defId), ['doc.active', 'cs.bridgeCommand', 'core.watch']);
+    assert.equal(hitCmd.steps[1].params['in:command'], 'REGEN');
+    const builtCmd = buildWorkflow(hitCmd.steps);
+    assert.deepEqual(builtCmd.warnings, [], 'câblage cs.bridgeCommand sans warning');
+
+    // 3. Sécurité : blocage commandes dangereuses, scripts HTML, LISP et boucles
+    for (const badCmd of ['SHELL', 'NETLOAD c:/evil.dll', 'vbaload', 'AUDIT;(exit)', '<script>alert(1)</script>', 'cmd:SCRIPT foo.scr']) {
+      const blocked = mem.addMappingRule(m, { pattern: 'règle risquée', actionInput: badCmd });
+      assert.equal(blocked.ok, false, `doit bloquer : ${badCmd}`);
+    }
+    const loopRes = mem.addMappingRule(m, { pattern: 'boucle infernale', actionInput: 'boucle infernale maintenant' });
+    assert.equal(loopRes.ok, false, 'doit détecter auto-boucle déclencheur -> action');
+
+    // 4. Priorité & spécificité : exact > priorité > motif plus long
+    m = mem.addMappingRule(m, { pattern: 'rapport', actionInput: 'Lister les calques', priority: 100 }).memory;
+    m = mem.addMappingRule(m, { pattern: 'rapport complet', actionInput: 'Compter les blocs PT-', priority: 100 }).memory;
+    const specHit = plan('Générer un rapport complet du plan', { learnedRules: m.rules });
+    assert.equal(specHit.workflowName, 'Compter les blocs PT-');
+    const exactHit = plan('rapport', { learnedRules: m.rules });
+    assert.equal(exactHit.workflowName, 'Lister les calques');
+
+    // 5. Désactivation + édition + assainissement au rechargement
+    const idRegen = m.rules.find(r => r.pattern === 'nettoyage natif').id;
+    m = mem.toggleRuleEnabled(m, idRegen);
+    assert.notEqual(plan('nettoyage natif', { learnedRules: m.rules }).engine, 'learned_rule', 'règle désactivée ignorée');
+    const upd = mem.updateMappingRule(m, idRegen, { actionInput: 'AUDIT', enabled: true, priority: 300 });
+    assert.equal(upd.ok, true);
+    assert.equal(plan('nettoyage natif', { learnedRules: upd.memory.rules }).steps[1].params['in:command'], 'AUDIT');
+
+    // Injection manuelle dans localStorage rejetée au loadMemory
+    mem.saveMemory(upd.memory, fake);
+    const parsed = JSON.parse(store['kjl-nlp-memory-v1']);
+    parsed.rules.push({
+      id: 'evil',
+      name: 'evil',
+      pattern: 'evil trigger',
+      steps: [{ key: 's1', defId: 'cs.bridgeCommand', params: { 'in:command': 'SHELL' }, links: [] }],
+      createdAt: '2026-01-01T00:00:00Z',
+      hits: 0,
+    });
+    store['kjl-nlp-memory-v1'] = JSON.stringify(parsed);
+    const reloaded = mem.loadMemory(fake);
+    assert.equal(reloaded.rules.some(r => r.id === 'evil'), false, 'règle avec commande bloquée filtrée au chargement');
+  });
+
   console.log(`\nTOUS LES TESTS PASSENT : ${passed}/${passed}`);
 } finally {
   fs.rmSync(outdir, { recursive: true, force: true });

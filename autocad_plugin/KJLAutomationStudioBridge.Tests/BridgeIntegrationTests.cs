@@ -50,6 +50,7 @@ namespace KJL.AutomationStudio.Bridge.Tests
             public Dictionary<string, object> AuditLayers(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "count", 0 }, { "issues", new object[0] } }; }
             public Dictionary<string, object> GetBlocks() { return new Dictionary<string, object> { { "ok", true }, { "count", 0 }, { "blocks", new object[0] } }; }
             public Dictionary<string, object> ReplaceBlocks(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "count", 0 } }; }
+            public Dictionary<string, object> RenameBlocks(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "count", 0 }, { "renamed", new object[0] } }; }
             public Dictionary<string, object> QuerySelection(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "totalMatched", 0 }, { "entities", new object[0] } }; }
             public Dictionary<string, object> InteractiveSelection(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "status", "ok" }, { "entities", new object[0] } }; }
             public Dictionary<string, object> PreviousSelection(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "totalMatched", 0 }, { "entities", new object[0] } }; }
@@ -222,6 +223,14 @@ namespace KJL.AutomationStudio.Bridge.Tests
                     finally { disp.ForceTimeout = false; }
                 });
 
+                run("HTTP_Post_Blocks_Rename", () =>
+                {
+                    var r = RawHttp(port, "POST", "/api/v1/blocks/rename", "{\"renames\":[{\"oldName\":\"A\",\"newName\":\"B\"}],\"simulation\":true}", auth);
+                    Assert(r.Item1 == 200, "Attendu 200, recu " + r.Item1);
+                    var d = BridgeJson.ParseObject(r.Item3);
+                    Assert((bool)d["ok"], "ok != true");
+                });
+
                 run("TCP_Concurrent_Burst_12_Requests", () =>
                 {
                     long before = server.TotalRequests;
@@ -275,6 +284,44 @@ namespace KJL.AutomationStudio.Bridge.Tests
                 {
                     s2.Stop();
                     s1.Stop();
+                }
+            });
+
+            run("TCP_Cached_Documents_NonBlocking_When_AutoCad_Busy", () =>
+            {
+                var disp2 = new InlineDispatcher { ForceTimeout = true };
+                var cfg2 = new BridgeConfig { Port = 0, RequireToken = true, AuthToken = "secret_kjl_12345" };
+                var srv2 = new LoopbackHttpServer(cfg2, disp2, new ProbeCadService());
+                bool prevHost = BridgeRuntimeInfo.IsRealAutoCadHost;
+                try
+                {
+                    BridgeRuntimeInfo.IsRealAutoCadHost = false;
+                    srv2.Start();
+                    BridgeRuntimeInfo.IsRealAutoCadHost = true;
+                    BridgeSessionCache.Update("PLAN_BG.dwg", "{BG-ID}", new List<Dictionary<string, object>>
+                    {
+                        new Dictionary<string, object>
+                        {
+                            { "name", "PLAN_BG.dwg" },
+                            { "path", "C:\\Plans\\PLAN_BG.dwg" },
+                            { "identity", "{BG-ID}" },
+                            { "isReadOnly", false },
+                            { "isActive", true }
+                        }
+                    });
+                    var auth2 = new Dictionary<string, string> { { "X-KJL-Studio-Token", "secret_kjl_12345" } };
+                    var docsRes = RawHttp(srv2.BoundPort, "GET", "/api/v1/documents", null, auth2);
+                    Assert(docsRes.Item1 == 200, "Attendu 200 depuis cache meme si dispatcher bloque, recu " + docsRes.Item1);
+                    var dd = BridgeJson.ParseObject(docsRes.Item3);
+                    Assert((bool)dd["cached"], "cached=true attendu");
+                    Assert(Convert.ToString(dd["activeDocument"]) == "PLAN_BG.dwg", "activeDocument cache mismatch");
+                    Assert(Convert.ToInt32(dd["count"]) == 1, "count cache != 1");
+                }
+                finally
+                {
+                    BridgeSessionCache.Clear();
+                    BridgeRuntimeInfo.IsRealAutoCadHost = prevHost;
+                    srv2.Stop();
                 }
             });
 

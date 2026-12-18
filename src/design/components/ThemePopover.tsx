@@ -1,6 +1,6 @@
 import { useEffect } from 'react';
 import {
-  Check, Eye, Grid3X3, Magnet, Moon, Palette, RotateCcw, Sparkles, Spline, Sun, X,
+  Check, Eye, Gauge, Grid3X3, Magnet, Moon, Palette, RotateCcw, Sparkles, Spline, Sun, X,
 } from 'lucide-react';
 import { themeEngine, type ThemeDefinition } from '../ThemeRegistry';
 import {
@@ -9,6 +9,7 @@ import {
   type EdgeStyle,
 } from '../WorkspacePrefs';
 import { useTheme, useWorkspacePrefs } from '../useDesignSystem';
+import { SIM_SPEED_PRESETS } from '../../utils/simFlow';
 
 interface Props {
   onClose: () => void;
@@ -168,6 +169,25 @@ export function ThemePopover({ onClose }: Props) {
             </div>
           </section>
 
+          {/* Simulation speed */}
+          <section className="space-y-1.5">
+            <div className="flex items-center justify-between text-[10px] font-black uppercase tracking-wider text-slate-500">
+              <span className="inline-flex items-center gap-1.5"><Gauge size={11} className="text-cyan-300" /> Vitesse de simulation</span>
+              <span className="font-mono text-cyan-300 tabular-nums">{prefs.simStepMs} ms</span>
+            </div>
+            <div className="flex gap-1 p-1 rounded-lg bg-[#070d19] border border-slate-800">
+              {SIM_SPEED_PRESETS.map(p => (
+                <button
+                  key={p.id}
+                  onClick={() => workspacePrefs.update({ simStepMs: p.ms })}
+                  className={seg(Math.abs(prefs.simStepMs - p.ms) <= 25)}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </section>
+
           {/* Toggles */}
           <section className="space-y-1.5">
             <div className="text-[10px] font-black uppercase tracking-wider text-slate-500">Confort &amp; effets</div>
@@ -186,6 +206,13 @@ export function ThemePopover({ onClose }: Props) {
                   sub: 'Surfaces translucides et lueurs subtiles',
                   on: prefs.glass,
                   toggle: () => workspacePrefs.update({ glass: !prefs.glass }),
+                },
+                {
+                  icon: Sparkles,
+                  label: 'Smart animations selon l’état',
+                  sub: 'Flux sur fils, pré-activation, succès & alerte erreur',
+                  on: prefs.smartAnimations,
+                  toggle: () => workspacePrefs.update({ smartAnimations: !prefs.smartAnimations }),
                 },
                 {
                   icon: Eye,

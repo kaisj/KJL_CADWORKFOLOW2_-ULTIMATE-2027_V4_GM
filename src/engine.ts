@@ -16,6 +16,7 @@ export interface WNode {
   bricks?: NodeBrick[];
   brickTraces?: BrickTrace[];
   bricksCollapsed?: boolean;
+  breakpoint?: boolean;
   execSource?: ExecSource;
   lastPrompt?: string;
   state: 'idle' | 'ready' | 'running' | 'success' | 'warning' | 'error' | 'skipped';
@@ -171,6 +172,7 @@ async function tryExecuteLive(
   firstEnts: CadEnt[],
   bricks: NodeBrick[],
   ctx: ExecCtx,
+  hasEntInput = false,
 ): Promise<{ outputs: Record<string, unknown>; source: ExecSource; traces?: BrickTrace[]; hasWarning?: boolean } | null> {
   const settings = ctx.bridgeSettings;
   if (!settings || settings.runMode !== 'live') return null;
@@ -353,6 +355,15 @@ async function tryExecuteLive(
       source: src,
     };
   }
+  if (id === 'block.count') {
+    const hasPreFilter = Boolean(bOpts.regex) || bricks.some(b => b.enabled && (b.phase || brickDef(b.brickId)?.phase) === 'pre');
+    if (hasEntInput || hasPreFilter) return null;
+    const target = String(prm.blockName ?? inp.blockName ?? 'PT-A1').trim().toLowerCase();
+    const r = await callWithRetry(settings, 'GET', '/api/v1/blocks', undefined, bricks);
+    const blks = (isObj(r.data) && Array.isArray(r.data.blocks) ? r.data.blocks : []) as Record<string, unknown>[];
+    const match = target ? blks.find(b => String(b.name || '').trim().toLowerCase() === target) : undefined;
+    return { outputs: { count: match ? Number(match.count ?? 0) : 0 }, source: src };
+  }
   if (id === 'block.replace') {
     const r = await callWithRetry(settings, 'POST', '/api/v1/blocks/replace', {
       handles: firstEnts.map(e => e.handle),
@@ -444,9 +455,14 @@ async function tryExecuteLive(
     return { outputs: { status: String(d.status || `Transaction C# (${Number(d.count ?? firstEnts.length)} entité(s))`) }, source: src };
   }
   if (id === 'file.batch') {
+    const compiled = compileBricksToPipelinePayload('BatchSideDb', bricks, { simulation: ctx.simulation });
     const r = await callWithRetry(settings, 'POST', '/api/v1/batch/process', {
       folder: String(inp.folder || ''),
       limit: num(prm.limit, 25),
+      runQa: prm.runQa !== false,
+      autoFix: Boolean(prm.autoFix),
+      fallbackLayer: String(prm.fallbackLayer || bOpts.fallbackLayer || 'STRUCTURE'),
+      steps: Array.isArray(compiled.steps) ? compiled.steps : [],
       simulation: ctx.simulation,
     }, bricks);
     const d = isObj(r.data) ? r.data : {};
@@ -763,7 +779,14 @@ function executeCoreLocal(
     case 'layer.audit': out.issues = [{ rule: 'LAY-01', msg: 'Calque « 0 » utilisé pour une polyligne (zone)', severity: 'Majeure' }, { rule: 'LAY-02', msg: 'DEFPOINTS présent avec entité', severity: 'Mineure' }]; break;
     case 'layer.groupBy': { const g: Record<string, number> = {}; firstEntInput().forEach(e => { g[e.layer] = (g[e.layer] || 0) + 1; }); out.groups = g; break; }
     case 'block.list': out.blocks = BLOCK_ROWS.map(b => b.name); break;
-    case 'block.count': { const name = String(prm.blockName || 'PT-A1'); const pool = hasEntInput ? firstEntInput() : ents; out.count = pool.filter(e => e.block === name).length; break; }
+    case 'block.count': {
+      const target = String(prm.blockName ?? inp.blockName ?? 'PT-A1').trim().toLowerCase();
+      const pool = hasEntInput ? firstEntInput() : ents;
+      out.count = target
+        ? pool.filter(e => (e.block || '').trim().toLowerCase() === target).length
+        : 0;
+      break;
+    }
     case 'block.groupBy': { const g: Record<string, number> = {}; firstEntInput().forEach(e => { if (e.block) g[e.block] = (g[e.block] || 0) + 1; }); out.groups = g; break; }
     case 'block.attributes': case 'anno.numbering': out.table = { __type: 'DataTable', rows: firstEntInput().filter(e => e.block || e.mark).map((e, i) => ({ Handle: e.handle, MARK: id === 'anno.numbering' ? `${inp.prefix || 'PT-'}${201 + i}` : (e.mark || '—'), Block: e.block || '—', Layer: e.layer, X: Math.round(e.x), Y: Math.round(e.y) })) }; break;
     case 'block.unused': out.blocks = BLOCK_ROWS.filter(b => b.unused).map(b => b.name); break;
@@ -1035,8 +1058,16 @@ export async function executeNodeAsync(
     // Mode Bridge Réel (Live)
     if (ctx.bridgeSettings?.runMode === 'live') {
       let firstEnts: CadEnt[] = [];
-      for (const k of Object.keys(inp)) { const l = asEnts(inp[k]); if (l.length) { firstEnts = l; break; } }
-      const live = await tryExecuteLive(node, inp, firstEnts, bricks, ctx);
+      let hasEntInput = false;
+      for (const k of Object.keys(inp)) {
+        const v = inp[k];
+        if (v && typeof v === 'object' && (Array.isArray((v as { entities?: unknown }).entities) || 'handle' in (v as object) || (Array.isArray(v) && v.length > 0 && isObj(v[0]) && 'handle' in v[0]))) {
+          firstEnts = asEnts(v);
+          hasEntInput = true;
+          break;
+        }
+      }
+      const live = await tryExecuteLive(node, inp, firstEnts, bricks, ctx, hasEntInput);
       if (live) {
         let outputs = live.outputs;
         const traces: BrickTrace[] = live.traces ? [...live.traces] : [...optionTraces(bricks)];

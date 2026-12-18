@@ -20,6 +20,8 @@ namespace KJL.AutomationStudio.Bridge
     {
         private static readonly object SyncRoot = new object();
         private bool _docEventsHooked;
+        private bool _idleHooked;
+        private long _lastIdleSyncUtcMs;
         public static BridgePlugin Instance { get; private set; }
 
         public BridgeConfig Config { get; private set; }
@@ -91,6 +93,7 @@ namespace KJL.AutomationStudio.Bridge
                 BridgeRuntimeInfo.TargetSeries = TargetSeries;
                 BridgeRuntimeInfo.StartedAtUtc = StartedAtUtc;
                 BridgeRuntimeInfo.IsRealAutoCadHost = true;
+                var ignoredExe = BridgeRuntimeInfo.ExePath;
 
 #if NETCORE_ACAD
                 // Sous .NET 8 / .NET 10, la page de codes Windows-1252 doit etre enregistree explicitement.
@@ -110,12 +113,20 @@ namespace KJL.AutomationStudio.Bridge
                 try
                 {
                     AcadApp.DocumentManager.DocumentActivated += OnDocumentCollectionChanged;
+                    AcadApp.DocumentManager.DocumentBecameCurrent += OnDocumentBecameCurrent;
                     AcadApp.DocumentManager.DocumentCreated += OnDocumentCollectionChanged;
                     AcadApp.DocumentManager.DocumentDestroyed += OnDocumentDestroyed;
                     _docEventsHooked = true;
                 }
                 catch { }
+                try
+                {
+                    AcadApp.Idle += OnApplicationIdle;
+                    _idleHooked = true;
+                }
+                catch { }
                 BridgeRuntimeInfo.TouchActivity();
+                RefreshSessionCacheSafe();
 
                 WriteLine(string.Format(
                     "[KJL-AUTOSTUDIO] {0} v{1} (id={2}, contrat {3}) — {4} — {5}",
@@ -132,11 +143,17 @@ namespace KJL.AutomationStudio.Bridge
         {
             lock (SyncRoot)
             {
+                if (_idleHooked)
+                {
+                    try { AcadApp.Idle -= OnApplicationIdle; } catch { }
+                    _idleHooked = false;
+                }
                 if (_docEventsHooked)
                 {
                     try
                     {
                         AcadApp.DocumentManager.DocumentActivated -= OnDocumentCollectionChanged;
+                        AcadApp.DocumentManager.DocumentBecameCurrent -= OnDocumentBecameCurrent;
                         AcadApp.DocumentManager.DocumentCreated -= OnDocumentCollectionChanged;
                         AcadApp.DocumentManager.DocumentDestroyed -= OnDocumentDestroyed;
                     }
@@ -145,18 +162,45 @@ namespace KJL.AutomationStudio.Bridge
                 }
                 try { if (Server != null) Server.Stop(); } catch { }
                 try { if (Dispatcher != null) Dispatcher.Detach(); } catch { }
+                BridgeSessionCache.Clear();
                 Instance = null;
             }
         }
 
-        private static void OnDocumentCollectionChanged(object sender, Autodesk.AutoCAD.ApplicationServices.DocumentCollectionEventArgs e)
+        private void RefreshSessionCacheSafe()
         {
-            BridgeRuntimeInfo.TouchActivity();
+            try
+            {
+                var svc = CadService as CadBridgeService;
+                if (svc != null) svc.SyncSessionCacheNow();
+            }
+            catch { }
         }
 
-        private static void OnDocumentDestroyed(object sender, Autodesk.AutoCAD.ApplicationServices.DocumentDestroyedEventArgs e)
+        private void OnDocumentCollectionChanged(object sender, Autodesk.AutoCAD.ApplicationServices.DocumentCollectionEventArgs e)
         {
             BridgeRuntimeInfo.TouchActivity();
+            RefreshSessionCacheSafe();
+        }
+
+        private void OnDocumentBecameCurrent(object sender, Autodesk.AutoCAD.ApplicationServices.DocumentCollectionEventArgs e)
+        {
+            BridgeRuntimeInfo.TouchActivity();
+            RefreshSessionCacheSafe();
+        }
+
+        private void OnDocumentDestroyed(object sender, Autodesk.AutoCAD.ApplicationServices.DocumentDestroyedEventArgs e)
+        {
+            BridgeRuntimeInfo.TouchActivity();
+            RefreshSessionCacheSafe();
+        }
+
+        private void OnApplicationIdle(object sender, EventArgs e)
+        {
+            long now = BridgeRuntimeInfo.CurrentUnixMs();
+            if (now - _lastIdleSyncUtcMs < 1000) return;
+            _lastIdleSyncUtcMs = now;
+            RefreshSessionCacheSafe();
         }
 
         public bool StartServerSafe()

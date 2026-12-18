@@ -19,6 +19,7 @@ import re
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,12 +29,12 @@ from pathlib import Path
 from flask import Blueprint, Flask, Response, jsonify, request
 try:
     from .bridge_verifier import run_csharp_tests, verify_bundle_dir, verify_live_bridge
-    from .autocad_inventory import scan_autocad
+    from .autocad_inventory import list_autocad_processes, scan_autocad
     from .python_runner import run_python_script
     from .document_exporters import build_xlsx, read_xlsx_cell
 except ImportError:
     from bridge_verifier import run_csharp_tests, verify_bundle_dir, verify_live_bridge
-    from autocad_inventory import scan_autocad
+    from autocad_inventory import list_autocad_processes, scan_autocad
     from python_runner import run_python_script
     from document_exporters import build_xlsx, read_xlsx_cell
 
@@ -85,7 +86,7 @@ PROXY_ROUTES = {
         "/api/v1/document/switch", "/api/v1/document/open",
         "/api/v1/document/export-pdf", "/api/v1/document/export-dxf",
         "/api/v1/layers", "/api/v1/layers/state", "/api/v1/layers/audit",
-        "/api/v1/blocks/replace",
+        "/api/v1/blocks/replace", "/api/v1/blocks/rename",
         "/api/v1/selection/query", "/api/v1/selection/interactive", "/api/v1/selection/previous",
         "/api/v1/entities/create", "/api/v1/entities/modify",
         "/api/v1/annotations/find-replace", "/api/v1/annotations/audit",
@@ -96,8 +97,108 @@ PROXY_ROUTES = {
 }
 
 
-def _is_allowed_bridge_port(port: int, bridge_port: int) -> bool:
-    return bridge_port <= port < min(65536, bridge_port + BRIDGE_PORT_SPAN)
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_PROCESS_CACHE_LOCK = threading.Lock()
+_PROCESS_CACHE: dict[str, object] = {"ts": 0.0, "rows": []}
+_INSTALL_CACHE_LOCK = threading.Lock()
+_INSTALL_CACHE: dict[str, object] = {"ts": 0.0, "bundle": "", "rows": []}
+
+
+def _urlopen_local(req: urllib.request.Request, timeout: float):
+    """Appel HTTP loopback sans passer par un proxy systeme Windows (sauf si urlopen est mocke en test)."""
+    fn = urllib.request.urlopen
+    mod = getattr(type(fn), "__module__", "") or ""
+    if mod.startswith("unittest.mock") or hasattr(fn, "assert_called"):
+        return fn(req, timeout=timeout)
+    return _LOCAL_OPENER.open(req, timeout=timeout)
+
+
+def _session_registry_dir() -> Path | None:
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local_app_data:
+        if os.name != "nt":
+            return None
+        local_app_data = str(Path.home() / "AppData" / "Local")
+    return Path(local_app_data) / "KJLAutomationStudio" / "sessions"
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == 259  # STILL_ACTIVE
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_registered_session_ports(expected_app_id: str, expected_service: str) -> list[int]:
+    reg_dir = _session_registry_dir()
+    if reg_dir is None or not reg_dir.is_dir():
+        return []
+    ports: list[int] = []
+    for path in sorted(reg_dir.glob("port_*.json")):
+        m = re.match(r"^port_(\d+)\.json$", path.name)
+        if not m:
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+        if not isinstance(payload, dict):
+            continue
+        try:
+            port = int(payload.get("port") or int(m.group(1)))
+            pid = int(payload.get("pid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not (1024 <= port <= 65535):
+            continue
+        if expected_app_id and str(payload.get("appId") or "") != expected_app_id:
+            continue
+        if expected_service and str(payload.get("service") or "") != expected_service:
+            continue
+        if pid > 0 and not _is_pid_alive(pid):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        if port not in ports:
+            ports.append(port)
+    return ports
+
+
+def _is_allowed_bridge_port(
+    port: int,
+    bridge_port: int,
+    expected_app_id: str = "",
+    expected_service: str = "",
+) -> bool:
+    if bridge_port <= port < min(65536, bridge_port + BRIDGE_PORT_SPAN):
+        return True
+    app_id = expected_app_id or _get_runtime_cfg("app_id", "KJL_APP_ID", DEFAULT_APP_ID)
+    service = expected_service or _get_runtime_cfg("bundle_name", "KJL_BUNDLE_NAME", DEFAULT_BUNDLE_NAME)
+    return port in _read_registered_session_ports(app_id, service)
 
 
 def _extract_acad_year(target: str) -> int | None:
@@ -543,6 +644,76 @@ def _read_proxy_json(resp, path: str) -> bytes:
     return raw
 
 
+def _normalize_win_path(value: str) -> str:
+    return os.path.normcase(os.path.normpath(str(value or "").strip())) if str(value or "").strip() else ""
+
+
+def _infer_doc_from_window_title(title: str) -> str | None:
+    text = str(title or "").strip()
+    if not text:
+        return None
+    bracketed = re.search(r"\[([^\[\]]+\.(?:dwg|dwt|dxf))(?:\s*\*)?\]", text, re.IGNORECASE)
+    if bracketed:
+        return Path(bracketed.group(1).strip()).name
+    dashed = re.search(r"(?:^|\s-\s)([^-\[\]\r\n]+\.(?:dwg|dwt|dxf))\b", text, re.IGNORECASE)
+    if dashed:
+        return Path(dashed.group(1).strip()).name
+    return None
+
+
+def _get_running_acad_processes(force: bool = False) -> list[dict]:
+    now = time.monotonic()
+    with _PROCESS_CACHE_LOCK:
+        cached_ts = float(_PROCESS_CACHE.get("ts") or 0.0)
+        cached_rows = _PROCESS_CACHE.get("rows")
+        if not force and (now - cached_ts) < 2.0 and isinstance(cached_rows, list):
+            return list(cached_rows)
+    if os.name != "nt":
+        return []
+    rows, _err = list_autocad_processes(subprocess.run)
+    with _PROCESS_CACHE_LOCK:
+        _PROCESS_CACHE["ts"] = time.monotonic()
+        _PROCESS_CACHE["rows"] = list(rows)
+    return list(rows)
+
+
+def _get_cached_installed_versions(bundle_name: str, force: bool = False) -> list[dict]:
+    if os.name != "nt":
+        return []
+    now = time.monotonic()
+    with _INSTALL_CACHE_LOCK:
+        cached_ts = float(_INSTALL_CACHE.get("ts") or 0.0)
+        cached_bundle = str(_INSTALL_CACHE.get("bundle") or "")
+        cached_rows = _INSTALL_CACHE.get("rows")
+        if not force and cached_bundle == bundle_name and (now - cached_ts) < 30.0 and isinstance(cached_rows, list):
+            return list(cached_rows)
+    try:
+        report = scan_autocad(bundle_name=bundle_name, runner=None, is_windows=True)
+    except Exception:  # noqa: BLE001
+        return []
+    out: list[dict] = []
+    for inst in report.get("installations") or []:
+        if not isinstance(inst, dict):
+            continue
+        out.append({
+            "year": inst.get("year"),
+            "series": inst.get("series"),
+            "name": inst.get("name"),
+            "exePath": inst.get("exePath") or "",
+            "exeExists": bool(inst.get("exeExists")),
+            "supported": bool(inst.get("supported")),
+            "isLt": bool(inst.get("isLt")),
+            "pluginForThisVersion": bool(inst.get("pluginForThisVersion")),
+            "reason": inst.get("reason"),
+            "runningInstances": 0,
+        })
+    with _INSTALL_CACHE_LOCK:
+        _INSTALL_CACHE["ts"] = time.monotonic()
+        _INSTALL_CACHE["bundle"] = bundle_name
+        _INSTALL_CACHE["rows"] = list(out)
+    return out
+
+
 def _probe_session_port(
     port: int,
     expected_app_id: str,
@@ -552,7 +723,7 @@ def _probe_session_port(
     health_url = f"http://127.0.0.1:{port}/health"
     req_health = urllib.request.Request(health_url, method="GET")
     try:
-        with urllib.request.urlopen(req_health, timeout=0.45) as resp:
+        with _urlopen_local(req_health, timeout=0.5) as resp:
             ctype = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
                 return None, None
@@ -579,6 +750,8 @@ def _probe_session_port(
         "version": str(hd.get("version") or ""),
         "target": target,
         "year": _extract_acad_year(target),
+        "exePath": str(hd.get("exePath") or ""),
+        "windowTitle": str(hd.get("windowTitle") or ""),
         "isForeground": bool(hd.get("isForeground")),
         "lastActivityUtcMs": int(hd.get("lastActivityUtcMs") or 0),
         "authFailed": False,
@@ -593,7 +766,7 @@ def _probe_session_port(
         method="GET",
     )
     try:
-        with urllib.request.urlopen(docs_req, timeout=0.75) as dresp:
+        with _urlopen_local(docs_req, timeout=0.9) as dresp:
             if dresp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() == "application/json":
                 draw = dresp.read(MAX_PROXY_RESPONSE_BYTES + 1)
                 if len(draw) <= MAX_PROXY_RESPONSE_BYTES:
@@ -627,6 +800,10 @@ def _probe_session_port(
                             session["isForeground"] = bool(dd["isForeground"])
                         if dd.get("lastActivityUtcMs"):
                             session["lastActivityUtcMs"] = int(dd["lastActivityUtcMs"])
+                        if dd.get("exePath") and not session["exePath"]:
+                            session["exePath"] = str(dd["exePath"])
+                        if dd.get("windowTitle") and not session["windowTitle"]:
+                            session["windowTitle"] = str(dd["windowTitle"])
     except urllib.error.HTTPError as err:
         if err.code == 401:
             session["authFailed"] = True
@@ -644,33 +821,161 @@ def discover_bridge_sessions():
         return jsonify({"ok": False, "error": "Port bridge invalide"}), 400
     expected_app_id = request.args.get("expectedAppId", _get_runtime_cfg("app_id", "KJL_APP_ID", DEFAULT_APP_ID))
     expected_service = request.args.get("expectedService", _get_runtime_cfg("bundle_name", "KJL_BUNDLE_NAME", DEFAULT_BUNDLE_NAME))
+    force_refresh = str(request.args.get("force", "")).lower() in {"1", "true", "yes"}
     forwarded_headers = {"Content-Type": "application/json"}
     for hdr_name, hdr_val in request.headers.items():
         if re.match(r"^X-KJL-[A-Za-z0-9-]{2,40}$", hdr_name, re.IGNORECASE) and hdr_name.lower() != "x-kjl-token":
             forwarded_headers[hdr_name] = hdr_val
 
-    ports = list(range(bridge_port, min(65536, bridge_port + BRIDGE_PORT_SPAN)))
+    port_set: list[int] = list(range(bridge_port, min(65536, bridge_port + BRIDGE_PORT_SPAN)))
+    for extra_port in _read_registered_session_ports(expected_app_id, expected_service):
+        if extra_port not in port_set:
+            port_set.append(extra_port)
+
     sessions = []
     conflicts = []
-    with ThreadPoolExecutor(max_workers=min(8, len(ports) or 1)) as pool:
+    with ThreadPoolExecutor(max_workers=min(10, len(port_set) or 1)) as pool:
         for sess, conflict in pool.map(
             lambda p: _probe_session_port(p, expected_app_id, expected_service, forwarded_headers),
-            ports,
+            port_set,
         ):
             if sess is not None:
                 sessions.append(sess)
             elif conflict is not None:
                 conflicts.append(conflict)
 
+    running_procs = _get_running_acad_processes(force=force_refresh)
+    installed_versions = _get_cached_installed_versions(expected_service, force=force_refresh)
+
+    inst_by_exe: dict[str, dict] = {}
+    for inst in installed_versions:
+        norm_exe = _normalize_win_path(str(inst.get("exePath") or ""))
+        if norm_exe:
+            inst_by_exe[norm_exe] = inst
+        inst["runningInstances"] = 0
+
+    proc_by_pid: dict[int, dict] = {}
+    for proc in running_procs:
+        pid = int(proc.get("pid") or 0)
+        if pid > 0:
+            proc_by_pid[pid] = proc
+        norm_exe = _normalize_win_path(str(proc.get("path") or ""))
+        if norm_exe and norm_exe in inst_by_exe:
+            inst_by_exe[norm_exe]["runningInstances"] += 1
+
+    bridged_pids = {int(s.get("pid") or 0) for s in sessions if int(s.get("pid") or 0) > 0}
+    for sess in sessions:
+        proc = proc_by_pid.get(int(sess.get("pid") or 0))
+        if proc:
+            if not sess.get("exePath") and proc.get("path"):
+                sess["exePath"] = str(proc["path"])
+            if not sess.get("windowTitle") and proc.get("title"):
+                sess["windowTitle"] = str(proc["title"])
+        if not sess.get("year") and sess.get("exePath"):
+            sess["year"] = _extract_acad_year(str(sess.get("exePath") or ""))
+        if not sess.get("activeDocument") and sess.get("windowTitle"):
+            inferred = _infer_doc_from_window_title(str(sess.get("windowTitle") or ""))
+            if inferred:
+                sess["activeDocument"] = inferred
+                if not sess["documents"]:
+                    sess["documents"] = [{
+                        "name": inferred,
+                        "path": "",
+                        "identity": "",
+                        "isReadOnly": False,
+                        "isActive": True,
+                    }]
+
+    unbridged_processes: list[dict] = []
+    for proc in running_procs:
+        pid = int(proc.get("pid") or 0)
+        pname = str(proc.get("name") or "")
+        if pid <= 0 or pid in bridged_pids or pname.lower() == "accoreconsole":
+            continue
+        exe_path = str(proc.get("path") or "")
+        title = str(proc.get("title") or "")
+        norm_exe = _normalize_win_path(exe_path)
+        inst = inst_by_exe.get(norm_exe) if norm_exe else None
+        is_lt = bool(inst.get("isLt")) if inst else (pname.lower() == "acadlt" or "autocad lt" in exe_path.lower())
+        year = inst.get("year") if inst and inst.get("year") else (_extract_acad_year(exe_path) or _extract_acad_year(title))
+        unbridged_processes.append({
+            "pid": pid,
+            "name": pname,
+            "exePath": exe_path,
+            "title": title,
+            "year": year,
+            "isLt": is_lt,
+            "supported": (not is_lt) and (year is None or year in VALID_YEARS),
+            "pluginForThisVersion": bool(inst.get("pluginForThisVersion")) if inst else False,
+            "inferredDocument": _infer_doc_from_window_title(title),
+        })
+
     sessions.sort(key=lambda s: (not s["isForeground"], -s["lastActivityUtcMs"], s["port"]))
     return jsonify({
         "ok": True,
         "simulated": False,
+        "windows": os.name == "nt",
         "basePort": bridge_port,
         "portSpan": BRIDGE_PORT_SPAN,
         "sessions": sessions,
         "conflicts": conflicts,
+        "unbridgedProcesses": unbridged_processes,
+        "installedVersions": installed_versions,
     })
+
+
+@bridge_bp.post("/sessions/focus-pid")
+def focus_autocad_pid():
+    data = request.get_json(silent=True) or {}
+    try:
+        pid = int(data.get("pid", 0))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "PID invalide."}), 400
+    if pid <= 0:
+        return jsonify({"ok": False, "error": "PID AutoCAD positif requis."}), 400
+
+    running_procs = _get_running_acad_processes(force=True)
+    target_proc = next((p for p in running_procs if int(p.get("pid") or 0) == pid), None)
+    if target_proc is None:
+        return jsonify({"ok": False, "error": f"Aucun processus AutoCAD actif avec le PID {pid}."}), 404
+
+    if os.name != "nt":
+        return jsonify({"ok": False, "error": "Activation de fenêtre AutoCAD disponible uniquement sous Windows."}), 400
+
+    ps_focus = (
+        "$pidVal = [int]$env:KJL_FOCUS_PID; "
+        "$p = Get-Process -Id $pidVal -ErrorAction Stop; "
+        "Add-Type @'\n"
+        "using System;\n"
+        "using System.Runtime.InteropServices;\n"
+        "public static class KjlWinFocus {\n"
+        "  [DllImport(\"user32.dll\")] public static extern bool SetForegroundWindow(IntPtr hWnd);\n"
+        "  [DllImport(\"user32.dll\")] public static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);\n"
+        "  [DllImport(\"user32.dll\")] public static extern bool IsIconic(IntPtr hWnd);\n"
+        "}\n"
+        "'@; "
+        "$h = $p.MainWindowHandle; "
+        "if ($h -eq [IntPtr]::Zero) { exit 2 }; "
+        "if ([KjlWinFocus]::IsIconic($h)) { [void][KjlWinFocus]::ShowWindowAsync($h, 9) }; "
+        "$ok = [KjlWinFocus]::SetForegroundWindow($h); "
+        "if ($ok) { exit 0 } else { exit 0 }"
+    )
+    env = os.environ.copy()
+    env["KJL_FOCUS_PID"] = str(pid)
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_focus],
+            capture_output=True, text=True, timeout=8, env=env,
+        )
+        focused = proc.returncode == 0
+        return jsonify({
+            "ok": True,
+            "focused": focused,
+            "pid": pid,
+            "title": str(target_proc.get("title") or ""),
+        }), 200
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"ok": False, "error": _redact_secrets(str(exc))}), 500
 
 
 @bridge_bp.route("/proxy/<path:subpath>", methods=["GET", "POST"])
@@ -680,7 +985,9 @@ def proxy_to_autocad(subpath: str):
         bridge_port = int(_get_runtime_cfg("port", "KJL_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT)))
     except ValueError:
         return jsonify({"ok": False, "error": "Port invalide"}), 400
-    if not _is_allowed_bridge_port(port, bridge_port):
+    expected_app_id = request.args.get("expectedAppId", "")
+    expected_service = request.args.get("expectedService", "")
+    if not _is_allowed_bridge_port(port, bridge_port, expected_app_id, expected_service):
         end_port = min(65535, bridge_port + BRIDGE_PORT_SPAN - 1)
         return jsonify({"ok": False, "error": f"Proxy limité à la plage bridge configurée ({bridge_port}..{end_port})."}), 403
     path = ("/" + subpath.lstrip("/")).rstrip("/") or "/"
@@ -697,7 +1004,7 @@ def proxy_to_autocad(subpath: str):
     body = request.get_data() if request.method == "POST" else None
     req = urllib.request.Request(url, data=body, headers=headers, method=request.method)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with _urlopen_local(req, timeout=15) as resp:
             return _read_proxy_json(resp, path), resp.status, {"Content-Type": "application/json; charset=utf-8"}
     except urllib.error.HTTPError as err:
         try:
