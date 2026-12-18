@@ -51,6 +51,8 @@ import {
   getTargetOptionsByKind,
 } from './utils/cadPattern';
 import { SimSpeedPopover } from './components/SimSpeedPopover';
+import { SequenceChainEditor } from './components/SequenceChainEditor';
+import type { SequenceRunRow } from './utils/sequenceChain';
 import { computeSimulationTimings, formatSpeedBadge, getWireFlowDurationSec } from './utils/simFlow';
 import { BridgeStudio } from './bridge/BridgeStudio';
 import { ACAD_RELEASES, BridgeSettings, DEFAULT_BRIDGE_PORT, migrateLegacyBridgeSettings, resolveEnvPluginsRoot } from './bridge/acadMatrix';
@@ -1472,6 +1474,7 @@ export default function App() {
         const res = await executeNodeAsync(cur, edges, byId, {
           entities,
           layers,
+          blocks,
           simulation,
           confirmDestructive,
           bridgeSettings,
@@ -2770,6 +2773,21 @@ export default function App() {
                       <div className="text-[10px] font-black uppercase tracking-wider text-slate-500 pb-1.5">Paramètres</div>
                       <div className="space-y-2">
                         {selDef.params!.map(p => {
+                          if (selected.defId === 'pipe.sequence' && p.key === 'sequenceJson') {
+                            const lastTrace = selected.outputs?.trace as { rows?: SequenceRunRow[] } | undefined;
+                            return (
+                              <div key={p.key} className="pt-1">
+                                <SequenceChainEditor
+                                  value={String(selected.params[p.key] ?? '')}
+                                  onChange={serialized => updateParam(selected.id, p.key, serialized)}
+                                  rollbackOnError={selected.params.rollbackOnError !== false}
+                                  cadSelector={cadSelectorCtx}
+                                  lastRows={Array.isArray(lastTrace?.rows) ? lastTrace.rows : undefined}
+                                  lastRolledBack={Boolean(selected.outputs?.rolledBack)}
+                                />
+                              </div>
+                            );
+                          }
                           let targetSpec: { kind: CadTargetKind; multi: boolean; defaultMode: 'exact' | 'prefix' | 'contains' } | null = null;
                           if (p.type === 'block') {
                             targetSpec = { kind: 'block', multi: true, defaultMode: selected.defId === 'sel.byBlock' || p.key === 'blockPrefix' ? 'prefix' : 'exact' };
@@ -2783,6 +2801,14 @@ export default function App() {
                             targetSpec = { kind: 'etype', multi: true, defaultMode: 'exact' };
                           } else if (p.type === 'mark') {
                             targetSpec = { kind: 'mark', multi: true, defaultMode: 'contains' };
+                          } else if (selected.defId === 'list.fromPattern' && p.key === 'pattern') {
+                            const src = String(selected.params.source || 'layer');
+                            const k: CadTargetKind = src === 'block' ? 'block' : src === 'etype' ? 'etype' : src === 'mark' ? 'mark' : 'layer';
+                            targetSpec = { kind: k, multi: true, defaultMode: k === 'block' ? 'prefix' : k === 'mark' ? 'contains' : 'exact' };
+                          } else if (selected.defId === 'pipe.forEachList' && p.key === 'targetPattern') {
+                            const tk = String(selected.params.targetKind || 'layer');
+                            const k: CadTargetKind = tk === 'block' ? 'block' : tk === 'etype' ? 'etype' : tk === 'mark' ? 'mark' : 'layer';
+                            targetSpec = { kind: k, multi: true, defaultMode: k === 'block' ? 'prefix' : k === 'mark' ? 'contains' : 'exact' };
                           } else if (selected.defId === 'pipe.branch' && p.key === 'value') {
                             const field = String(selected.params.field || 'layer');
                             const op = String(selected.params.op || 'equals');

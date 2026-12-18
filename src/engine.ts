@@ -8,6 +8,11 @@ import type { BridgeSettings } from './bridge/acadMatrix';
 import { BridgeCallResult, callFlaskDeployer, callLiveEndpoint, downloadXlsxFromBackend, mapDtoToCadEnt } from './bridge/bridgeClient';
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import { hasWildcard, matchesAnyCadPattern } from './utils/cadPattern';
+import type { LiveBlockRow } from './bridge/bridgeClient';
+import {
+  type SequenceTargetKind, compileSequenceToBridgePayload, expandTargetList,
+  parseSequenceSteps, runAtomicForEachList, runAtomicSequence,
+} from './utils/sequenceChain';
 
 export type ExecSource = 'live-direct' | 'live-flask' | 'local-core' | 'demo';
 
@@ -64,6 +69,7 @@ export function topoSort(nodes: WNode[], edges: WEdge[]): string[] | null {
 export interface ExecCtx {
   entities: CadEnt[];
   layers?: LayerRow[];
+  blocks?: LiveBlockRow[];
   simulation: boolean;
   confirmDestructive?: boolean;
   bridge?: { version: string; port: number; target: string; verified: boolean };
@@ -544,6 +550,53 @@ async function tryExecuteLive(
       hasWarning: traces.some(t => t.status === 'warn'),
     };
   }
+  if (id === 'pipe.sequence') {
+    const steps = parseSequenceSteps(prm.sequenceJson);
+    const hasCountOrAudit = steps.some(s => s.enabled && (s.op === 'count' || s.op === 'audit'));
+    if (hasCountOrAudit) return null;
+    const payload = compileSequenceToBridgePayload(String(prm.name || 'Séquence-CAO'), steps, {
+      simulation: ctx.simulation,
+      handles: firstEnts.map(e => e.handle),
+      rollbackOnError: prm.rollbackOnError !== false,
+    });
+    const r = await callWithRetry(settings, 'POST', '/api/v1/pipeline/execute', payload, bricks);
+    const d = isObj(r.data) ? r.data : {};
+    const rawSteps = (Array.isArray(d.steps) ? d.steps : []) as Record<string, unknown>[];
+    const traces: BrickTrace[] = rawSteps.map((s, i) => ({
+      id: String(s.id || `seq_${i + 1}`),
+      brickId: String(s.op || 'seq'),
+      key: 'SEQ',
+      name: String(s.label || s.op || 'Étape'),
+      phase: 'post',
+      status: String(s.status || 'ok') as BrickTrace['status'],
+      inCount: Number(s.inCount ?? 0),
+      outCount: Number(s.outCount ?? 0),
+      summary: String(s.summary || 'OK'),
+      ms: Number(s.elapsedMs ?? 0),
+    }));
+    const traceTable = {
+      __type: 'DataTable',
+      rows: traces.map((t, i) => ({
+        '#': i + 1, Étape: t.name, Élément: '*', Action: t.key,
+        Entrée: t.inCount, Sortie: t.outCount, Statut: d.rolledBack ? 'rollback' : t.status,
+        ms: t.ms, Détail: t.summary,
+      })),
+    };
+    const ok = d.ok === true;
+    const rolledBack = Boolean(d.rolledBack);
+    if (!ok && !rolledBack) {
+      const err = new Error(`Séquence LIVE échouée : ${traces.find(t => t.status === 'error')?.summary || 'erreur étape'}`) as Error & { brickTraces?: BrickTrace[] };
+      err.brickTraces = traces;
+      throw err;
+    }
+    const list = (Array.isArray(d.entities) ? d.entities : []).map(x => mapDtoToCadEnt(x as Record<string, unknown>));
+    return {
+      outputs: { entities: sel(list), trace: traceTable, ok, rolledBack },
+      source: src,
+      traces,
+      hasWarning: !ok || traces.some(t => t.status === 'warn'),
+    };
+  }
   return null;
 }
 
@@ -558,7 +611,7 @@ function executeCoreLocal(
   const layers = ctx.layers || INITIAL_LAYERS;
   const bOpts = compileBricksToBridgeOptions(bricks);
   const id = def.id;
-  const isPipelineNode = id === 'pipe.chain' || id === 'pipe.transaction' || id === 'pipe.foreach';
+  const isPipelineNode = id === 'pipe.chain' || id === 'pipe.transaction' || id === 'pipe.foreach' || id === 'pipe.forEachList' || id === 'pipe.sequence';
   const traces: BrickTrace[] = [];
   let hasWarning = false;
   let highlightHandles: string[] | undefined;
@@ -820,6 +873,20 @@ function executeCoreLocal(
     case 'core.if': out.result = (inp.condition !== false ? inp.ifTrue : inp.ifFalse) ?? inp.ifTrue ?? inp.ifFalse ?? '—'; break;
     case 'core.watch': out.value = inp.value; break;
     case 'core.string': out.result = `${inp.text ?? ''}${inp.value !== undefined ? (Array.isArray((inp.value as { entities?: unknown })?.entities) ? ((inp.value as { entities: unknown[] }).entities.length + ' entités') : String(inp.value)) : ''}`; break;
+    case 'list.fromPattern': {
+      const kind = (String(prm.source || 'layer') as SequenceTargetKind);
+      const pattern = String(prm.pattern ?? '*');
+      const excludeEmpty = Boolean(prm.excludeEmpty);
+      const items = expandTargetList(kind, pattern, {
+        layers,
+        blocks: ctx.blocks,
+        entities: ents,
+        excludeEmpty,
+      });
+      out.list = items;
+      out.count = items.length;
+      break;
+    }
     case 'py.script': {
       const code = String(prm.code || ''); const l = firstEntInput();
       if (/STRUCTURE/.test(code)) out.result = sel(l.filter(e => e.layer === 'STRUCTURE'));
@@ -970,21 +1037,64 @@ function executeCoreLocal(
       out.entities = sel(l); out.valid = valid; break;
     }
     case 'pipe.foreach': {
-      const groups = new Map<string, CadEnt[]>();
-      for (const e of firstEntInput()) {
-        const arr = groups.get(e.layer) || [];
-        arr.push(e); groups.set(e.layer, arr);
+      const seed = hasEntInput ? firstEntInput() : ents;
+      const layerNames = Array.from(new Set(seed.map(e => e.layer)));
+      const res = runAtomicForEachList(seed, layerNames, 'layer', bricks, {
+        layers,
+        rollbackOnError: prm.rollbackOnError !== false,
+      });
+      traces.push(...res.traces);
+      hasWarning = hasWarning || res.hasWarning || !res.ok;
+      out.entities = sel(res.entities);
+      out.summary = { __type: 'DataTable', rows: res.rows };
+      out.ok = res.ok;
+      break;
+    }
+    case 'pipe.forEachList': {
+      const seed = hasEntInput ? firstEntInput() : ents;
+      const kind = (String(prm.targetKind || 'layer') as SequenceTargetKind);
+      const upstream = Array.isArray(inp.list)
+        ? inp.list.map(x => String(x)).filter(Boolean)
+        : [];
+      const items = upstream.length > 0
+        ? upstream
+        : expandTargetList(kind, String(prm.targetPattern ?? '*'), {
+            layers,
+            blocks: ctx.blocks,
+            entities: seed,
+          });
+      const res = runAtomicForEachList(seed, items, kind, bricks, {
+        layers,
+        rollbackOnError: prm.rollbackOnError !== false,
+      });
+      traces.push(...res.traces);
+      hasWarning = hasWarning || res.hasWarning || !res.ok;
+      out.entities = sel(res.entities);
+      out.summary = { __type: 'DataTable', rows: res.rows };
+      out.ok = res.ok;
+      if (!res.ok && res.rolledBack && prm.rollbackOnError === false) {
+        throw new Error(res.error || 'Erreur dans la boucle sur liste');
       }
-      const allOut: CadEnt[] = [];
-      const rows: Record<string, string | number>[] = [];
-      for (const [lay, grp] of groups) {
-        const r = applyBricksToEntities(grp, bricks, { layers });
-        allOut.push(...r.entities);
-        hasWarning = hasWarning || r.hasWarning;
-        rows.push({ Calque: lay, Entrée: grp.length, Sortie: r.entities.length, Briques: r.traces.filter(t => t.status === 'ok').length });
-      }
-      out.entities = sel(allOut);
-      out.summary = { __type: 'DataTable', rows };
+      break;
+    }
+    case 'pipe.sequence': {
+      const seed = hasEntInput ? firstEntInput() : ents;
+      const steps = parseSequenceSteps(prm.sequenceJson);
+      const upstreamList = Array.isArray(inp.list)
+        ? inp.list.map(x => String(x)).filter(Boolean)
+        : undefined;
+      const res = runAtomicSequence(seed, steps, {
+        layers,
+        blocks: ctx.blocks,
+        upstreamList,
+        rollbackOnError: prm.rollbackOnError !== false,
+      });
+      traces.push(...res.traces);
+      hasWarning = hasWarning || res.hasWarning || !res.ok;
+      out.entities = sel(res.entities);
+      out.trace = { __type: 'DataTable', rows: res.rows };
+      out.ok = res.ok;
+      out.rolledBack = res.rolledBack;
       break;
     }
     case 'aux.osnap': {

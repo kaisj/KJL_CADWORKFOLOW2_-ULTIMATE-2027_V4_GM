@@ -28,6 +28,7 @@ await esbuild.build({
     'src/utils/projectBundle.ts',
     'src/utils/blockOptions.ts',
     'src/utils/cadPattern.ts',
+    'src/utils/sequenceChain.ts',
   ],
   outdir,
   bundle: true,
@@ -41,6 +42,7 @@ const { makeBrick, applyBricksToEntities } = await imp('bricks.js');
 const { executeNode, topoSort } = await imp('engine.js');
 const blockOpts = await imp('utils/blockOptions.js');
 const cadPat = await imp('utils/cadPattern.js');
+const seqChain = await imp('utils/sequenceChain.js');
 const { DEFAULT_BRIDGE_SETTINGS } = await imp('bridge/acadMatrix.js');
 const { analyzeSources } = await imp('bridge/verifier.js');
 const qa = await imp('utils/qaEngine.js');
@@ -433,6 +435,77 @@ try {
     assert.ok(cadServiceSrc.includes('MatchesAnyCadPattern') && cadServiceSrc.includes('MatchesAnyPatternSet'));
     const csprojSrc = fs.readFileSync('autocad_plugin/KJLAutomationStudioBridge/KJLAutomationStudioBridge.csproj', 'utf8');
     assert.deepEqual(analyzeSources({ cadService: cadServiceSrc, csproj: csprojSrc }, [2015, 2023, 2025, 2027]), []);
+  });
+
+  await test('Enchaînement de listes & séquences (list.fromPattern, pipe.forEachList, pipe.sequence) + rollback global atomique', () => {
+    const ents = [
+      { handle: 'E1', type: 'INSERT', layer: 'DEFPOINTS', block: 'PT-A1', mark: '', x: 0, y: 0, z: 10, length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0 },
+      { handle: 'E2', type: 'INSERT', layer: 'PT-STRUCT', block: 'PT-B2', mark: '', x: 20, y: 0, z: 5, length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0 },
+      { handle: 'E3', type: 'LINE', layer: 'ARCHI', block: '', mark: '', x: 50, y: 0, z: 0, length: 100, area: 0, color: '#fff', lt: 'Continuous', rot: 0 },
+    ];
+    const sampleLayers = [
+      { name: 'DEFPOINTS', color: '#f87171', on: true, locked: false, frozen: false, count: 1 },
+      { name: 'PT-STRUCT', color: '#22d3ee', on: true, locked: false, frozen: false, count: 1 },
+      { name: 'ARCHI', color: '#fbbf24', on: true, locked: false, frozen: false, count: 1 },
+    ];
+    const sampleBlocks = [
+      { name: '*Model_Space', count: 10, attrs: '—', dyn: false, unused: false },
+      { name: 'PT-A1', count: 1, attrs: 'MARK', dyn: false, unused: false },
+      { name: 'PT-B2', count: 1, attrs: 'MARK', dyn: false, unused: false },
+      { name: 'PORTE-90', count: 0, attrs: '—', dyn: false, unused: true },
+    ];
+
+    // 1. Expansion joker via list.fromPattern
+    const nList = { id: 'l1', defId: 'list.fromPattern', x: 0, y: 0, params: { source: 'block', pattern: 'PT-*', excludeEmpty: false }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    const lRes = executeNode(nList, [], new Map([['l1', nList]]), { entities: ents, layers: sampleLayers, blocks: sampleBlocks, simulation: true });
+    assert.deepEqual(lRes.list, ['PT-A1', 'PT-B2']);
+    assert.equal(lRes.count, 2);
+
+    // 2. Séquence d'actions nominale : changeLayer + flatten + renumber + guard OK
+    const okSteps = [
+      seqChain.makeSequenceStep({ id: 's1', label: 'Repli DEFPOINTS', op: 'changeLayer', targetKind: 'layer', targetPattern: 'DEFPOINTS', destLayer: 'PT-STRUCT' }),
+      seqChain.makeSequenceStep({ id: 's2', label: 'Aplatir PT-STRUCT', op: 'flatten', targetKind: 'layer', targetPattern: 'PT-STRUCT', targetZ: 0 }),
+      seqChain.makeSequenceStep({ id: 's3', label: 'Renuméroter PT-*', op: 'renumber', targetKind: 'block', targetPattern: 'PT-*', prefix: 'PT-', start: 201 }),
+      seqChain.makeSequenceStep({ id: 's4', label: 'Garde PT-STRUCT', op: 'guard', targetKind: 'layer', targetPattern: 'PT-STRUCT', minCount: 2, maxCount: 0 }),
+    ];
+    const nSeqOk = { id: 'sq1', defId: 'pipe.sequence', x: 0, y: 0, params: { name: 'Std', rollbackOnError: true, sequenceJson: seqChain.serializeSequenceSteps(okSteps) }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    const seqOk = executeNode(nSeqOk, [], new Map([['sq1', nSeqOk]]), { entities: ents, layers: sampleLayers, blocks: sampleBlocks, simulation: true });
+    assert.equal(seqOk.ok, true);
+    assert.equal(seqOk.rolledBack, false);
+    assert.equal(seqOk.entities.entities[0].layer, 'PT-STRUCT');
+    assert.equal(seqOk.entities.entities[0].z, 0);
+    assert.equal(seqOk.entities.entities[0].mark, 'PT-201');
+    assert.equal(seqOk.trace.rows.length >= 4, true);
+
+    // 3. Rollback global atomique : la garde sur étape 2 échoue -> étape 1 ANNULÉE !
+    const failSteps = [
+      seqChain.makeSequenceStep({ id: 'f1', label: 'Repli DEFPOINTS', op: 'changeLayer', targetKind: 'layer', targetPattern: 'DEFPOINTS', destLayer: 'ARCHI' }),
+      seqChain.makeSequenceStep({ id: 'f2', label: 'Garde impossible', op: 'guard', targetKind: 'block', targetPattern: 'INEXISTANT-*', minCount: 1, maxCount: 0 }),
+    ];
+    const nSeqFail = { id: 'sq2', defId: 'pipe.sequence', x: 0, y: 0, params: { name: 'Fail', rollbackOnError: true, sequenceJson: seqChain.serializeSequenceSteps(failSteps) }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    const seqFail = executeNode(nSeqFail, [], new Map([['sq2', nSeqFail]]), { entities: ents, layers: sampleLayers, blocks: sampleBlocks, simulation: true });
+    assert.equal(seqFail.ok, false);
+    assert.equal(seqFail.rolledBack, true);
+    assert.equal(seqFail.entities.entities[0].layer, 'DEFPOINTS', 'Le calque initial doit être restauré intégralement après rollback !');
+    assert.ok(seqFail.trace.rows.every(r => r.Statut === 'rollback'), 'Toutes les lignes exécutées doivent refléter le rollback atomique');
+
+    // 4. Compilation payload Bridge atomique
+    const bridgePayload = seqChain.compileSequenceToBridgePayload('Std', okSteps, { simulation: true, rollbackOnError: true });
+    assert.equal(bridgePayload.atomic, true);
+    assert.equal(bridgePayload.rollbackOnError, true);
+    assert.equal(bridgePayload.stopOnError, true);
+
+    // 5. Boucle ForEachList pilotée par liste amont + rollback atomique
+    const nListSrc = { id: 'ls', defId: 'list.fromPattern', x: 0, y: 0, params: { source: 'block', pattern: 'PT-*' }, bricks: [], state: 'success', outputs: { list: ['PT-A1', 'PT-B2'], count: 2 }, inputs: {} };
+    const nFe = {
+      id: 'fe1', defId: 'pipe.forEachList', x: 200, y: 0,
+      params: { targetKind: 'block', targetPattern: '', rollbackOnError: true },
+      bricks: [makeBrick('mod.flatten', { targetZ: 0 })],
+      state: 'idle', outputs: {}, inputs: {},
+    };
+    const feRes = executeNode(nFe, [{ id: 'e1', from: 'ls', fromPort: 'list', to: 'fe1', toPort: 'list' }], new Map([['ls', nListSrc], ['fe1', nFe]]), { entities: ents, layers: sampleLayers, blocks: sampleBlocks, simulation: true });
+    assert.equal(feRes.ok, true);
+    assert.equal(feRes.summary.rows.length, 2);
   });
 
   console.log(`\n✓ Tous les tests Phase 3 ont réussi (${passed}/${passed}).\n`);
