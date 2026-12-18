@@ -7,6 +7,7 @@ import {
   Clock, Zap, Loader2, PlugZap, Server, Database, Sparkles, Info,
   FileText, GitBranch, Blocks, RefreshCw, Palette, PanelLeftClose, PanelLeftOpen, PanelRightClose,
   PanelRightOpen, FolderKanban, FilePlus2, Broom, CircleDot, FolderArchive, Gauge,
+  AlertTriangle, XCircle, HelpCircle,
 } from 'lucide-react';
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import {
@@ -29,6 +30,13 @@ import {
 import { StepDebuggerBar } from './components/StepDebuggerBar';
 import { PortDataInspector } from './components/PortDataInspector';
 import { ProjectManagerModal } from './components/ProjectManagerModal';
+import { HelpCenter } from './components/HelpCenter';
+import { GuidedTour } from './components/GuidedTour';
+import { HelpTip } from './components/HelpTip';
+import {
+  HELP_TOURS, loadHelpProgress, saveHelpProgress,
+  type HelpActionId, type HelpProgress, type HelpSectionId, type HelpTour,
+} from './help/helpData';
 import {
   type QaProfile, BUILTIN_QA_PROFILES, cloneQaProfile, evaluateLocalQaWithProfile,
   loadActiveQaProfileId, loadAllQaProfiles, saveActiveQaProfileId, saveCustomQaProfiles,
@@ -391,6 +399,64 @@ export default function App() {
   const [pipelineNodeId, setPipelineNodeId] = useState<string | null>(null);
   const [brickDropTarget, setBrickDropTarget] = useState<string | null>(null);
   const [showNlp, setShowNlp] = useState(false);
+  const [showHelp, setShowHelp] = useState(false);
+  const [helpSection, setHelpSection] = useState<HelpSectionId>('guides');
+  const [helpGuideId, setHelpGuideId] = useState<string | undefined>(undefined);
+  const [activeTourId, setActiveTourId] = useState<HelpTour['id'] | null>(null);
+  const [helpProgress, setHelpProgress] = useState<HelpProgress>(() => loadHelpProgress());
+  const openHelp = (section: HelpSectionId = 'guides', guideId?: string) => {
+    setHelpSection(section);
+    setHelpGuideId(guideId);
+    setShowHelp(true);
+  };
+  const toggleGuideRead = (guideId: string) => {
+    setHelpProgress(prev => {
+      const exists = prev.readGuides.includes(guideId);
+      const next: HelpProgress = {
+        ...prev,
+        readGuides: exists ? prev.readGuides.filter(id => id !== guideId) : [...prev.readGuides, guideId],
+      };
+      saveHelpProgress(next);
+      return next;
+    });
+  };
+  const completeTour = (tourId: HelpTour['id']) => {
+    setActiveTourId(null);
+    setHelpProgress(prev => {
+      if (prev.completedTours.includes(tourId)) return prev;
+      const next: HelpProgress = {
+        ...prev,
+        completedTours: [...prev.completedTours, tourId],
+      };
+      saveHelpProgress(next);
+      return next;
+    });
+    log('Visite guidée terminée — rouvrez-la à tout moment via Aide (F1).', 'success');
+  };
+  const resetHelpProgress = () => {
+    const next: HelpProgress = { readGuides: [], completedTours: [] };
+    setHelpProgress(next);
+    saveHelpProgress(next);
+  };
+  const handleHelpAction = (action: HelpActionId) => {
+    if (action === 'open-nlp') { setShowNlp(true); return; }
+    if (action === 'open-connector') { setShowConnector(true); return; }
+    if (action === 'open-bridge') { setMode('bridge'); return; }
+    if (action === 'open-projects') { setShowProjectModal(true); return; }
+    if (action === 'open-sim-speed') { setShowTheme(false); setShowTemplates(false); setShowSimSpeed(true); return; }
+    if (action === 'fit-view') { setMode('workflow'); fitView(); return; }
+    if (action === 'start-tour-welcome' || action === 'start-tour-live' || action === 'start-tour-debug') {
+      setMode('workflow');
+      if (action === 'start-tour-welcome') {
+        workspacePrefs.update({ leftCollapsed: false, rightCollapsed: false });
+        setActiveTourId('welcome');
+      } else if (action === 'start-tour-live') {
+        setActiveTourId('live-bridge');
+      } else {
+        setActiveTourId('debugger');
+      }
+    }
+  };
   const [liveDocName, setLiveDocName] = useState<string | null>(null);
   const [liveSessions, setLiveSessions] = useState<LiveCadSession[]>([]);
   const [unbridgedProcesses, setUnbridgedProcesses] = useState<UnbridgedCadProcess[]>([]);
@@ -594,7 +660,11 @@ export default function App() {
   }, [selectedIds, mode]);
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setShowNlp(v => !v); }
+      const tag = (e.target as HTMLElement)?.tagName;
+      const editing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setShowNlp(v => !v); return; }
+      if (e.key === 'F1') { e.preventDefault(); setShowHelp(v => !v); return; }
+      if (!editing && !e.ctrlKey && !e.metaKey && !e.altKey && e.key === '?') { e.preventDefault(); setShowHelp(v => !v); }
     };
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
@@ -1566,6 +1636,8 @@ export default function App() {
         if (dialogService.getCurrent()) return;
         if (editing) { (e.target as HTMLElement).blur?.(); return; }
         if (selectionBox) { marqueeCleanupRef.current?.(); setSelectionBox(null); }
+        else if (activeTourId) setActiveTourId(null);
+        else if (showHelp) setShowHelp(false);
         else if (ctxMenu) setCtxMenu(null);
         else if (wire) setWire(null);
         else if (showProjectModal) setShowProjectModal(false);
@@ -1612,7 +1684,7 @@ export default function App() {
     window.addEventListener('keydown', h);
     return () => window.removeEventListener('keydown', h);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mode, selectedId, selectedIds, selectedEdgeId, selectionBox, nodes, edges, connected, simulation, running, debugState, ctxMenu, wire, showProjectModal, showConnector, showTheme, showTemplates, showNlp, pipelineNodeId, prefs.leftCollapsed, prefs.rightCollapsed]);
+  }, [mode, selectedId, selectedIds, selectedEdgeId, selectionBox, nodes, edges, connected, simulation, running, debugState, ctxMenu, wire, showProjectModal, showConnector, showTheme, showTemplates, showNlp, showHelp, activeTourId, pipelineNodeId, prefs.leftCollapsed, prefs.rightCollapsed]);
 
   const buildCurrentProjectBundle = (): KjlProjectBundle => buildProjectBundle({
     workflowName,
@@ -1794,6 +1866,7 @@ export default function App() {
           <button title="Exporter .kjlflow.json (workflow seul)" onClick={exportWorkflow} className="kjl-btn-icon !w-7 !h-7"><Save size={14} /></button>
           <button title="Importer .kjlproject.json ou .kjlflow.json" onClick={() => fileRef.current?.click()} className="kjl-btn-icon !w-7 !h-7"><Upload size={14} /></button>
           <button
+            data-tour="header-project"
             title="Projet complet (.kjlproject.json) & Instantanés locaux"
             onClick={() => setShowProjectModal(true)}
             className={`kjl-btn-icon !w-auto !px-2 !h-7 gap-1 text-[10.5px] font-bold ${showProjectModal ? 'bg-cyan-500/20 text-cyan-200' : 'text-cyan-300'}`}
@@ -1807,12 +1880,13 @@ export default function App() {
           <input ref={fileRef} type="file" accept=".json,.kjlflow.json,.kjlproject.json" className="hidden" onChange={e => { const f = e.target.files?.[0]; if (f) importWorkflow(f); e.target.value = ''; }} />
         </div>
         <div className="flex-1 min-w-2" />
-        <button onClick={() => setSimulation(s => { log(s ? 'Mode ÉCRITURE activé — les écritures DWG seront transactionnelles et confirmées si destructives' : 'Mode DRY-RUN — aucune modification du DWG', s ? 'warn' : 'info'); return !s; })}
+        <button data-tour="header-dryrun" onClick={() => setSimulation(s => { log(s ? 'Mode ÉCRITURE activé — les écritures DWG seront transactionnelles et confirmées si destructives' : 'Mode DRY-RUN — aucune modification du DWG', s ? 'warn' : 'info'); return !s; })}
           className={`kjl-btn hidden sm:inline-flex !py-1.5 !px-2.5 !text-[10.5px] ${simulation ? 'bg-amber-500/14 text-amber-300 border-amber-500/40 hover:bg-amber-500/22' : 'bg-rose-500/14 text-rose-300 border-rose-500/40 hover:bg-rose-500/22'}`}
           title="Dry-run ne modifie jamais le dessin">
           {simulation ? <Eye size={12} /> : <Zap size={12} />}{simulation ? 'DRY-RUN' : 'ÉCRITURE'}
         </button>
         <button
+          data-tour="header-speed"
           onClick={() => { setShowTheme(false); setShowTemplates(false); setShowSimSpeed(v => !v); }}
           className={`kjl-btn hidden sm:inline-flex !py-1.5 !px-2 !text-[10.5px] font-mono tabular-nums shrink-0 ${
             showSimSpeed ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200' : 'kjl-btn-ghost text-slate-300'
@@ -1823,18 +1897,19 @@ export default function App() {
           <Gauge size={12} className="text-cyan-300" />
           <span>{formatSpeedBadge(prefs.simStepMs)}</span>
         </button>
-        <button onClick={() => setShowNlp(true)} title="Assistant NLP : décrivez un workflow en français (Ctrl+K)" className="kjl-btn kjl-btn-accent-soft !py-1.5 !px-2.5 shrink-0">
+        <button data-tour="header-nlp" onClick={() => setShowNlp(true)} title="Assistant NLP : décrivez un workflow en français (Ctrl+K)" className="kjl-btn kjl-btn-accent-soft !py-1.5 !px-2.5 shrink-0">
           <Sparkles size={13} className="text-cyan-300" />
           <span className="hidden md:inline">Assistant</span>
           <kbd className="kjl-kbd hidden lg:inline-flex">Ctrl K</kbd>
         </button>
-        <button onClick={() => void executeGraph('step')} disabled={running || mode !== 'workflow'} title="Debug pas à pas" className="kjl-btn kjl-btn-ghost hidden sm:inline-flex !py-1.5 !px-2.5">
+        <button data-tour="header-debug" onClick={() => void executeGraph('step')} disabled={running || mode !== 'workflow'} title="Debug pas à pas" className="kjl-btn kjl-btn-ghost hidden sm:inline-flex !py-1.5 !px-2.5">
           <Bug size={13} />Debug
         </button>
         {running
-          ? <button onClick={stopRun} className="kjl-btn kjl-btn-danger !py-1.5 !px-3.5 shrink-0"><Square size={12} />Arrêter</button>
-          : <button onClick={() => void executeGraph('all')} disabled={mode !== 'workflow'} title="Exécuter tout le graphe (Ctrl+Entrée)" className="kjl-btn kjl-btn-primary !py-1.5 !px-3.5 shrink-0"><Play size={12} />Exécuter</button>}
+          ? <button data-tour="header-run" onClick={stopRun} className="kjl-btn kjl-btn-danger !py-1.5 !px-3.5 shrink-0"><Square size={12} />Arrêter</button>
+          : <button data-tour="header-run" onClick={() => void executeGraph('all')} disabled={mode !== 'workflow'} title="Exécuter tout le graphe (Ctrl+Entrée)" className="kjl-btn kjl-btn-primary !py-1.5 !px-3.5 shrink-0"><Play size={12} />Exécuter</button>}
         <button
+          data-tour="header-bridge"
           onClick={() => setMode(m => m === 'bridge' ? 'workflow' : 'bridge')}
           title="Compiler, vérifier (10 gates) et déployer le plugin Bridge C# (AutoCAD 2015–2027)"
           className={`kjl-btn !py-1.5 !px-2.5 shrink-0 ${mode === 'bridge' ? 'bg-cyan-500/20 border-cyan-400/60 text-cyan-200' : 'kjl-btn-ghost'}`}
@@ -1842,7 +1917,7 @@ export default function App() {
           <Cpu size={13} className="text-cyan-300" />
           <span className="hidden sm:inline">{mode === 'bridge' ? '← Workflow' : 'Bridge C#'}</span>
         </button>
-        <button onClick={() => setShowConnector(true)} title="Connecteur AutoCAD — basculer Démo / Bridge Réel (HTTP 127.0.0.1)"
+        <button data-tour="header-connector" onClick={() => setShowConnector(true)} title="Connecteur AutoCAD — basculer Démo / Bridge Réel (HTTP 127.0.0.1)"
           className={`kjl-btn !py-1.5 !px-2.5 !text-[10.5px] shrink-0 ${
             isLiveMode
               ? (connected ? 'bg-emerald-500/14 border-emerald-500/45 text-emerald-200 hover:bg-emerald-500/22' : 'bg-rose-500/14 border-rose-500/45 text-rose-200 hover:bg-rose-500/22')
@@ -1865,6 +1940,16 @@ export default function App() {
             <span className="w-2.5 h-2.5 rounded-full border border-slate-900" style={{ background: theme.swatches[2] }} />
             <span className="w-2.5 h-2.5 rounded-full border border-slate-900" style={{ background: theme.swatches[3] }} />
           </span>
+        </button>
+        <button
+          data-tour="help-btn"
+          onClick={() => openHelp('guides')}
+          title="Centre d’aide, testeur de jokers & visites guidées (F1 ou ?)"
+          aria-label="Ouvrir le centre d’aide"
+          className={`kjl-btn kjl-btn-ghost !py-1.5 !px-2 shrink-0 ${showHelp ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200' : ''}`}
+        >
+          <HelpCircle size={13} className="text-cyan-300" />
+          <span className="hidden xl:inline text-[11px]">Aide</span>
         </button>
         {running && (
           <div className="kjl-run-bar">
@@ -1918,6 +2003,13 @@ export default function App() {
           Templates
           <ChevronDown size={11} className={`transition-transform duration-150 ${showTemplates ? 'rotate-180' : ''}`} />
         </button>
+        <HelpTip
+          align="left"
+          title="Démarrer vite & cibler avec * ?"
+          body="Choisissez un modèle prêt à l’emploi ou glissez des nœuds sur le canvas. Utilisez * et ? dans les champs calques/blocs pour cibler un préfixe, suffixe ou motif multiple."
+          actionLabel="Ouvrir le testeur * ?"
+          onAction={() => openHelp('wildcards')}
+        />
         <span className="w-px h-4 bg-slate-800 mx-0.5 shrink-0 hidden sm:block" />
         <div className="hidden sm:flex items-center gap-1">
           {templateEntries.filter(t => t.pinned).map(t => (
@@ -1981,7 +2073,7 @@ export default function App() {
         {/* library */}
         {mode === 'workflow' && !prefs.leftCollapsed && (
           <>
-          <aside style={{ width: prefs.leftWidth }} className="shrink-0 bg-[#0a101d] flex flex-col min-h-0 z-10">
+          <aside data-tour="library-panel" style={{ width: prefs.leftWidth }} className="shrink-0 bg-[#0a101d] flex flex-col min-h-0 z-10">
             <div className="p-2.5 border-b border-slate-800/80 space-y-2">
               <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[#070d19] border border-slate-800 text-[10.5px] font-bold">
                 <button onClick={() => setLibTab('nodes')} className={`py-1 rounded-md transition-colors ${libTab === 'nodes' ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/35' : 'text-slate-400 hover:text-slate-200'}`}>
@@ -2088,7 +2180,7 @@ export default function App() {
         {/* center */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0">
           {mode === 'workflow' ? (
-            <div ref={canvasRef} onPointerDown={onCanvasPointerDown} onContextMenu={onCanvasContextMenu} onWheel={onWheel}
+            <div data-tour="canvas-area" ref={canvasRef} onPointerDown={onCanvasPointerDown} onContextMenu={onCanvasContextMenu} onWheel={onWheel}
               onDragOver={e => e.preventDefault()}
               onDrop={e => {
                 e.preventDefault();
@@ -2267,12 +2359,98 @@ export default function App() {
                             <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
                           </button>
                         )}
-                        <span className={`text-[7.5px] font-black px-1 py-0.5 rounded shrink-0 ${n.execSource?.startsWith('live') ? 'bg-emerald-500/25 text-emerald-200' : 'bg-black/40 text-slate-400'}`}>
-                          {n.execSource?.startsWith('live') ? 'LIVE' : def.engine}
-                        </span>
-                        {n.state === 'running' ? <Loader2 size={12} className="text-cyan-300 animate-spin shrink-0" />
-                          : isReceiving ? <span className="w-2 h-2 rounded-full shrink-0 bg-cyan-300 pulse-dot" title="Réception du flux" />
-                            : <span className={`w-2 h-2 rounded-full shrink-0 ${isWaiting || isPausedHere ? 'pulse-dot' : ''}`} style={{ background: isPausedHere ? '#fbbf24' : isWaiting ? '#fbbf24' : stateDot(n.state) }} title={isPausedHere ? 'En pause (Débogueur)' : isWaiting ? 'En attente de confirmation' : n.state} />}
+                        {(() => {
+                          const statusKey = n.state === 'running' ? 'running'
+                            : isPausedHere ? 'paused'
+                              : isWaiting ? 'waiting'
+                                : isReceiving ? 'receiving'
+                                  : n.state;
+                          const statusMeta: Record<string, { label: string; title: string; pulse?: boolean }> = {
+                            idle: { label: 'PRÊT', title: 'Exécuter ce nœud maintenant' },
+                            ready: { label: 'PRÊT', title: 'En attente d’exécution — cliquer pour lancer' },
+                            running: { label: 'EXÉC.', title: 'Exécution en cours…' },
+                            receiving: { label: 'FLUX', title: 'Réception des données entrantes…', pulse: true },
+                            waiting: { label: 'ATT.', title: 'En attente de confirmation — cliquer pour inspecter', pulse: true },
+                            paused: { label: 'PAUSE', title: 'En pause sur un point d’arrêt — cliquer pour inspecter', pulse: true },
+                            success: { label: 'OK', title: `Exécuté avec succès${n.ms !== undefined ? ` (${n.ms} ms)` : ''} — cliquer pour relancer` },
+                            warning: { label: 'WARN', title: 'Exécuté avec avertissement — cliquer pour inspecter' },
+                            error: { label: 'ERR.', title: 'Erreur d’exécution — cliquer pour réessayer' },
+                            skipped: { label: 'IGN.', title: 'Nœud ignoré — cliquer pour exécuter' },
+                          };
+                          const meta = statusMeta[statusKey] || statusMeta.idle;
+                          const isLiveNode = n.execSource?.startsWith('live');
+                          const syncKey = bridgeSettings.runMode !== 'live'
+                            ? 'demo'
+                            : n.state === 'running'
+                              ? 'syncing'
+                              : connected && isLiveNode
+                                ? 'live'
+                                : connected
+                                  ? 'connected'
+                                  : 'offline';
+                          const syncTitle = syncKey === 'syncing'
+                            ? 'Synchronisation AutoCAD en cours…'
+                            : syncKey === 'live'
+                              ? 'Synchronisé en direct avec AutoCAD — cliquer pour resynchroniser'
+                              : syncKey === 'connected'
+                                ? 'Bridge AutoCAD connecté — cliquer pour synchroniser le DWG'
+                                : syncKey === 'offline'
+                                  ? 'Bridge AutoCAD hors-ligne — cliquer pour tenter la synchronisation'
+                                  : `Mode démo local (${def.engine}) — aucune sync AutoCAD`;
+                          const handleStatusClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+                            e.stopPropagation();
+                            if (statusKey === 'paused' || statusKey === 'waiting' || statusKey === 'warning' || statusKey === 'receiving') {
+                              setSelectedId(n.id);
+                              return;
+                            }
+                            if (statusKey !== 'running') {
+                              void executeGraph('selected', n.id);
+                            }
+                          };
+                          const handleSyncClick = (e: React.MouseEvent<HTMLButtonElement>) => {
+                            e.stopPropagation();
+                            if (bridgeSettings.runMode === 'live') {
+                              void syncLiveDwg();
+                            } else {
+                              setSelectedId(n.id);
+                            }
+                          };
+                          return (
+                            <div data-nodrag="1" className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                data-nodrag="1"
+                                data-sync={syncKey}
+                                onClick={handleSyncClick}
+                                title={syncTitle}
+                                aria-label={syncTitle}
+                                className="kjl-sync-indicator"
+                              >
+                                <span className="kjl-sync-dot" />
+                              </button>
+                              <button
+                                type="button"
+                                data-nodrag="1"
+                                data-status={statusKey}
+                                disabled={statusKey === 'running'}
+                                onClick={handleStatusClick}
+                                title={meta.title}
+                                aria-label={`${meta.label} — ${meta.title}`}
+                                className={`kjl-node-status-btn ${meta.pulse ? 'pulse-dot' : ''}`}
+                              >
+                                {statusKey === 'running' ? <Loader2 size={9} className="animate-spin shrink-0" />
+                                  : statusKey === 'success' ? <CheckCircle2 size={9} className="shrink-0" />
+                                    : statusKey === 'warning' ? <AlertTriangle size={9} className="shrink-0" />
+                                      : statusKey === 'error' ? <XCircle size={9} className="shrink-0" />
+                                        : statusKey === 'paused' ? <CircleDot size={9} className="shrink-0" />
+                                          : statusKey === 'waiting' ? <Clock size={9} className="shrink-0" />
+                                            : statusKey === 'receiving' ? <Zap size={9} className="shrink-0" />
+                                              : <Play size={8} className="shrink-0" />}
+                                <span>{meta.label}</span>
+                              </button>
+                            </div>
+                          );
+                        })()}
                         {n.state === 'running' && prefs.smartAnimations && <div className="kjl-node-run-strip" />}
                       </div>
                       <div className="rounded-b-[11px] px-1.5 pt-1.5 pb-1.5 text-slate-300">
@@ -2719,7 +2897,7 @@ export default function App() {
             onDoubleClick={() => workspacePrefs.update({ rightWidth: DEFAULT_WORKSPACE_PREFS.rightWidth })}
             title="Glisser pour redimensionner l’inspecteur · double-clic pour réinitialiser"
           />
-          <aside style={{ width: prefs.rightWidth }} className="shrink-0 bg-[#0a101d] flex flex-col min-h-0 z-10">
+          <aside data-tour="inspector-panel" style={{ width: prefs.rightWidth }} className="shrink-0 bg-[#0a101d] flex flex-col min-h-0 z-10">
             {selected && selDef ? (
               <>
                 <div className="px-3 py-2.5 border-b border-slate-800/80" style={{ background: `linear-gradient(135deg, ${catColor(selDef.cat)}22, transparent)` }}>
@@ -2951,8 +3129,11 @@ export default function App() {
                     <div key={s}><div className="flex items-center gap-2 text-[11px]"><span className={`w-2 h-2 rounded-full ${connected ? 'bg-emerald-400' : isLiveMode ? 'bg-rose-400' : 'bg-amber-400'}`} /><span className="text-slate-300">{s}</span></div>{i < a.length - 1 && <div className="ml-[3.5px] h-2.5 w-px bg-slate-700" />}</div>))}
                 </section>
                 <section>
-                  <div className="text-[10px] font-black uppercase tracking-wider text-slate-500 pb-1.5">Raccourcis</div>
-                  {[['Ctrl + K', 'Assistant NLP'], ['Ctrl + Entrée', 'Exécuter tout le graphe'], ['Ctrl + Z / Y', 'Annuler / Rétablir'], ['Ctrl + D', 'Dupliquer le nœud'], ['Ctrl + B', 'Masquer/afficher panneaux'], ['F / L', 'Ajuster vue / Auto-layout'], ['Suppr', 'Supprimer nœud ou lien'], ['Échap', 'Fermer / désélectionner']].map(([k, v]) => (
+                  <div className="flex items-center justify-between pb-1.5">
+                    <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Raccourcis</span>
+                    <button onClick={() => openHelp('shortcuts')} className="text-[10px] font-semibold text-cyan-300 hover:underline">Tout voir →</button>
+                  </div>
+                  {[['F1 / ?', 'Centre d’aide'], ['Ctrl + K', 'Assistant NLP'], ['Ctrl + Entrée', 'Exécuter tout le graphe'], ['Ctrl + Z / Y', 'Annuler / Rétablir'], ['Ctrl + D', 'Dupliquer le nœud'], ['Ctrl + B', 'Masquer/afficher panneaux'], ['F / L', 'Ajuster vue / Auto-layout'], ['Suppr', 'Supprimer nœud ou lien'], ['Échap', 'Fermer / désélectionner']].map(([k, v]) => (
                     <div key={k} className="flex gap-2 py-0.5 text-[11px]"><span className="font-mono text-cyan-300 w-28 shrink-0">{k}</span><span className="text-slate-400">{v}</span></div>))}
                 </section>
                 <section className="rounded-lg border border-cyan-500/25 bg-cyan-500/5 p-3 text-[11px] leading-relaxed text-cyan-100/80">
@@ -2988,6 +3169,13 @@ export default function App() {
             <div className="flex items-center gap-2.5 px-4 py-3.5 border-b border-slate-800">
               <div className="w-9 h-9 rounded-lg bg-cyan-500/15 text-cyan-300 flex items-center justify-center"><PlugZap size={17} /></div>
               <div className="flex-1"><div className="font-bold text-sm">Connecteur AutoCAD</div><div className="text-[11px] text-slate-500">Architecture existante préservée — loopback 127.0.0.1, pas de COM de convenance.</div></div>
+              <button
+                onClick={() => { setShowConnector(false); openHelp('troubleshoot'); }}
+                className="text-[11px] font-medium text-cyan-300 hover:underline px-2 py-1 shrink-0"
+                title="Ouvrir le guide de dépannage Bridge"
+              >
+                Aide ?
+              </button>
               <button onClick={() => setShowConnector(false)} className="p-1.5 rounded hover:bg-slate-800 text-slate-400"><X size={16} /></button>
             </div>
             <div className="p-4 space-y-2.5">
@@ -3107,6 +3295,33 @@ export default function App() {
           onClose={() => setShowProjectModal(false)}
         />
       )}
+      {showHelp && (
+        <HelpCenter
+          initialSection={helpSection}
+          initialGuideId={helpGuideId}
+          progress={helpProgress}
+          onToggleGuideRead={toggleGuideRead}
+          onResetProgress={resetHelpProgress}
+          onAction={handleHelpAction}
+          onClose={() => setShowHelp(false)}
+          layerOptions={availableLayerOptions}
+          blockOptions={availableBlockOptions}
+          typeOptions={availableTypeOptions}
+          markOptions={availableMarkOptions}
+          isLiveConnected={isLiveMode && connected}
+          activeDocName={activeDoc.name}
+        />
+      )}
+      {activeTourId && (() => {
+        const tour = HELP_TOURS.find(t => t.id === activeTourId);
+        return tour ? (
+          <GuidedTour
+            tour={tour}
+            onComplete={completeTour}
+            onClose={() => setActiveTourId(null)}
+          />
+        ) : null;
+      })()}
       <ConfirmModal />
       <ToastStack />
     </div>
