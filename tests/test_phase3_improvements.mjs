@@ -27,6 +27,7 @@ await esbuild.build({
     'src/utils/workflowDebug.ts',
     'src/utils/projectBundle.ts',
     'src/utils/blockOptions.ts',
+    'src/utils/cadPattern.ts',
   ],
   outdir,
   bundle: true,
@@ -36,9 +37,10 @@ await esbuild.build({
 
 const imp = (f) => import(pathToFileURL(path.join(outdir, f)).href);
 const cat = await imp('catalog.js');
-const { makeBrick } = await imp('bricks.js');
+const { makeBrick, applyBricksToEntities } = await imp('bricks.js');
 const { executeNode, topoSort } = await imp('engine.js');
 const blockOpts = await imp('utils/blockOptions.js');
+const cadPat = await imp('utils/cadPattern.js');
 const { DEFAULT_BRIDGE_SETTINGS } = await imp('bridge/acadMatrix.js');
 const { analyzeSources } = await imp('bridge/verifier.js');
 const qa = await imp('utils/qaEngine.js');
@@ -342,6 +344,95 @@ try {
     const nodeEmpty = { id: 'bc3', defId: 'block.count', x: 0, y: 0, params: { blockName: '   ' }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
     const res3 = executeNode(nodeEmpty, [], new Map([['bc3', nodeEmpty]]), { entities: liveEnts, simulation: true });
     assert.equal(res3.count, 0);
+  });
+
+  await test('Jokers AutoCAD (*n*, PT-*, *-STRUCT, COL-3??, CSV) : matching, builders, nœuds, briques et C# .NET 4.5', () => {
+    // 1. Matching joker & échappement des métacaractères regex
+    assert.equal(cadPat.matchesCadPattern('PANNEAU-NORD', '*n*'), true);
+    assert.equal(cadPat.matchesCadPattern('PANNEAU-EST', '*n*'), true); // contient N
+    assert.equal(cadPat.matchesCadPattern('CADRE-01', '*n*'), false);
+    assert.equal(cadPat.matchesCadPattern('PT-STRUCT', 'PT-*'), true);
+    assert.equal(cadPat.matchesCadPattern('ARCHI-STRUCT', '*-STRUCT'), true);
+    assert.equal(cadPat.matchesCadPattern('COL-301', 'COL-3??'), true);
+    assert.equal(cadPat.matchesCadPattern('COL-3001', 'COL-3??'), false);
+    assert.equal(cadPat.matchesCadPattern('A.B+1', 'A.B+*'), true); // . et + échappés
+    assert.equal(cadPat.matchesAnyCadPattern('ARC-TMP', 'DEFPOINTS, *-TMP, *OLD*'), true);
+    assert.equal(cadPat.matchesAnyCadPattern('STRUCTURE', 'DEFPOINTS, *-TMP, *OLD*'), false);
+
+    // 2. Builders temps réel (calques, types DXF, repères)
+    const sampleLayers = [
+      { name: 'PT-STRUCT', color: '#22d3ee', on: true, locked: false, frozen: false, count: 3 },
+      { name: 'ARC-TMP', color: '#f87171', on: false, locked: true, frozen: false, count: 1 },
+      { name: 'CALQUE-VIDE', color: '#94a3b8', on: true, locked: false, frozen: true, count: 0 },
+    ];
+    const sampleEnts = [
+      { handle: '1', type: 'INSERT', layer: 'PT-STRUCT', block: 'PT-NORD', mark: 'N-101', x: 0, y: 0, z: 0, length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0 },
+      { handle: '2', type: 'INSERT', layer: 'PT-STRUCT', block: 'PT-SUD', mark: 'S-102', x: 10, y: 0, z: 0, length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0 },
+      { handle: '3', type: 'INSERT', layer: 'ARC-TMP', block: 'POTEAU-N1', mark: 'N-103', x: 20, y: 0, z: 0, length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0 },
+      { handle: '4', type: 'LWPOLYLINE', layer: 'MEP-GAIN', block: '', mark: 'G-01', x: 30, y: 0, z: 0, length: 50, area: 100, color: '#fff', lt: 'Continuous', rot: 0 },
+    ];
+
+    const layerOpts = cadPat.buildAvailableLayerOptions({ layers: sampleLayers, entities: sampleEnts, isLive: true });
+    assert.ok(layerOpts.some(o => o.name === 'MEP-GAIN' && o.count === 1), 'Calque issu des entités ajouté');
+    assert.equal(layerOpts[layerOpts.length - 1].name, 'CALQUE-VIDE');
+    assert.ok(!layerOpts.some(o => o.name === 'DEFPOINTS'), 'Aucun calque démo injecté en Live');
+
+    const typeOpts = cadPat.buildAvailableTypeOptions({ entities: sampleEnts, isLive: true });
+    assert.equal(typeOpts[0].name, 'INSERT');
+    assert.equal(typeOpts[0].count, 3);
+    assert.ok(typeOpts.some(o => o.name === 'CIRCLE' && o.source === 'catalog'));
+
+    const markOpts = cadPat.buildAvailableMarkOptions({ entities: sampleEnts, isLive: true });
+    assert.equal(markOpts.length, 4);
+
+    // Filtrage joker sur la liste déroulante
+    const filteredLayers = cadPat.filterTargetOptions(layerOpts, '*n*', { multi: true });
+    assert.deepEqual(filteredLayers.map(o => o.name), ['MEP-GAIN']);
+
+    const hits = cadPat.countMatchingOptions(layerOpts, 'PT-*, *-TMP');
+    assert.equal(hits.matchedOptions.length, 2);
+    assert.equal(hits.matchedEntities, 4);
+
+    // Helper rapide préfixe / suffixe / contient
+    assert.equal(cadPat.applyWildcardHelper('PT-', 'prefix'), 'PT-*');
+    assert.equal(cadPat.applyWildcardHelper('STRUCT', 'suffix'), '*STRUCT');
+    assert.equal(cadPat.applyWildcardHelper('n', 'contains'), '*n*');
+    assert.equal(cadPat.applyWildcardHelper('DEFPOINTS, tmp', 'contains', true), 'DEFPOINTS, *tmp*');
+
+    // 3. Exécution nœuds avec jokers
+    const nByLayer = { id: 'sl1', defId: 'sel.byLayer', x: 0, y: 0, params: { layer: 'PT-*, *-GAIN' }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    assert.equal(executeNode(nByLayer, [], new Map([['sl1', nByLayer]]), { entities: sampleEnts, simulation: true }).selection.count, 3);
+
+    const nByType = { id: 'st1', defId: 'sel.byType', x: 0, y: 0, params: { etype: '*POLY*' }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    assert.equal(executeNode(nByType, [], new Map([['st1', nByType]]), { entities: sampleEnts, simulation: true }).selection.count, 1);
+
+    const nByBlock = { id: 'sb1', defId: 'sel.byBlock', x: 0, y: 0, params: { prefix: '*n*' }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    assert.equal(executeNode(nByBlock, [], new Map([['sb1', nByBlock]]), { entities: sampleEnts, simulation: true }).selection.count, 2); // PT-NORD & POTEAU-N1
+
+    const nCountWild = { id: 'bcw', defId: 'block.count', x: 0, y: 0, params: { blockName: 'PT-*' }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    assert.equal(executeNode(nCountWild, [], new Map([['bcw', nCountWild]]), { entities: sampleEnts, simulation: true }).count, 2);
+
+    const nSrc = { id: 'src1', defId: 'sel.all', x: 0, y: 0, params: {}, bricks: [], state: 'success', outputs: { selection: { __type: 'SelectionSet', entities: sampleEnts, count: sampleEnts.length } }, inputs: {} };
+    const nBranch = { id: 'br1', defId: 'pipe.branch', x: 200, y: 0, params: { field: 'block', op: 'wildcard', value: '*n*' }, bricks: [], state: 'idle', outputs: {}, inputs: {} };
+    const brEdges = [{ id: 'e_br', from: 'src1', fromPort: 'selection', to: 'br1', toPort: 'entities' }];
+    const brRes = executeNode(nBranch, brEdges, new Map([['src1', nSrc], ['br1', nBranch]]), { entities: sampleEnts, simulation: true });
+    assert.equal(brRes.matched.count, 2);
+    assert.equal(brRes.rejected.count, 2);
+
+    // 4. Exécution briques avec jokers (sel.exclude + sel.filterSub)
+    const exBrick = makeBrick('sel.exclude', { excludeLayers: '*-TMP, MEP-*', excludeTypes: '' });
+    const exRes = applyBricksToEntities(sampleEnts, [exBrick], { layers: sampleLayers });
+    assert.equal(exRes.entities.length, 2);
+
+    const fiBrick = makeBrick('sel.filterSub', { mode: 'Garder', field: 'block', op: 'equals', value: '*n*' });
+    const fiRes = applyBricksToEntities(sampleEnts, [fiBrick], { layers: sampleLayers });
+    assert.equal(fiRes.entities.length, 2);
+
+    // 5. Compatibilité C# .NET 4.5 des nouveaux helpers jokers
+    const cadServiceSrc = fs.readFileSync('autocad_plugin/KJLAutomationStudioBridge/Services/CadBridgeService.cs', 'utf8');
+    assert.ok(cadServiceSrc.includes('MatchesAnyCadPattern') && cadServiceSrc.includes('MatchesAnyPatternSet'));
+    const csprojSrc = fs.readFileSync('autocad_plugin/KJLAutomationStudioBridge/KJLAutomationStudioBridge.csproj', 'utf8');
+    assert.deepEqual(analyzeSources({ cadService: cadServiceSrc, csproj: csprojSrc }, [2015, 2023, 2025, 2027]), []);
   });
 
   console.log(`\n✓ Tous les tests Phase 3 ont réussi (${passed}/${passed}).\n`);

@@ -394,7 +394,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                         }
 
                         string dxfType = ent.GetRXClass().DxfName.ToUpperInvariant();
-                        if (excludeLayers.Contains(ent.Layer) || excludeTypes.Contains(dxfType)) continue;
+                        if (MatchesAnyPatternSet(ent.Layer, excludeLayers, false, "exact") || MatchesAnyPatternSet(dxfType, excludeTypes, false, "exact")) continue;
 
                         string hHex = ent.Handle.Value.ToString("X", CultureInfo.InvariantCulture);
                         if (!string.IsNullOrEmpty(handleFilter) && !string.Equals(hHex, handleFilter, StringComparison.OrdinalIgnoreCase))
@@ -414,10 +414,10 @@ namespace KJL.AutomationStudio.Bridge.Services
                         double area = Convert.ToDouble(dto["area"], CultureInfo.InvariantCulture);
 
                         var checks = new List<bool>();
-                        if (!string.IsNullOrEmpty(layer)) checks.Add(string.Equals(ent.Layer, layer, cmp));
-                        if (!string.IsNullOrEmpty(etype)) checks.Add(string.Equals(dxfType, etype, StringComparison.OrdinalIgnoreCase));
-                        if (!string.IsNullOrEmpty(blockPrefix)) checks.Add(blockName.StartsWith(blockPrefix, cmp));
-                        if (!string.IsNullOrEmpty(markContains)) checks.Add(mark.IndexOf(markContains, cmp) >= 0);
+                        if (!string.IsNullOrEmpty(layer)) checks.Add(MatchesAnyCadPattern(ent.Layer, layer, caseSensitive, "exact"));
+                        if (!string.IsNullOrEmpty(etype)) checks.Add(MatchesAnyCadPattern(dxfType, etype, false, "exact"));
+                        if (!string.IsNullOrEmpty(blockPrefix)) checks.Add(MatchesAnyCadPattern(blockName, blockPrefix, caseSensitive, "prefix"));
+                        if (!string.IsNullOrEmpty(markContains)) checks.Add(MatchesAnyCadPattern(mark, markContains, caseSensitive, "contains"));
                         if (rx != null) checks.Add(rx.IsMatch(blockName) || rx.IsMatch(mark) || rx.IsMatch(text) || rx.IsMatch(ent.Layer));
                         if (hasXMin) checks.Add(px >= xMin);
                         if (hasXMax) checks.Add(px <= xMax);
@@ -962,7 +962,9 @@ namespace KJL.AutomationStudio.Bridge.Services
                             {
                                 HashSet<string> exL = ParseCsvSet(p, "excludeLayers");
                                 HashSet<string> exT = ParseCsvSet(p, "excludeTypes");
-                                workingEntities = workingEntities.FindAll(e => !exL.Contains(Convert.ToString(e["layer"])) && !exT.Contains(Convert.ToString(e["type"])));
+                                workingEntities = workingEntities.FindAll(e =>
+                                    !MatchesAnyPatternSet(Convert.ToString(e["layer"]), exL, false, "exact") &&
+                                    !MatchesAnyPatternSet(Convert.ToString(e["type"]), exT, false, "exact"));
                                 workingHandles = ExtractHandles(workingEntities);
                                 summary = inCount + " -> " + workingEntities.Count + " apres exclusion";
                             }
@@ -2003,17 +2005,19 @@ namespace KJL.AutomationStudio.Bridge.Services
                                         string fBlkPfx = GetString(sp, "blockPrefix", "");
                                         string fMark = GetString(sp, "markContains", "");
                                         workingDtos = workingDtos.FindAll(d =>
-                                            (string.IsNullOrEmpty(fLayer) || string.Equals(Convert.ToString(d["layer"]), fLayer, StringComparison.OrdinalIgnoreCase))
-                                            && (string.IsNullOrEmpty(fType) || string.Equals(Convert.ToString(d["type"]), fType, StringComparison.OrdinalIgnoreCase))
-                                            && (string.IsNullOrEmpty(fBlkPfx) || Convert.ToString(d["block"]).StartsWith(fBlkPfx, StringComparison.OrdinalIgnoreCase))
-                                            && (string.IsNullOrEmpty(fMark) || Convert.ToString(d["mark"]).IndexOf(fMark, StringComparison.OrdinalIgnoreCase) >= 0));
+                                            (string.IsNullOrEmpty(fLayer) || MatchesAnyCadPattern(Convert.ToString(d["layer"]), fLayer, false, "exact"))
+                                            && (string.IsNullOrEmpty(fType) || MatchesAnyCadPattern(Convert.ToString(d["type"]), fType, false, "exact"))
+                                            && (string.IsNullOrEmpty(fBlkPfx) || MatchesAnyCadPattern(Convert.ToString(d["block"]), fBlkPfx, false, "prefix"))
+                                            && (string.IsNullOrEmpty(fMark) || MatchesAnyCadPattern(Convert.ToString(d["mark"]), fMark, false, "contains")));
                                         matchedCount = workingDtos.Count;
                                     }
                                     else if (op == "filter_exclude")
                                     {
                                         HashSet<string> exL = ParseCsvSet(sp, "excludeLayers");
                                         HashSet<string> exT = ParseCsvSet(sp, "excludeTypes");
-                                        workingDtos = workingDtos.FindAll(d => !exL.Contains(Convert.ToString(d["layer"])) && !exT.Contains(Convert.ToString(d["type"])));
+                                        workingDtos = workingDtos.FindAll(d =>
+                                            !MatchesAnyPatternSet(Convert.ToString(d["layer"]), exL, false, "exact") &&
+                                            !MatchesAnyPatternSet(Convert.ToString(d["type"]), exT, false, "exact"));
                                         matchedCount = workingDtos.Count;
                                     }
                                     else if (op == "skip_locked")
@@ -2544,6 +2548,59 @@ namespace KJL.AutomationStudio.Bridge.Services
                 if (!string.IsNullOrEmpty(s)) set.Add(s);
             }
             return set;
+        }
+
+        private static bool HasWildcard(string pattern)
+        {
+            return !string.IsNullOrEmpty(pattern) && (pattern.IndexOf('*') >= 0 || pattern.IndexOf('?') >= 0);
+        }
+
+        private static bool MatchesCadPattern(string value, string pattern, bool caseSensitive, string defaultMode)
+        {
+            string p = (pattern ?? "").Trim();
+            if (string.IsNullOrEmpty(p)) return false;
+            string v = (value ?? "").Trim();
+            if (HasWildcard(p))
+            {
+                try
+                {
+                    string regexBody = "^" + Regex.Escape(p).Replace("\\*", ".*").Replace("\\?", ".") + "$";
+                    RegexOptions opts = caseSensitive ? RegexOptions.None : RegexOptions.IgnoreCase;
+                    return Regex.IsMatch(v, regexBody, opts, TimeSpan.FromMilliseconds(150));
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+            StringComparison cmp = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+            if (defaultMode == "prefix") return v.StartsWith(p, cmp);
+            if (defaultMode == "contains") return v.IndexOf(p, cmp) >= 0;
+            return string.Equals(v, p, cmp);
+        }
+
+        private static bool MatchesAnyCadPattern(string value, string rawCsv, bool caseSensitive, string defaultMode)
+        {
+            if (string.IsNullOrEmpty(rawCsv)) return false;
+            string[] parts = rawCsv.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                string part = parts[i].Trim();
+                if (!string.IsNullOrEmpty(part) && MatchesCadPattern(value, part, caseSensitive, defaultMode))
+                    return true;
+            }
+            return false;
+        }
+
+        private static bool MatchesAnyPatternSet(string value, HashSet<string> patterns, bool caseSensitive, string defaultMode)
+        {
+            if (patterns == null || patterns.Count == 0) return false;
+            foreach (string pat in patterns)
+            {
+                if (MatchesCadPattern(value, pat, caseSensitive, defaultMode))
+                    return true;
+            }
+            return false;
         }
 
         private static double Snap(double v, double grid) { return grid > 0 ? Math.Round(v / grid) * grid : v; }

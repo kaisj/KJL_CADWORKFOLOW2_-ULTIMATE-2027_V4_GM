@@ -7,6 +7,7 @@ import {
 import type { BridgeSettings } from './bridge/acadMatrix';
 import { BridgeCallResult, callFlaskDeployer, callLiveEndpoint, downloadXlsxFromBackend, mapDtoToCadEnt } from './bridge/bridgeClient';
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
+import { hasWildcard, matchesAnyCadPattern } from './utils/cadPattern';
 
 export type ExecSource = 'live-direct' | 'live-flask' | 'local-core' | 'demo';
 
@@ -358,11 +359,16 @@ async function tryExecuteLive(
   if (id === 'block.count') {
     const hasPreFilter = Boolean(bOpts.regex) || bricks.some(b => b.enabled && (b.phase || brickDef(b.brickId)?.phase) === 'pre');
     if (hasEntInput || hasPreFilter) return null;
-    const target = String(prm.blockName ?? inp.blockName ?? 'PT-A1').trim().toLowerCase();
+    const target = String(prm.blockName ?? inp.blockName ?? 'PT-A1').trim();
     const r = await callWithRetry(settings, 'GET', '/api/v1/blocks', undefined, bricks);
     const blks = (isObj(r.data) && Array.isArray(r.data.blocks) ? r.data.blocks : []) as Record<string, unknown>[];
-    const match = target ? blks.find(b => String(b.name || '').trim().toLowerCase() === target) : undefined;
-    return { outputs: { count: match ? Number(match.count ?? 0) : 0 }, source: src };
+    if (!target) return { outputs: { count: 0 }, source: src };
+    const matchedTotal = blks.reduce((sum, b) => {
+      const bName = String(b.name || '').trim();
+      if (!bName || /^(\*model_space|\*paper_space)/i.test(bName)) return sum;
+      return matchesAnyCadPattern(bName, target) ? sum + Number(b.count ?? 0) : sum;
+    }, 0);
+    return { outputs: { count: matchedTotal }, source: src };
   }
   if (id === 'block.replace') {
     const r = await callWithRetry(settings, 'POST', '/api/v1/blocks/replace', {
@@ -607,24 +613,38 @@ function executeCoreLocal(
       const l = ents.filter(e => e.layer === 'STRUCTURE');
       out.selection = sel(l); out.status = `Sélection interactive (démo) : ${l.length} entités`; break;
     }
-    case 'sel.byLayer': out.selection = sel(applyRegexOpt(ents.filter(e => e.layer === String(prm.layer || inp.layer || 'STRUCTURE')))); break;
-    case 'sel.byType': out.selection = sel(applyRegexOpt(ents.filter(e => e.type === String(prm.etype || 'INSERT')))); break;
-    case 'sel.byBlock': { const pfx = String(prm.prefix || 'PT-'); out.selection = sel(applyRegexOpt(ents.filter(e => (e.block || '').startsWith(pfx)))); break; }
+    case 'sel.byLayer': {
+      const pat = String(prm.layer || inp.layer || 'STRUCTURE');
+      const cs = Boolean(bOpts.caseSensitive);
+      out.selection = sel(applyRegexOpt(ents.filter(e => matchesAnyCadPattern(e.layer, pat, { caseSensitive: cs }))));
+      break;
+    }
+    case 'sel.byType': {
+      const pat = String(prm.etype || 'INSERT');
+      out.selection = sel(applyRegexOpt(ents.filter(e => matchesAnyCadPattern(e.type, pat))));
+      break;
+    }
+    case 'sel.byBlock': {
+      const pfx = String(prm.prefix || 'PT-');
+      const cs = Boolean(bOpts.caseSensitive);
+      out.selection = sel(applyRegexOpt(ents.filter(e => matchesAnyCadPattern(e.block || '', pfx, { caseSensitive: cs, defaultMode: 'prefix' }))));
+      break;
+    }
     case 'sel.byHandle': out.selection = sel(ents.filter(e => e.handle === String(inp.handle || '2A1F'))); break;
     case 'sel.previous': out.selection = sel(ents.filter(e => e.layer === 'ARCHI')); break;
     case 'sel.window': case 'sel.crossing': {
-      const x0 = num(inp.xMin), x1 = num(inp.xMax, 600), y0 = num(inp.yMin), y1 = num(inp.yMax, 400);
+      const x0 = num(inp.xMin), x1 = num(inp.xMax, 600), y0 = num(inp.yMin);
+      const y1 = num(inp.yMax, 400);
       out.selection = sel(applyRegexOpt(ents.filter(e => e.x >= x0 && e.x <= x1 && e.y >= y0 && e.y <= y1))); break;
     }
     case 'sel.advanced': {
       const logic = String(prm.logic || 'AND');
       const cs = Boolean(bOpts.caseSensitive);
-      const norm = (s: string) => cs ? s : s.toLowerCase();
       const crits: ((e: CadEnt) => boolean)[] = [];
-      if (prm.layer) crits.push(e => norm(e.layer) === norm(String(prm.layer)));
-      if (prm.etype) crits.push(e => e.type.toUpperCase() === String(prm.etype).toUpperCase());
-      if (prm.blockPrefix) crits.push(e => norm(e.block || '').startsWith(norm(String(prm.blockPrefix))));
-      if (prm.markContains) crits.push(e => norm(e.mark || '').includes(norm(String(prm.markContains))));
+      if (prm.layer) crits.push(e => matchesAnyCadPattern(e.layer, String(prm.layer), { caseSensitive: cs }));
+      if (prm.etype) crits.push(e => matchesAnyCadPattern(e.type, String(prm.etype)));
+      if (prm.blockPrefix) crits.push(e => matchesAnyCadPattern(e.block || '', String(prm.blockPrefix), { caseSensitive: cs, defaultMode: 'prefix' }));
+      if (prm.markContains) crits.push(e => matchesAnyCadPattern(e.mark || '', String(prm.markContains), { caseSensitive: cs, defaultMode: 'contains' }));
       if (prm.xMin !== '' && prm.xMin != null) crits.push(e => e.x >= num(prm.xMin));
       if (prm.xMax !== '' && prm.xMax != null) crits.push(e => e.x <= num(prm.xMax, 9999));
       if (prm.zMin !== '' && prm.zMin != null) crits.push(e => e.z > num(prm.zMin));
@@ -780,10 +800,10 @@ function executeCoreLocal(
     case 'layer.groupBy': { const g: Record<string, number> = {}; firstEntInput().forEach(e => { g[e.layer] = (g[e.layer] || 0) + 1; }); out.groups = g; break; }
     case 'block.list': out.blocks = BLOCK_ROWS.map(b => b.name); break;
     case 'block.count': {
-      const target = String(prm.blockName ?? inp.blockName ?? 'PT-A1').trim().toLowerCase();
+      const target = String(prm.blockName ?? inp.blockName ?? 'PT-A1').trim();
       const pool = hasEntInput ? firstEntInput() : ents;
       out.count = target
-        ? pool.filter(e => (e.block || '').trim().toLowerCase() === target).length
+        ? pool.filter(e => matchesAnyCadPattern(e.block || '', target)).length
         : 0;
       break;
     }
@@ -815,7 +835,7 @@ function executeCoreLocal(
     }
     case 'py.stats': { const vals = firstEntInput().length ? firstEntInput().map(e => e.length).filter(v => v > 0) : asList(inp.values).map(v => num(v)); const s = [...vals].sort((a, b) => a - b); out.stats = vals.length ? { n: vals.length, moyenne: +(vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1), médiane: s[Math.floor(s.length / 2)], min: s[0], max: s[s.length - 1] } : { n: 0 }; break; }
     case 'py.json': out.json = JSON.stringify(inp.value ?? sel(firstEntInput()), null, 1).slice(0, 400); break;
-    case 'cs.nativeSelection': out.selection = sel(ents.filter(e => e.layer === String(prm.layer || 'PT-STRUCT'))); break;
+    case 'cs.nativeSelection': out.selection = sel(ents.filter(e => matchesAnyCadPattern(e.layer, String(prm.layer || 'PT-STRUCT')))); break;
     case 'cs.transaction': out.status = `Transaction C# (démo) — ${firstEntInput().length} entité(s)`; break;
     case 'cs.validate': out.issues = [{ rule: 'CS-01', msg: '1 référence externe résolue (démo)', severity: 'Info' }]; break;
     case 'cs.bridgeHealth': {
@@ -912,15 +932,16 @@ function executeCoreLocal(
     case 'pipe.branch': {
       const field = String(prm.field || 'layer');
       const op = String(prm.op || 'equals');
-      const val = String(prm.value || '').toLowerCase();
+      const val = String(prm.value || '');
       const matched: CadEnt[] = [];
       const rejected: CadEnt[] = [];
       for (const e of firstEntInput()) {
         const raw = String(field === 'layer' ? e.layer : field === 'type' ? e.type : field === 'block' ? (e.block || '') : (e.mark || ''));
         const ok = op === 'notEmpty' ? raw.trim().length > 0
-          : op === 'startsWith' ? raw.toLowerCase().startsWith(val)
-          : op === 'contains' ? raw.toLowerCase().includes(val)
-          : raw.toLowerCase() === val;
+          : (op === 'wildcard' || (op === 'equals' && (hasWildcard(val) || /[,;]/.test(val)))) ? matchesAnyCadPattern(raw, val)
+          : op === 'startsWith' ? matchesAnyCadPattern(raw, val, { defaultMode: 'prefix' })
+          : op === 'contains' ? matchesAnyCadPattern(raw, val, { defaultMode: 'contains' })
+          : raw.trim().toLowerCase() === val.trim().toLowerCase();
         (ok ? matched : rejected).push(e);
       }
       out.matched = sel(matched); out.rejected = sel(rejected); break;

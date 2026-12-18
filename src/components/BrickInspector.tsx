@@ -9,11 +9,14 @@ import {
 } from '../bricks';
 import type { NodeDef } from '../catalog';
 import { AciColorField } from './AciColorField';
+import { CadTargetCombobox } from './CadTargetCombobox';
+import { CadSelectorContext, CadTargetKind, getTargetOptionsByKind } from '../utils/cadPattern';
 
 interface Props {
   def: NodeDef;
   bricks: NodeBrick[];
   traces?: BrickTrace[];
+  cadSelector?: CadSelectorContext;
   onChange: (next: NodeBrick[]) => void;
   onOpenModal: () => void;
   onCopy?: (text: string, label: string) => void;
@@ -21,7 +24,31 @@ interface Props {
 
 const inp = 'bg-[#08101e] border border-slate-700/70 rounded px-1.5 py-1 text-[11px] text-slate-200 outline-none focus:border-cyan-500/60 w-full';
 
-export function BrickInspector({ def, bricks, traces = [], onChange, onOpenModal, onCopy }: Props) {
+function resolveBrickTargetField(
+  brickId: string,
+  paramType: string,
+  paramKey: string,
+  brickParams: Record<string, string | number | boolean>,
+): { kind: CadTargetKind; multi: boolean; defaultMode: 'exact' | 'prefix' | 'contains' } | null {
+  if (paramType === 'layer') return { kind: 'layer', multi: false, defaultMode: 'exact' };
+  if (paramType === 'layerList') return { kind: 'layer', multi: true, defaultMode: 'exact' };
+  if (paramType === 'block') return { kind: 'block', multi: false, defaultMode: 'prefix' };
+  if (paramType === 'etype') return { kind: 'etype', multi: false, defaultMode: 'exact' };
+  if (paramType === 'etypeList') return { kind: 'etype', multi: true, defaultMode: 'exact' };
+  if (paramType === 'mark') return { kind: 'mark', multi: false, defaultMode: 'contains' };
+  if (brickId === 'sel.filterSub' && paramKey === 'value') {
+    const field = String(brickParams.field || 'layer');
+    const op = String(brickParams.op || 'equals');
+    if (op === 'regex') return null;
+    const kind: CadTargetKind | null = field === 'layer' ? 'layer' : field === 'type' ? 'etype' : field === 'block' ? 'block' : field === 'mark' ? 'mark' : null;
+    if (!kind) return null;
+    const defaultMode = op === 'startsWith' ? 'prefix' : op === 'contains' ? 'contains' : 'exact';
+    return { kind, multi: op === 'equals' || op === 'wildcard', defaultMode };
+  }
+  return null;
+}
+
+export function BrickInspector({ def, bricks, traces = [], cadSelector, onChange, onOpenModal, onCopy }: Props) {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [kindFilter, setKindFilter] = useState<BrickKind | 'all'>('all');
@@ -217,31 +244,47 @@ export function BrickInspector({ def, bricks, traces = [], onChange, onOpenModal
                       <div className="text-[10px] text-slate-400 leading-snug">
                         <span className="font-mono text-cyan-300">{bd.acadRef}</span> — {bd.desc}
                       </div>
-                      {bd.params.map(p => (
-                        <label key={p.key} className={p.type === 'bool' ? 'flex items-center gap-2 text-[10.5px] text-slate-300 cursor-pointer' : 'block'}>
-                          {p.type === 'bool' ? (
-                            <>
-                              <input type="checkbox" checked={Boolean(b.params[p.key] ?? p.def)} onChange={e => setParam(b.id, p.key, e.target.checked)} className="accent-cyan-400" />
-                              <span>{p.label}</span>
-                            </>
-                          ) : (
-                            <>
-                              <span className="block text-[9.5px] text-slate-500 font-semibold mb-0.5">{p.label}</span>
-                              {p.type === 'select' ? (
-                                <select className={inp} value={String(b.params[p.key] ?? p.def)} onChange={e => setParam(b.id, p.key, e.target.value)}>
-                                  {(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}
-                                </select>
-                              ) : p.type === 'number' && p.key === 'colorIndex' ? (
-                                <AciColorField value={Number(b.params[p.key] ?? p.def)} onChange={n => setParam(b.id, p.key, n)} />
-                              ) : p.type === 'number' ? (
-                                <input type="number" step="any" className={inp + ' font-mono'} value={String(b.params[p.key] ?? p.def)} onChange={e => setParam(b.id, p.key, e.target.value === '' ? 0 : Number(e.target.value))} />
-                              ) : (
-                                <input className={inp + ' font-mono'} value={String(b.params[p.key] ?? p.def)} onChange={e => setParam(b.id, p.key, e.target.value)} />
-                              )}
-                            </>
-                          )}
-                        </label>
-                      ))}
+                      {bd.params.map(p => {
+                        const targetSpec = cadSelector ? resolveBrickTargetField(b.brickId, p.type, p.key, b.params) : null;
+                        return (
+                          <div key={p.key} className={p.type === 'bool' ? 'flex items-center gap-2 text-[10.5px] text-slate-300 cursor-pointer' : 'block'}>
+                            {p.type === 'bool' ? (
+                              <label className="flex items-center gap-2 cursor-pointer">
+                                <input type="checkbox" checked={Boolean(b.params[p.key] ?? p.def)} onChange={e => setParam(b.id, p.key, e.target.checked)} className="accent-cyan-400" />
+                                <span>{p.label}</span>
+                              </label>
+                            ) : (
+                              <>
+                                <span className="block text-[9.5px] text-slate-500 font-semibold mb-0.5">{p.label}</span>
+                                {targetSpec && cadSelector ? (
+                                  <CadTargetCombobox
+                                    kind={targetSpec.kind}
+                                    multi={targetSpec.multi}
+                                    defaultMode={targetSpec.defaultMode}
+                                    compact
+                                    value={String(b.params[p.key] ?? p.def)}
+                                    onChange={val => setParam(b.id, p.key, val)}
+                                    options={getTargetOptionsByKind(cadSelector, targetSpec.kind)}
+                                    isLive={cadSelector.isLive}
+                                    connected={cadSelector.connected}
+                                    onRefresh={cadSelector.onRefreshLive}
+                                  />
+                                ) : p.type === 'select' ? (
+                                  <select className={inp} value={String(b.params[p.key] ?? p.def)} onChange={e => setParam(b.id, p.key, e.target.value)}>
+                                    {(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}
+                                  </select>
+                                ) : p.type === 'number' && p.key === 'colorIndex' ? (
+                                  <AciColorField value={Number(b.params[p.key] ?? p.def)} onChange={n => setParam(b.id, p.key, n)} />
+                                ) : p.type === 'number' ? (
+                                  <input type="number" step="any" className={inp + ' font-mono'} value={String(b.params[p.key] ?? p.def)} onChange={e => setParam(b.id, p.key, e.target.value === '' ? 0 : Number(e.target.value))} />
+                                ) : (
+                                  <input className={inp + ' font-mono'} value={String(b.params[p.key] ?? p.def)} onChange={e => setParam(b.id, p.key, e.target.value)} />
+                                )}
+                              </>
+                            )}
+                          </div>
+                        );
+                      })}
                       <div className="flex items-center justify-between gap-2 pt-1 border-t border-slate-800/80">
                         <span className="text-[9.5px] text-slate-500">Si erreur :</span>
                         <select className="bg-[#08101e] border border-slate-700/70 rounded px-1.5 py-0.5 text-[10px] text-slate-300" value={b.onError || 'stop'} onChange={e => setPolicy(b.id, e.target.value as BrickErrorPolicy)}>

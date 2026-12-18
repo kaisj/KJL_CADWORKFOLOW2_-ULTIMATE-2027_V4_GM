@@ -1,5 +1,6 @@
 import type { CadEnt, LayerRow, NodeDef, ParamDef } from './catalog';
 import { aciToHex } from './utils/cadColors';
+import { hasWildcard, matchesAnyCadPattern } from './utils/cadPattern';
 
 export type BrickPhase = 'pre' | 'option' | 'post';
 export type BrickKind = 'option' | 'subtask' | 'aux' | 'pipeline';
@@ -102,8 +103,8 @@ export const BRICK_CATALOG: BrickDef[] = [
     desc: 'Retire des calques, types DXF ou handles (séparés par virgule), comme l’option [Retirer] d’AutoCAD.',
     appliesTo: ['selection', 'modification', 'pipeline', 'qaqc', 'reader', 'excel', 'geometry'],
     params: [
-      par('excludeLayers', 'Calques exclus', 'text', 'DEFPOINTS, 0'),
-      par('excludeTypes', 'Types DXF exclus', 'text', ''),
+      par('excludeLayers', 'Calques exclus (jokers * ?)', 'layerList', 'DEFPOINTS, 0'),
+      par('excludeTypes', 'Types DXF exclus (jokers * ?)', 'etypeList', ''),
       par('excludeHandles', 'Handles exclus', 'text', ''),
     ],
     summary: p => [p.excludeLayers, p.excludeTypes].filter(Boolean).join(' · ') || 'aucun',
@@ -111,13 +112,13 @@ export const BRICK_CATALOG: BrickDef[] = [
   {
     id: 'sel.filterSub', key: 'Fi', code: 'SUB.FILTER', name: 'Sous-filtre QSELECT', acadRef: 'QSELECT [Ajouter/Exclure]',
     kind: 'subtask', phase: 'post', color: '#38bdf8',
-    desc: 'Affine la sélection courante par calque, type DXF, préfixe de bloc ou motif MARK.',
+    desc: 'Affine la sélection courante par calque, type DXF, bloc ou MARK (jokers * ? et listes CSV supportés).',
     appliesTo: ['*'],
     params: [
       par('mode', 'Mode', 'select', 'Garder', ['Garder', 'Retirer']),
       par('field', 'Champ', 'select', 'layer', ['layer', 'type', 'block', 'mark', 'text']),
-      par('op', 'Opérateur', 'select', 'equals', ['equals', 'startsWith', 'contains', 'regex']),
-      par('value', 'Valeur', 'text', 'STRUCTURE'),
+      par('op', 'Opérateur', 'select', 'equals', ['equals', 'wildcard', 'startsWith', 'contains', 'regex']),
+      par('value', 'Valeur / motif (* ?)', 'text', 'STRUCTURE'),
     ],
     summary: p => `${p.mode === 'Retirer' ? '−' : '+'}${p.field} ${p.op} ${p.value}`,
   },
@@ -157,7 +158,7 @@ export const BRICK_CATALOG: BrickDef[] = [
     kind: 'option', phase: 'option', color: '#a3e635',
     desc: 'Force le calque de destination et peut le créer automatiquement s’il n’existe pas (-LAYER _M).',
     appliesTo: ['creation', 'modification', 'layer', 'geometry', 'pipeline', 'annotation'],
-    params: [par('layer', 'Calque', 'text', 'PT-STRUCT'), par('autoCreateLayer', 'Créer si absent', 'bool', true)],
+    params: [par('layer', 'Calque', 'layer', 'PT-STRUCT'), par('autoCreateLayer', 'Créer si absent', 'bool', true)],
     summary: p => `${p.layer}${p.autoCreateLayer ? ' (+auto)' : ''}`,
   },
   {
@@ -290,7 +291,7 @@ export const BRICK_CATALOG: BrickDef[] = [
     kind: 'subtask', phase: 'post', color: '#fb923c',
     desc: 'Réaffecte toutes les entités du flux vers un calque cible (création auto optionnelle).',
     appliesTo: ['pipeline', 'modification', 'selection', 'creation', 'layer', 'qaqc'],
-    params: [par('layer', 'Nouveau calque', 'text', 'PT-STRUCT'), par('autoCreateLayer', 'Créer si absent', 'bool', true)],
+    params: [par('layer', 'Nouveau calque', 'layer', 'PT-STRUCT'), par('autoCreateLayer', 'Créer si absent', 'bool', true)],
     summary: p => `→ ${p.layer}`,
   },
   {
@@ -402,7 +403,7 @@ export const BRICK_CATALOG: BrickDef[] = [
     kind: 'option', phase: 'option', color: '#fb7185',
     desc: 'Active la correction automatique des règles sûres (DEFPOINTS / calque 0 → calque de repli).',
     appliesTo: ['qaqc', 'pipeline'],
-    params: [par('autoFix', 'Corriger auto', 'bool', true), par('fallbackLayer', 'Calque de repli', 'text', 'STRUCTURE')],
+    params: [par('autoFix', 'Corriger auto', 'bool', true), par('fallbackLayer', 'Calque de repli', 'layer', 'STRUCTURE')],
     summary: p => p.autoFix ? `Oui → ${p.fallbackLayer}` : 'Non',
   },
   {
@@ -791,10 +792,13 @@ export function applyBricksToEntities(
           break;
         }
         case 'sel.exclude': {
-          const exL = csvSet(p.excludeLayers);
-          const exT = csvSet(p.excludeTypes);
+          const exL = String(p.excludeLayers ?? '');
+          const exT = String(p.excludeTypes ?? '');
           const exH = csvSet(p.excludeHandles);
-          list = list.filter(e => !exL.has(e.layer.toUpperCase()) && !exT.has(e.type.toUpperCase()) && !exH.has(e.handle.toUpperCase()));
+          list = list.filter(e =>
+            !matchesAnyCadPattern(e.layer, exL) &&
+            !matchesAnyCadPattern(e.type, exT) &&
+            !exH.has(e.handle.toUpperCase()));
           summary = `${inCount - list.length} retirée(s) → ${list.length}`;
           break;
         }
@@ -806,9 +810,13 @@ export function applyBricksToEntities(
           const rx = op === 'regex' && val ? new RegExp(val, 'i') : null;
           const match = (e: CadEnt) => {
             const raw = String(field === 'layer' ? e.layer : field === 'type' ? e.type : field === 'block' ? (e.block || '') : field === 'mark' ? (e.mark || '') : (e.text || ''));
-            if (op === 'equals') return raw.toLowerCase() === val.toLowerCase();
-            if (op === 'startsWith') return raw.toLowerCase().startsWith(val.toLowerCase());
-            if (op === 'contains') return raw.toLowerCase().includes(val.toLowerCase());
+            if (!val.trim()) return true;
+            if (op === 'wildcard' || (op === 'equals' && (hasWildcard(val) || /[,;]/.test(val)))) {
+              return matchesAnyCadPattern(raw, val);
+            }
+            if (op === 'equals') return raw.trim().toLowerCase() === val.trim().toLowerCase();
+            if (op === 'startsWith') return matchesAnyCadPattern(raw, val, { defaultMode: 'prefix' });
+            if (op === 'contains') return matchesAnyCadPattern(raw, val, { defaultMode: 'contains' });
             return rx ? rx.test(raw) : true;
           };
           list = list.filter(e => remove ? !match(e) : match(e));

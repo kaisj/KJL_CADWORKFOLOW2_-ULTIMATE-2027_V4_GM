@@ -12,19 +12,46 @@ import type { BridgeSettings } from '../bridge/acadMatrix';
 import { callLiveEndpoint } from '../bridge/bridgeClient';
 import { nodeDef } from '../catalog';
 import { AciColorField } from './AciColorField';
+import { CadTargetCombobox } from './CadTargetCombobox';
+import { CadSelectorContext, CadTargetKind, getTargetOptionsByKind } from '../utils/cadPattern';
 import type { WNode } from '../engine';
 
 interface Props {
   node: WNode;
   simulation: boolean;
   bridgeSettings: BridgeSettings;
+  cadSelector?: CadSelectorContext;
   onChangeBricks: (next: NodeBrick[]) => void;
   onRunNode: () => void;
   onClose: () => void;
   onLog: (msg: string, kind?: 'info' | 'success' | 'error' | 'warn' | 'node') => void;
 }
 
-export function PipelineModal({ node, simulation, bridgeSettings, onChangeBricks, onRunNode, onClose, onLog }: Props) {
+function resolveModalTargetField(
+  brickId: string,
+  paramType: string,
+  paramKey: string,
+  brickParams: Record<string, string | number | boolean>,
+): { kind: CadTargetKind; multi: boolean; defaultMode: 'exact' | 'prefix' | 'contains' } | null {
+  if (paramType === 'layer') return { kind: 'layer', multi: false, defaultMode: 'exact' };
+  if (paramType === 'layerList') return { kind: 'layer', multi: true, defaultMode: 'exact' };
+  if (paramType === 'block') return { kind: 'block', multi: false, defaultMode: 'prefix' };
+  if (paramType === 'etype') return { kind: 'etype', multi: false, defaultMode: 'exact' };
+  if (paramType === 'etypeList') return { kind: 'etype', multi: true, defaultMode: 'exact' };
+  if (paramType === 'mark') return { kind: 'mark', multi: false, defaultMode: 'contains' };
+  if (brickId === 'sel.filterSub' && paramKey === 'value') {
+    const field = String(brickParams.field || 'layer');
+    const op = String(brickParams.op || 'equals');
+    if (op === 'regex') return null;
+    const kind: CadTargetKind | null = field === 'layer' ? 'layer' : field === 'type' ? 'etype' : field === 'block' ? 'block' : field === 'mark' ? 'mark' : null;
+    if (!kind) return null;
+    const defaultMode = op === 'startsWith' ? 'prefix' : op === 'contains' ? 'contains' : 'exact';
+    return { kind, multi: op === 'equals' || op === 'wildcard', defaultMode };
+  }
+  return null;
+}
+
+export function PipelineModal({ node, simulation, bridgeSettings, cadSelector, onChangeBricks, onRunNode, onClose, onLog }: Props) {
   const def = nodeDef(node.defId);
   const bricks = node.bricks || [];
 
@@ -169,29 +196,45 @@ export function PipelineModal({ node, simulation, bridgeSettings, onChangeBricks
                     </div>
                     {bd.params.length > 0 && (
                       <div className="grid sm:grid-cols-3 gap-2 mt-2">
-                        {bd.params.map(p => (
-                          <label key={p.key} className={p.type === 'bool' ? 'flex items-center gap-1.5 text-[10.5px] text-slate-300 pt-2' : 'block'}>
-                            {p.type === 'bool' ? (
-                              <>
-                                <input type="checkbox" checked={Boolean(b.params[p.key] ?? p.def)} onChange={e => onChangeBricks(bricks.map(x => x.id === b.id ? { ...x, params: { ...x.params, [p.key]: e.target.checked } } : x))} className="accent-cyan-400" />
-                                <span className="truncate">{p.label}</span>
-                              </>
-                            ) : (
-                              <>
-                                <span className="block text-[9.5px] text-slate-500 truncate">{p.label}</span>
-                                {p.type === 'select' ? (
-                                  <select className="w-full bg-[#0d1526] border border-slate-700 rounded px-1.5 py-1 text-[10.5px] text-slate-200" value={String(b.params[p.key] ?? p.def)} onChange={e => onChangeBricks(bricks.map(x => x.id === b.id ? { ...x, params: { ...x.params, [p.key]: e.target.value } } : x))}>
-                                    {(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}
-                                  </select>
-                                ) : p.type === 'number' && p.key === 'colorIndex' ? (
-                                  <AciColorField value={Number(b.params[p.key] ?? p.def)} onChange={n => onChangeBricks(bricks.map(x => x.id === b.id ? { ...x, params: { ...x.params, [p.key]: n } } : x))} />
-                                ) : (
-                                  <input type={p.type === 'number' ? 'number' : 'text'} step="any" className="w-full bg-[#0d1526] border border-slate-700 rounded px-1.5 py-1 text-[10.5px] font-mono text-slate-200" value={String(b.params[p.key] ?? p.def)} onChange={e => onChangeBricks(bricks.map(x => x.id === b.id ? { ...x, params: { ...x.params, [p.key]: p.type === 'number' ? (e.target.value === '' ? 0 : Number(e.target.value)) : e.target.value } } : x))} />
-                                )}
-                              </>
-                            )}
-                          </label>
-                        ))}
+                        {bd.params.map(p => {
+                          const targetSpec = cadSelector ? resolveModalTargetField(b.brickId, p.type, p.key, b.params) : null;
+                          return (
+                            <div key={p.key} className={p.type === 'bool' ? 'flex items-center gap-1.5 text-[10.5px] text-slate-300 pt-2' : 'block'}>
+                              {p.type === 'bool' ? (
+                                <label className="flex items-center gap-1.5 cursor-pointer">
+                                  <input type="checkbox" checked={Boolean(b.params[p.key] ?? p.def)} onChange={e => onChangeBricks(bricks.map(x => x.id === b.id ? { ...x, params: { ...x.params, [p.key]: e.target.checked } } : x))} className="accent-cyan-400" />
+                                  <span className="truncate">{p.label}</span>
+                                </label>
+                              ) : (
+                                <>
+                                  <span className="block text-[9.5px] text-slate-500 truncate mb-0.5">{p.label}</span>
+                                  {targetSpec && cadSelector ? (
+                                    <CadTargetCombobox
+                                      kind={targetSpec.kind}
+                                      multi={targetSpec.multi}
+                                      defaultMode={targetSpec.defaultMode}
+                                      compact
+                                      value={String(b.params[p.key] ?? p.def)}
+                                      onChange={val => onChangeBricks(bricks.map(x => x.id === b.id ? { ...x, params: { ...x.params, [p.key]: val } } : x))}
+                                      options={getTargetOptionsByKind(cadSelector, targetSpec.kind)}
+                                      isLive={cadSelector.isLive}
+                                      connected={cadSelector.connected}
+                                      onRefresh={cadSelector.onRefreshLive}
+                                    />
+                                  ) : p.type === 'select' ? (
+                                    <select className="w-full bg-[#0d1526] border border-slate-700 rounded px-1.5 py-1 text-[10.5px] text-slate-200" value={String(b.params[p.key] ?? p.def)} onChange={e => onChangeBricks(bricks.map(x => x.id === b.id ? { ...x, params: { ...x.params, [p.key]: e.target.value } } : x))}>
+                                      {(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}
+                                    </select>
+                                  ) : p.type === 'number' && p.key === 'colorIndex' ? (
+                                    <AciColorField value={Number(b.params[p.key] ?? p.def)} onChange={n => onChangeBricks(bricks.map(x => x.id === b.id ? { ...x, params: { ...x.params, [p.key]: n } } : x))} />
+                                  ) : (
+                                    <input type={p.type === 'number' ? 'number' : 'text'} step="any" className="w-full bg-[#0d1526] border border-slate-700 rounded px-1.5 py-1 text-[10.5px] font-mono text-slate-200" value={String(b.params[p.key] ?? p.def)} onChange={e => onChangeBricks(bricks.map(x => x.id === b.id ? { ...x, params: { ...x.params, [p.key]: p.type === 'number' ? (e.target.value === '' ? 0 : Number(e.target.value)) : e.target.value } } : x))} />
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                     {tr && (

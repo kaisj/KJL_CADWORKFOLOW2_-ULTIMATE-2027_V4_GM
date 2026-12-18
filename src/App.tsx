@@ -43,7 +43,13 @@ import {
 } from './utils/projectBundle';
 import { loadRenamePresets, saveCustomRenamePresets } from './utils/blockRenameEngine';
 import { BlockNameCombobox } from './components/BlockNameCombobox';
+import { CadTargetCombobox } from './components/CadTargetCombobox';
 import { buildAvailableBlockOptions } from './utils/blockOptions';
+import {
+  type CadSelectorContext, type CadTargetKind, blockOptionsToTargetOptions,
+  buildAvailableLayerOptions, buildAvailableMarkOptions, buildAvailableTypeOptions,
+  getTargetOptionsByKind,
+} from './utils/cadPattern';
 import { SimSpeedPopover } from './components/SimSpeedPopover';
 import { computeSimulationTimings, formatSpeedBadge, getWireFlowDurationSec } from './utils/simFlow';
 import { BridgeStudio } from './bridge/BridgeStudio';
@@ -797,6 +803,27 @@ export default function App() {
     () => buildAvailableBlockOptions({ blocks, entities, isLive: bridgeSettings.runMode === 'live' }),
     [blocks, entities, bridgeSettings.runMode],
   );
+  const availableLayerOptions = useMemo(
+    () => buildAvailableLayerOptions({ layers, entities, isLive: bridgeSettings.runMode === 'live' }),
+    [layers, entities, bridgeSettings.runMode],
+  );
+  const availableTypeOptions = useMemo(
+    () => buildAvailableTypeOptions({ entities, isLive: bridgeSettings.runMode === 'live' }),
+    [entities, bridgeSettings.runMode],
+  );
+  const availableMarkOptions = useMemo(
+    () => buildAvailableMarkOptions({ entities, isLive: bridgeSettings.runMode === 'live' }),
+    [entities, bridgeSettings.runMode],
+  );
+  const cadSelectorCtx = useMemo<CadSelectorContext>(() => ({
+    layerOptions: availableLayerOptions,
+    blockOptions: blockOptionsToTargetOptions(availableBlockOptions),
+    typeOptions: availableTypeOptions,
+    markOptions: availableMarkOptions,
+    isLive: bridgeSettings.runMode === 'live',
+    connected,
+    onRefreshLive: bridgeSettings.runMode === 'live' ? () => syncLiveDwg() : undefined,
+  }), [availableLayerOptions, availableBlockOptions, availableTypeOptions, availableMarkOptions, bridgeSettings.runMode, connected]);
 
   /* ----- workflow mutations ----- */
   const addNode = (defId: string, wx: number, wy: number) => {
@@ -2728,6 +2755,7 @@ export default function App() {
                       def={selDef}
                       bricks={selected.bricks || []}
                       traces={selected.brickTraces}
+                      cadSelector={cadSelectorCtx}
                       onChange={next => updateBricks(selected.id, next)}
                       onOpenModal={() => setPipelineNodeId(selected.id)}
                       onCopy={(txt, lbl) => { navigator.clipboard?.writeText(txt).catch(() => {}); log(`Copié : ${lbl}`, 'success'); }}
@@ -2741,28 +2769,55 @@ export default function App() {
                     <section>
                       <div className="text-[10px] font-black uppercase tracking-wider text-slate-500 pb-1.5">Paramètres</div>
                       <div className="space-y-2">
-                        {selDef.params!.map(p => (
-                          <div key={p.key} className="block">
-                            <span className="block text-[11px] text-slate-400 font-semibold">{p.label}</span>
-                            {p.type === 'block' ? (
-                              <BlockNameCombobox
-                                className="mt-1"
-                                value={String(selected.params[p.key] ?? p.def)}
-                                onChange={val => updateParam(selected.id, p.key, val)}
-                                options={availableBlockOptions}
-                                isLive={bridgeSettings.runMode === 'live'}
-                                connected={connected}
-                                onRefreshBlocks={bridgeSettings.runMode === 'live' ? () => syncLiveDwg() : undefined}
-                              />
-                            ) : p.type === 'select' ? <select className={inpCls + ' mt-1'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)}>{(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}</select>
-                              : p.type === 'number' ? <input type="number" className={inpCls + ' mt-1 font-mono'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value === '' ? '' : Number(e.target.value))} />
-                              : p.type === 'bool' ? <input type="checkbox" checked={Boolean(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.checked)} className="mt-1 accent-cyan-400 w-4 h-4 block" />
-                              : p.type === 'textarea' ? <>
-                                <textarea rows={4} spellCheck={false} className={inpCls + ' mt-1 font-mono text-[11px] leading-relaxed'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)} />
-                                <button onClick={() => setMode('python')} className="text-[10.5px] text-cyan-300 font-bold mt-1 inline-flex items-center gap-1"><Code size={11} />Ouvrir le Python Studio complet</button>
-                              </>
-                              : <input className={inpCls + ' mt-1 font-mono'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)} placeholder="(vide = critère ignoré)" />}
-                          </div>))}
+                        {selDef.params!.map(p => {
+                          let targetSpec: { kind: CadTargetKind; multi: boolean; defaultMode: 'exact' | 'prefix' | 'contains' } | null = null;
+                          if (p.type === 'block') {
+                            targetSpec = { kind: 'block', multi: true, defaultMode: selected.defId === 'sel.byBlock' || p.key === 'blockPrefix' ? 'prefix' : 'exact' };
+                          } else if (p.type === 'layer') {
+                            targetSpec = { kind: 'layer', multi: false, defaultMode: 'exact' };
+                          } else if (p.type === 'layerList') {
+                            targetSpec = { kind: 'layer', multi: true, defaultMode: 'exact' };
+                          } else if (p.type === 'etype') {
+                            targetSpec = { kind: 'etype', multi: false, defaultMode: 'exact' };
+                          } else if (p.type === 'etypeList') {
+                            targetSpec = { kind: 'etype', multi: true, defaultMode: 'exact' };
+                          } else if (p.type === 'mark') {
+                            targetSpec = { kind: 'mark', multi: true, defaultMode: 'contains' };
+                          } else if (selected.defId === 'pipe.branch' && p.key === 'value') {
+                            const field = String(selected.params.field || 'layer');
+                            const op = String(selected.params.op || 'equals');
+                            if (op !== 'notEmpty') {
+                              const k: CadTargetKind = field === 'type' ? 'etype' : field === 'block' ? 'block' : field === 'mark' ? 'mark' : 'layer';
+                              targetSpec = { kind: k, multi: op === 'equals' || op === 'wildcard', defaultMode: op === 'startsWith' ? 'prefix' : op === 'contains' ? 'contains' : 'exact' };
+                            }
+                          }
+                          return (
+                            <div key={p.key} className="block">
+                              <span className="block text-[11px] text-slate-400 font-semibold">{p.label}</span>
+                              {targetSpec ? (
+                                <CadTargetCombobox
+                                  className="mt-1"
+                                  kind={targetSpec.kind}
+                                  multi={targetSpec.multi}
+                                  defaultMode={targetSpec.defaultMode}
+                                  value={String(selected.params[p.key] ?? p.def)}
+                                  onChange={val => updateParam(selected.id, p.key, val)}
+                                  options={getTargetOptionsByKind(cadSelectorCtx, targetSpec.kind)}
+                                  isLive={cadSelectorCtx.isLive}
+                                  connected={cadSelectorCtx.connected}
+                                  onRefresh={cadSelectorCtx.onRefreshLive}
+                                />
+                              ) : p.type === 'select' ? <select className={inpCls + ' mt-1'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)}>{(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}</select>
+                                : p.type === 'number' ? <input type="number" className={inpCls + ' mt-1 font-mono'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value === '' ? '' : Number(e.target.value))} />
+                                : p.type === 'bool' ? <input type="checkbox" checked={Boolean(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.checked)} className="mt-1 accent-cyan-400 w-4 h-4 block" />
+                                : p.type === 'textarea' ? <>
+                                  <textarea rows={4} spellCheck={false} className={inpCls + ' mt-1 font-mono text-[11px] leading-relaxed'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)} />
+                                  <button onClick={() => setMode('python')} className="text-[10.5px] text-cyan-300 font-bold mt-1 inline-flex items-center gap-1"><Code size={11} />Ouvrir le Python Studio complet</button>
+                                </>
+                                : <input className={inpCls + ' mt-1 font-mono'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)} placeholder="(vide = critère ignoré)" />}
+                            </div>
+                          );
+                        })}
                       </div>
                     </section>)}
                   {selDef.ins.some(p => p.def !== undefined) && (
@@ -2783,7 +2838,21 @@ export default function App() {
                                 options={availableBlockOptions}
                                 isLive={bridgeSettings.runMode === 'live'}
                                 connected={connected}
+                                allowWildcards={false}
                                 onRefreshBlocks={bridgeSettings.runMode === 'live' ? () => syncLiveDwg() : undefined}
+                              />
+                            ) : p.type === 'CadLayer' ? (
+                              <CadTargetCombobox
+                                className="flex-1 min-w-0"
+                                kind="layer"
+                                allowWildcards={false}
+                                disabled={isConn}
+                                value={String(selected.params[key] ?? p.def)}
+                                onChange={val => updateParam(selected.id, key, val)}
+                                options={availableLayerOptions}
+                                isLive={cadSelectorCtx.isLive}
+                                connected={cadSelectorCtx.connected}
+                                onRefresh={cadSelectorCtx.onRefreshLive}
                               />
                             ) : (
                               <input disabled={isConn} className={inpCls + ' font-mono !py-1 disabled:opacity-40'} value={String(selected.params[key] ?? p.def)} onChange={e => updateParam(selected.id, key, typeof p.def === 'number' ? (e.target.value === '' ? '' : Number(e.target.value)) : e.target.value)} />
@@ -2970,6 +3039,7 @@ export default function App() {
           node={pipelineNode}
           simulation={simulation}
           bridgeSettings={bridgeSettings}
+          cadSelector={cadSelectorCtx}
           onChangeBricks={next => updateBricks(pipelineNode.id, next)}
           onRunNode={() => void executeGraph('selected', pipelineNode.id)}
           onClose={() => setPipelineNodeId(null)}
