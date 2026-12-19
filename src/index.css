@@ -779,6 +779,54 @@ select option { background: var(--kjl-bg-surface); color: var(--kjl-text-strong)
   color: #94a3b8;
 }
 
+.kjl-status-preview {
+  background: var(--kjl-bg-surface);
+  border: 1px solid var(--kjl-border-strong);
+  box-shadow: var(--kjl-shadow-modal);
+  color: var(--kjl-text);
+  animation: kjl-status-preview-in 150ms var(--kjl-spring) backwards;
+}
+.kjl-status-preview-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  border-radius: 999px;
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  line-height: 1.2;
+  border: 1px solid var(--kjl-border-strong);
+  background: var(--kjl-bg-elevated);
+  color: var(--kjl-text-secondary);
+}
+.kjl-status-preview-badge[data-status="success"] {
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.15);
+  color: #10b981;
+}
+.kjl-status-preview-badge[data-status="running"],
+.kjl-status-preview-badge[data-status="receiving"] {
+  border-color: color-mix(in srgb, var(--kjl-accent) 60%, transparent);
+  background: color-mix(in srgb, var(--kjl-accent) 16%, transparent);
+  color: var(--kjl-accent);
+}
+.kjl-status-preview-badge[data-status="warning"],
+.kjl-status-preview-badge[data-status="waiting"],
+.kjl-status-preview-badge[data-status="paused"] {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.15);
+  color: #f59e0b;
+}
+.kjl-status-preview-badge[data-status="error"] {
+  border-color: rgba(244, 63, 94, 0.52);
+  background: rgba(244, 63, 94, 0.16);
+  color: #f43f5e;
+}
+@keyframes kjl-status-preview-in {
+  from { opacity: 0; scale: 0.96; }
+  to { opacity: 1; scale: 1; }
+}
+
 .kjl-sync-indicator {
   position: relative;
   display: inline-flex;

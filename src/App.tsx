@@ -4,10 +4,10 @@ import {
   ChevronDown, ChevronRight, Eye, Maximize2, Minimize2, Crosshair,
   Layers, Box, Shapes, Wrench, Type, Braces, Code, Cpu, FileSpreadsheet, ShieldCheck, FolderOpen,
   File, Network, Workflow, Terminal, History, BarChart3, CheckCircle2,
-  Clock, Zap, Loader2, PlugZap, Server, Database, Sparkles, Info,
+  Clock, Zap, PlugZap, Server, Database, Sparkles, Info,
   FileText, GitBranch, Blocks, RefreshCw, Palette, PanelLeftClose, PanelLeftOpen, PanelRightClose,
   PanelRightOpen, FolderKanban, FilePlus2, Broom, CircleDot, FolderArchive, Gauge,
-  AlertTriangle, XCircle, HelpCircle,
+  HelpCircle,
 } from 'lucide-react';
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import {
@@ -33,6 +33,7 @@ import { ProjectManagerModal } from './components/ProjectManagerModal';
 import { HelpCenter } from './components/HelpCenter';
 import { GuidedTour } from './components/GuidedTour';
 import { HelpTip } from './components/HelpTip';
+import { NodeStatusButton, type NodeStatusKey } from './components/NodeStatusButton';
 import {
   HELP_TOURS, loadHelpProgress, saveHelpProgress,
   type HelpActionId, type HelpProgress, type HelpSectionId, type HelpTour,
@@ -2428,26 +2429,26 @@ export default function App() {
                               >
                                 <span className="kjl-sync-dot" />
                               </button>
-                              <button
-                                type="button"
-                                data-nodrag="1"
-                                data-status={statusKey}
+                              <NodeStatusButton
+                                node={n}
+                                def={def}
+                                statusKey={statusKey as NodeStatusKey}
+                                label={meta.label}
+                                actionHint={
+                                  statusKey === 'running' ? 'Exécution…'
+                                    : statusKey === 'paused' || statusKey === 'waiting' || statusKey === 'warning' || statusKey === 'receiving'
+                                      ? 'Clic : inspecter'
+                                      : statusKey === 'success' ? 'Clic : relancer'
+                                        : statusKey === 'error' ? 'Clic : réessayer'
+                                          : 'Clic : exécuter'
+                                }
+                                pulse={meta.pulse}
+                                isLiveMode={bridgeSettings.runMode === 'live'}
+                                connected={connected}
+                                simulation={simulation}
                                 disabled={statusKey === 'running'}
                                 onClick={handleStatusClick}
-                                title={meta.title}
-                                aria-label={`${meta.label} — ${meta.title}`}
-                                className={`kjl-node-status-btn ${meta.pulse ? 'pulse-dot' : ''}`}
-                              >
-                                {statusKey === 'running' ? <Loader2 size={9} className="animate-spin shrink-0" />
-                                  : statusKey === 'success' ? <CheckCircle2 size={9} className="shrink-0" />
-                                    : statusKey === 'warning' ? <AlertTriangle size={9} className="shrink-0" />
-                                      : statusKey === 'error' ? <XCircle size={9} className="shrink-0" />
-                                        : statusKey === 'paused' ? <CircleDot size={9} className="shrink-0" />
-                                          : statusKey === 'waiting' ? <Clock size={9} className="shrink-0" />
-                                            : statusKey === 'receiving' ? <Zap size={9} className="shrink-0" />
-                                              : <Play size={8} className="shrink-0" />}
-                                <span>{meta.label}</span>
-                              </button>
+                              />
                             </div>
                           );
                         })()}
