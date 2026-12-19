@@ -138,6 +138,10 @@ export const NODE_CATALOG: NodeDef[] = [
     par('pattern', 'Motif / liste (* ?)', 'text', '*'),
     par('excludeEmpty', 'Entités présentes uniquement', 'bool', false),
   ] },
+  { id: 'core.subworkflow', code: 'Workflow.SubGraph', name: 'Sous-workflow', cat: 'core', engine: 'Core', desc: 'Encapsule un groupe de nœuds réutilisable pour compacter un grand graphe. Dépliable à tout moment.', ins: [P('input', 'Any')], outs: [P('result', 'Any'), P('summary', 'String')], params: [
+    par('subworkflowId', 'Identifiant', 'text', ''),
+    par('label', 'Nom affiché', 'text', 'Sous-workflow'),
+  ] },
   // PYTHON
   { id: 'py.script', code: 'Python.Script', name: 'Script Python personnalisé', cat: 'python', engine: 'Python', desc: 'Éditeur intégré, worker isolé (timeout, imports contrôlés), IO typés et validés.', ins: [P('entities', 'CadEntityCollection')], outs: [P('result', 'Any')], params: [par('code', 'Code Python', 'textarea', "result = [e for e in entities if e['layer'] == 'STRUCTURE']\n# worker isolé · timeout 10 s · stdlib uniquement")] },
   { id: 'py.filter', code: 'Python.FilterByLayer', name: 'Filtrer (Python)', cat: 'python', engine: 'Python', desc: 'List comprehension Python sur la sélection.', ins: [P('entities', 'CadEntityCollection')], outs: [P('filtered', 'List')], params: [par('expr', 'Condition', 'select', "layer == 'STRUCTURE'", ["layer == 'STRUCTURE'", "length > 100", "x > 250", "type == 'INSERT'", "z > 0"])] },

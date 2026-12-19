@@ -7,7 +7,7 @@ import {
   Clock, Zap, PlugZap, Server, Database, Sparkles, Info,
   FileText, GitBranch, Blocks, RefreshCw, Palette, PanelLeftClose, PanelLeftOpen, PanelRightClose,
   PanelRightOpen, FolderKanban, FilePlus2, Broom, CircleDot, FolderArchive, Gauge,
-  HelpCircle,
+  HelpCircle, AlertTriangle,
 } from 'lucide-react';
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import {
@@ -34,6 +34,16 @@ import { HelpCenter } from './components/HelpCenter';
 import { GuidedTour } from './components/GuidedTour';
 import { HelpTip } from './components/HelpTip';
 import { NodeStatusButton, type NodeStatusKey } from './components/NodeStatusButton';
+import { WorkflowVariablesPanel } from './components/WorkflowVariablesPanel';
+import { IssuesPanel } from './components/IssuesPanel';
+import {
+  loadWorkflowVariables, resolveNodeParams, saveWorkflowVariables, type WorkflowVariable,
+} from './utils/workflowVariables';
+import {
+  type SubWorkflowDef, createSubWorkflowFromSelection, expandSubWorkflowInstance,
+  loadSubWorkflows, saveSubWorkflows,
+} from './utils/subWorkflows';
+import { computeWorkflowIssues } from './utils/workflowDiagnostics';
 import {
   HELP_TOURS, loadHelpProgress, saveHelpProgress,
   type HelpActionId, type HelpProgress, type HelpSectionId, type HelpTour,
@@ -509,7 +519,11 @@ export default function App() {
   const activeRelease = ACAD_RELEASES.find(r => r.year === bridgeSettings.activeAcadYear) || ACAD_RELEASES[11];
   const [showCad, setShowCad] = useState(true);
   const [running, setRunning] = useState(false);
-  const [bottomTab, setBottomTab] = useState<'console' | 'history' | 'results' | 'stats'>('console');
+  const [bottomTab, setBottomTab] = useState<'console' | 'history' | 'results' | 'issues' | 'stats'>('console');
+  const [workflowVars, setWorkflowVars] = useState<WorkflowVariable[]>(() => loadWorkflowVariables());
+  const [subWorkflows, setSubWorkflows] = useState<SubWorkflowDef[]>(() => loadSubWorkflows());
+  useEffect(() => { saveWorkflowVariables(workflowVars); }, [workflowVars]);
+  useEffect(() => { saveSubWorkflows(subWorkflows); }, [subWorkflows]);
   const [bottomOpen, setBottomOpen] = useState(true);
   const [bridgeBottomOpen, setBridgeBottomOpen] = useState(false);
   const isBottomOpen = mode === 'bridge' ? bridgeBottomOpen : bottomOpen;
@@ -1541,13 +1555,21 @@ export default function App() {
       const byId = new Map(working.map(n => [n.id, n]));
       const started = performance.now();
       const pacePromise = timings.nodeRunMs > 0 ? sleep(timings.nodeRunMs) : Promise.resolve();
+      const resolvedP = resolveNodeParams(cur.params, workflowVars);
+      if (resolvedP.missing.length) {
+        log(`${def.code} : variable(s) introuvable(s) : ${resolvedP.missing.map(m => `\${${m}}`).join(', ')}`, 'warn');
+      } else if (resolvedP.used.length) {
+        log(`${def.code} : variables résolues (${resolvedP.used.join(', ')})`, 'info');
+      }
+      const curResolved: WNode = resolvedP.used.length ? { ...cur, params: resolvedP.params } : cur;
       try {
-        const res = await executeNodeAsync(cur, edges, byId, {
+        const res = await executeNodeAsync(curResolved, edges, byId, {
           entities,
           layers,
           blocks,
           simulation,
           confirmDestructive,
+          subWorkflows,
           bridgeSettings,
           bridge: {
             version: bridgeSummary.deployedVersion || bridgeSettings.appVersion,
@@ -1785,9 +1807,9 @@ export default function App() {
 
   const addAtCenter = (defId: string) => {
     const c = canvasRef.current?.getBoundingClientRect();
-    if (!c) { addNode(defId, 300, 200); return; }
+    if (!c) return addNode(defId, 300, 200);
     const wx = (c.width / 2 - view.x) / view.k, wy = (c.height / 2 - view.y) / view.k;
-    addNode(defId, wx - NODE_W / 2 + (Math.random() * 90 - 45), wy - 50 + (Math.random() * 90 - 45));
+    return addNode(defId, wx - NODE_W / 2 + (Math.random() * 90 - 45), wy - 50 + (Math.random() * 90 - 45));
   };
   const toggleFav = (id: string) => setFavorites(s => { const n = new Set(s); if (n.has(id)) n.delete(id); else n.add(id); return n; });
   const filteredCatalog = NODE_CATALOG.filter(d => !search || `${d.name} ${d.code} ${d.id} ${catLabel(d.cat)}`.toLowerCase().includes(search.toLowerCase()));
@@ -2098,6 +2120,47 @@ export default function App() {
                       <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300/90 px-1 pb-1">★ Favoris</div>
                       {NODE_CATALOG.filter(d => favorites.has(d.id)).map(d => <LibraryRow key={d.id} def={d} fav onToggleFav={() => toggleFav(d.id)} onAdd={() => addAtCenter(d.id)} />)}
                     </div>)}
+                  {subWorkflows.length > 0 && !search && (
+                    <div className="px-2 pt-2">
+                      <div className="text-[10px] font-bold uppercase tracking-wider text-cyan-300/90 px-1 pb-1">
+                        Sous-workflows ({subWorkflows.length})
+                      </div>
+                      <div className="space-y-1">
+                        {subWorkflows.map(sw => (
+                          <div key={sw.id} className="group flex items-center gap-2 px-2 py-1.5 rounded-lg border border-slate-800/80 bg-[#0b1220] hover:border-cyan-500/40">
+                            <Workflow size={13} className="text-cyan-300 shrink-0" />
+                            <div className="flex-1 min-w-0 leading-tight">
+                              <div className="text-[11px] font-semibold text-slate-200 truncate">{sw.name}</div>
+                              <div className="text-[9px] font-mono text-slate-500 truncate">{sw.nodes.length} nœuds · {sw.edges.length} liens</div>
+                            </div>
+                            <button
+                              type="button"
+                              title="Insérer ce sous-workflow sur le canvas"
+                              onClick={() => {
+                                const created = addAtCenter('core.subworkflow');
+                                setNodes(prev => prev.map(x => x.id === created.id ? { ...x, params: { subworkflowId: sw.id, label: sw.name } } : x));
+                                log(`Sous-workflow « ${sw.name} » inséré sur le canvas.`, 'success');
+                              }}
+                              className="w-5 h-5 rounded bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-slate-300 flex items-center justify-center shrink-0"
+                            >
+                              <Plus size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              title="Supprimer ce sous-workflow de la bibliothèque"
+                              onClick={() => {
+                                setSubWorkflows(prev => prev.filter(x => x.id !== sw.id));
+                                log(`Sous-workflow « ${sw.name} » supprimé de la bibliothèque.`, 'info');
+                              }}
+                              className="w-5 h-5 rounded hover:bg-rose-500/20 text-slate-500 hover:text-rose-300 flex items-center justify-center shrink-0 opacity-0 group-hover:opacity-100"
+                            >
+                              <Trash2 size={10} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {CATEGORIES.map(cat => {
                     const items = filteredCatalog.filter(d => d.cat === cat.id);
                     if (!items.length) return null;
@@ -2618,6 +2681,43 @@ export default function App() {
                     <Copy size={11} /> Dupliquer
                   </button>
                   <button
+                    onClick={() => {
+                      const selNodes = nodes.filter(n => selectedIds.includes(n.id));
+                      if (selNodes.length < 2) return;
+                      pushHistory();
+                      const nextIdx = subWorkflows.length + 1;
+                      const res = createSubWorkflowFromSelection(selNodes, edges, `Sous-workflow ${nextIdx}`);
+                      setSubWorkflows(prev => [...prev, res.def]);
+                      const idSet = new Set(selNodes.map(n => n.id));
+                      const newNodeId = `n_${uid()}`;
+                      const swNode: WNode = {
+                        id: newNodeId,
+                        defId: 'core.subworkflow',
+                        x: workspacePrefs.snap(res.centerX),
+                        y: workspacePrefs.snap(res.centerY),
+                        params: { subworkflowId: res.def.id, label: res.def.name },
+                        state: 'idle',
+                        inputs: {},
+                        outputs: {},
+                      };
+                      const keptEdges = edges.filter(e => !idSet.has(e.from) && !idSet.has(e.to));
+                      const boundaryIn = res.incomingEdges[0]
+                        ? [{ id: `e_${uid()}`, from: res.incomingEdges[0].from, fromPort: res.incomingEdges[0].fromPort, to: newNodeId, toPort: 'input' }]
+                        : [];
+                      const boundaryOut = res.outgoingEdges[0]
+                        ? [{ id: `e_${uid()}`, from: newNodeId, fromPort: 'result', to: res.outgoingEdges[0].to, toPort: res.outgoingEdges[0].toPort }]
+                        : [];
+                      setNodes(prev => [...prev.filter(n => !idSet.has(n.id)), swNode]);
+                      setEdges([...keptEdges, ...boundaryIn, ...boundaryOut]);
+                      setSelectedIds([newNodeId]);
+                      log(`${selNodes.length} nœuds compactés en « ${res.def.name} » (réutilisable depuis la bibliothèque).`, 'success');
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-[10.5px] font-bold border border-cyan-500/35"
+                    title="Compacter la sélection en un sous-workflow réutilisable"
+                  >
+                    <Minimize2 size={11} /> Compacter
+                  </button>
+                  <button
                     onClick={() => deleteNodes(selectedIds)}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-[10.5px] font-bold border border-rose-500/35"
                     title="Supprimer les nœuds sélectionnés (Suppr)"
@@ -2808,12 +2908,29 @@ export default function App() {
           )}
           <div style={isBottomOpen ? { height: prefs.bottomHeight } : undefined} className={`shrink-0 bg-[#090f1c] flex flex-col ${isBottomOpen ? '' : 'h-9 border-t border-slate-800'}`}>
             <div className="flex items-center gap-1 px-2 h-9 shrink-0 overflow-x-auto">
-              {([['console', Terminal, 'Console'], ['history', History, 'Historique'], ['results', CheckCircle2, 'Résultats'], ['stats', BarChart3, 'Statistiques']] as const).map(([k, Icon, l]) => (
-                <button key={k} onClick={() => { setBottomTab(k); setIsBottomOpen(true); }} className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${bottomTab === k && isBottomOpen ? 'bg-cyan-500/15 text-cyan-200 border border-cyan-500/30' : 'text-slate-400 hover:bg-slate-800/80 border border-transparent'}`}>
-                  <Icon size={12} />{l}
-                  {k === 'results' && successCount > 0 ? <span className="text-[9px] bg-cyan-500 text-slate-950 rounded-full px-1.5 font-black tabular-nums">{successCount}</span> : null}
-                  {k === 'console' && errorLogCount > 0 ? <span className="text-[9px] bg-rose-500 text-white rounded-full px-1.5 font-black tabular-nums">{errorLogCount}</span> : null}
-                </button>))}
+              {(() => {
+                const liveIssues = computeWorkflowIssues(nodes, edges, workflowVars, subWorkflows);
+                const errCount = liveIssues.filter(i => i.severity === 'error').length;
+                const warnCount = liveIssues.filter(i => i.severity === 'warning').length;
+                return (([
+                  ['console', Terminal, 'Console'],
+                  ['history', History, 'Historique'],
+                  ['results', CheckCircle2, 'Résultats'],
+                  ['issues', AlertTriangle, 'Anomalies'],
+                  ['stats', BarChart3, 'Statistiques'],
+                ] as const).map(([k, Icon, l]) => (
+                  <button key={k} onClick={() => { setBottomTab(k); setIsBottomOpen(true); }} className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${bottomTab === k && isBottomOpen ? 'bg-cyan-500/15 text-cyan-200 border border-cyan-500/30' : 'text-slate-400 hover:bg-slate-800/80 border border-transparent'}`}>
+                    <Icon size={12} />{l}
+                    {k === 'results' && successCount > 0 ? <span className="text-[9px] bg-cyan-500 text-slate-950 rounded-full px-1.5 font-black tabular-nums">{successCount}</span> : null}
+                    {k === 'console' && errorLogCount > 0 ? <span className="text-[9px] bg-rose-500 text-white rounded-full px-1.5 font-black tabular-nums">{errorLogCount}</span> : null}
+                    {k === 'issues' && (errCount + warnCount) > 0 ? (
+                      <span className={`text-[9px] rounded-full px-1.5 font-black tabular-nums ${errCount > 0 ? 'bg-rose-500 text-white' : 'bg-amber-500 text-slate-950'}`}>
+                        {errCount + warnCount}
+                      </span>
+                    ) : null}
+                  </button>
+                )));
+              })()}
               <div className="flex-1 min-w-2" />
               {bottomTab === 'console' && isBottomOpen && (
                 <div className="hidden md:flex items-center gap-1 text-[10px]">
@@ -2870,6 +2987,25 @@ export default function App() {
                           <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-200"><span className="w-2 h-2 rounded-full" style={{ background: stateDot(n.state) }} />{nodeDef(n.defId).code}<span className="ml-auto font-mono font-normal text-slate-500">{n.ms ?? '—'} ms</span></div>
                           {Object.entries(n.outputs).slice(0, 2).map(([k, v]) => <div key={k} className="font-mono text-[10px] text-cyan-200/85 truncate mt-0.5">{k} = {fmtVal(v)}</div>)}
                         </div>))}
+                  </div>)}
+                {bottomTab === 'issues' && (
+                  <div className="h-full overflow-y-auto px-3 pb-2">
+                    <IssuesPanel
+                      issues={computeWorkflowIssues(nodes, edges, workflowVars, subWorkflows)}
+                      onJumpToNode={nodeId => {
+                        const target = nodes.find(x => x.id === nodeId);
+                        if (!target) return;
+                        setMode('workflow');
+                        setSelectedId(nodeId);
+                        workspacePrefs.update({ rightCollapsed: false });
+                        smoothEnsureNodeVisible(target);
+                      }}
+                      onRerunNode={nodeId => {
+                        setMode('workflow');
+                        setSelectedId(nodeId);
+                        void executeGraph('selected', nodeId);
+                      }}
+                    />
                   </div>)}
                 {bottomTab === 'stats' && (
                   <div className="h-full overflow-y-auto px-3 pb-2 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2 content-start">
@@ -2949,7 +3085,28 @@ export default function App() {
                   )}
                   {(selDef.params || []).length > 0 && (
                     <section>
-                      <div className="text-[10px] font-black uppercase tracking-wider text-slate-500 pb-1.5">Paramètres</div>
+                      <div className="flex items-center justify-between pb-1.5">
+                        <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Paramètres</span>
+                        {selected.defId === 'core.subworkflow' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const swId = String(selected.params?.subworkflowId || '');
+                              const sw = subWorkflows.find(x => x.id === swId);
+                              if (!sw) { log('Sous-workflow introuvable — impossible de déplier.', 'error'); return; }
+                              pushHistory();
+                              const expanded = expandSubWorkflowInstance(sw, selected.x, selected.y, uid);
+                              setNodes(prev => [...prev.filter(x => x.id !== selected.id), ...expanded.nodes]);
+                              setEdges(prev => [...prev.filter(e => e.from !== selected.id && e.to !== selected.id), ...expanded.edges]);
+                              setSelectedIds(expanded.nodes.map(x => x.id));
+                              log(`Sous-workflow « ${sw.name} » déplié (${expanded.nodes.length} nœuds restaurés).`, 'success');
+                            }}
+                            className="inline-flex items-center gap-1 text-[10px] font-semibold text-cyan-300 hover:underline"
+                          >
+                            <Maximize2 size={10} /> Déplier
+                          </button>
+                        )}
+                      </div>
                       <div className="space-y-2">
                         {selDef.params!.map(p => {
                           if (selected.defId === 'pipe.sequence' && p.key === 'sequenceJson') {
@@ -3119,11 +3276,12 @@ export default function App() {
                     <button onClick={() => setMode('selection')} className={btnGhost}><Crosshair size={12} />Selection Studio</button>
                   </div>
                 </section>
-                <section>
-                  <div className="text-[10px] font-black uppercase tracking-wider text-slate-500 pb-1.5">Variables du workflow</div>
-                  {[['seuil_pt', 'Float', 'PT-'], ['dossier_plans', 'FilePath', 'C:\\KJL\\…\\R+2'], ['mode_batch', 'Boolean', 'true']].map(([n, t, v]) => (
-                    <div key={n} className="flex items-center gap-2 py-1 text-[11px]"><span className="w-2 h-2 rounded-full" style={{ background: TYPE_COLORS[t] }} /><span className="font-mono text-slate-200">{n}</span><span className="text-slate-600 font-mono text-[9.5px]">{t}</span><span className="ml-auto font-mono text-slate-400 truncate">{v}</span></div>))}
-                </section>
+                <WorkflowVariablesPanel
+                  variables={workflowVars}
+                  nodes={nodes}
+                  onChange={setWorkflowVars}
+                  onNotify={(m, k) => log(m, k)}
+                />
                 <section>
                   <div className="text-[10px] font-black uppercase tracking-wider text-slate-500 pb-1.5">Chaîne du connecteur</div>
                   {['React (UI)', 'WorkflowEngine (DAG)', 'ConnectorManager', `Flask CADService · :${bridgeSettings.flaskPort}`, `Bridge HTTP local · :${bridgeSettings.port}`, `Plugin C# ${bridgeSettings.bundleName}`, 'AutoCAD .NET API', 'Base de données DWG'].map((s, i, a) => (
@@ -3155,6 +3313,23 @@ export default function App() {
         <span>{nodes.length} nœuds · {totalBricks} briques · {edges.length} liens</span>
         <span className="hidden md:inline">DWG : {highlighted.size} sel.</span>
         <span className={`hidden md:inline font-bold ${simulation ? 'text-amber-300' : 'text-rose-300'}`}>{simulation ? 'DRY-RUN' : 'ÉCRITURE'}</span>
+        {(() => {
+          const allIssues = computeWorkflowIssues(nodes, edges, workflowVars, subWorkflows);
+          const errs = allIssues.filter(i => i.severity === 'error').length;
+          const warns = allIssues.filter(i => i.severity === 'warning').length;
+          if (errs === 0 && warns === 0) return null;
+          return (
+            <button
+              type="button"
+              onClick={() => { setBottomTab('issues'); setIsBottomOpen(true); }}
+              className={`inline-flex items-center gap-1 font-bold hover:underline ${errs > 0 ? 'text-rose-400' : 'text-amber-400'}`}
+              title="Ouvrir la liste des anomalies"
+            >
+              <AlertTriangle size={11} />
+              {errs > 0 ? `${errs} err.` : ''}{errs > 0 && warns > 0 ? ' · ' : ''}{warns > 0 ? `${warns} avert.` : ''}
+            </button>
+          );
+        })()}
         <div className="flex-1" />
         <button onClick={() => setShowTheme(v => !v)} className="inline-flex items-center gap-1.5 text-slate-400 hover:text-cyan-300 transition-colors" title="Changer de thème">
           <span className="w-2 h-2 rounded-full" style={{ background: theme.swatches[2] }} />

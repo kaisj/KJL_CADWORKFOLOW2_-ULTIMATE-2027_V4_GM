@@ -15,6 +15,10 @@ import { dialogService } from '../design/DialogService';
 import { aciToHex } from '../utils/cadColors';
 import type { WEdge, WNode } from '../engine';
 import {
+  EXCEL_FORMULA_EXAMPLES,
+  evaluateExcelFormula,
+} from '../utils/excelFormula';
+import {
   ACAD_ILLEGAL_CHARS_LIST, BatchRenameConfig, BlockRenameLogEntry, BlockRenamePreset,
   CaseMode, DEFAULT_BATCH_RENAME_CONFIG, ExtractMode, NumberingMode,
   appendRenameHistory, buildBatchRenamePreview, clearRenameHistory, cloneRenameConfig,
@@ -2074,11 +2078,22 @@ export function ExcelStudio({
   const [exporting, setExporting] = useState(false);
   const [readingCell, setReadingCell] = useState(false);
   const [serverCellVal, setServerCellVal] = useState<string | null>(null);
+  const [showMapping, setShowMapping] = useState(false);
+  type ExcelColSpec = {
+    id: string;
+    sourceKey: string;
+    header: string;
+    enabled: boolean;
+    formula?: string;
+  };
+  const [colMappingsBySheet, setColMappingsBySheet] = useState<Record<number, ExcelColSpec[]>>({});
+  const [newFormulaHeader, setNewFormulaHeader] = useState('');
+  const [newFormulaExpr, setNewFormulaExpr] = useState('=ROUND(Length / 1000, 2)');
 
   const docStem = (activeDocName || 'inventaire').replace(/\.dwg$/i, '').replace(/[^A-Za-z0-9_.-]+/g, '_');
   const xlsxFilename = `kjl_${docStem}.xlsx`;
 
-  const sheets: { name: string; rows: Record<string, string | number>[] }[] = useMemo(() => {
+  const rawSheets: { name: string; rows: Record<string, string | number>[] }[] = useMemo(() => {
     const inv = entities.map(e => ({ Handle: e.handle, Type: e.type, Layer: e.layer, Bloc: e.block || '', MARK: e.mark || '', X: Math.round(e.x), Y: Math.round(e.y), Z: e.z, Length: Math.round(e.length), Area: Math.round(e.area) }));
     const byLayer: Record<string, { n: number; len: number; area: number }> = {};
     entities.forEach(e => { byLayer[e.layer] = byLayer[e.layer] || { n: 0, len: 0, area: 0 }; byLayer[e.layer].n++; byLayer[e.layer].len += e.length; byLayer[e.layer].area += e.area; });
@@ -2087,8 +2102,40 @@ export function ExcelStudio({
     return [{ name: 'Inventaire', rows: inv }, { name: 'Métré par calque', rows: met }, { name: 'Attributs blocs', rows: attrs }];
   }, [entities]);
 
+  const getMappingForSheet = (si: number): ExcelColSpec[] => {
+    const baseKeys = rawSheets[si]?.rows.length ? Object.keys(rawSheets[si].rows[0]) : [];
+    const saved = colMappingsBySheet[si];
+    if (saved && saved.length) return saved;
+    return baseKeys.map(k => ({ id: `src_${k}`, sourceKey: k, header: k, enabled: true }));
+  };
+
+  const activeMapping = getMappingForSheet(sheet);
+  const enabledMapping = activeMapping.filter(c => c.enabled);
+
+  const sheets = useMemo(() => {
+    return rawSheets.map((s, si) => {
+      const mapping = getMappingForSheet(si).filter(c => c.enabled);
+      if (!mapping.length) return s;
+      const mappedRows = s.rows.map(r => {
+        const out: Record<string, string | number> = {};
+        const ctx: Record<string, string | number> = { ...r };
+        for (const col of mapping) {
+          const val = col.formula
+            ? evaluateExcelFormula(col.formula, ctx)
+            : (r[col.sourceKey] ?? '');
+          out[col.header] = val;
+          ctx[col.header] = val;
+        }
+        return out;
+      });
+      return { name: s.name, rows: mappedRows };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [rawSheets, colMappingsBySheet]);
+
   const rows = sheets[sheet].rows;
-  const keys = rows.length ? Object.keys(rows[0]) : [];
+  const keys = enabledMapping.map(c => c.header);
+  const rawKeys = rawSheets[sheet]?.rows.length ? Object.keys(rawSheets[sheet].rows[0]) : [];
   const colMatch = cell.trim().toUpperCase().match(/^([A-Z]+)(\d+)$/);
   const colIdx = colMatch ? Math.min(Math.max(0, colLettersToIndex(colMatch[1])), Math.max(0, keys.length - 1)) : 0;
   const excelRowNum = colMatch ? Number(colMatch[2]) : 2;
@@ -2096,6 +2143,59 @@ export function ExcelStudio({
   const cellVal = excelRowNum === 1
     ? (keys[colIdx] ?? '')
     : (rows[rowIdx] ? String(rows[rowIdx][keys[colIdx]] ?? '') : '');
+  const activeColFormula = enabledMapping[colIdx]?.formula;
+
+  const columnSums = useMemo(() => {
+    const out: Record<string, { sum: number; count: number; numeric: boolean }> = {};
+    for (const k of keys) {
+      let sum = 0;
+      let count = 0;
+      let numeric = rows.length > 0;
+      for (const r of rows) {
+        const v = r[k];
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          sum += v;
+          count++;
+        } else if (v === '' || v === null || v === undefined) {
+          continue;
+        } else {
+          numeric = false;
+          break;
+        }
+      }
+      out[k] = { sum: Math.round(sum * 100) / 100, count, numeric: numeric && count > 0 };
+    }
+    return out;
+  }, [keys, rows]);
+
+  const updateSheetMapping = (next: ExcelColSpec[]) => {
+    setColMappingsBySheet(prev => ({ ...prev, [sheet]: next }));
+  };
+
+  const moveCol = (idx: number, dir: -1 | 1) => {
+    const target = idx + dir;
+    if (target < 0 || target >= activeMapping.length) return;
+    const copy = [...activeMapping];
+    const [item] = copy.splice(idx, 1);
+    copy.splice(target, 0, item);
+    updateSheetMapping(copy);
+  };
+
+  const addFormulaColumn = () => {
+    const header = newFormulaHeader.trim() || `Calc_${activeMapping.filter(c => c.formula).length + 1}`;
+    const expr = newFormulaExpr.trim();
+    if (!expr) return;
+    const spec: ExcelColSpec = {
+      id: `fx_${Date.now().toString(36)}`,
+      sourceKey: header,
+      header,
+      enabled: true,
+      formula: expr.startsWith('=') ? expr : `=${expr}`,
+    };
+    updateSheetMapping([...activeMapping, spec]);
+    setNewFormulaHeader('');
+    log(`Colonne calculée « ${header} » ajoutée (${spec.formula})`, 'success');
+  };
 
   const exportXlsx = async () => {
     setExporting(true);
@@ -2122,19 +2222,25 @@ export function ExcelStudio({
     log(`OpenPyXL ${sheets[sheet].name}!${cell} = ${JSON.stringify(val)}`, 'success');
   };
 
+  const formulaCount = activeMapping.filter(c => c.formula).length;
+
   return (
     <StudioShell
       icon={FileSpreadsheet}
       title="Excel Studio"
-      sub="Export XLSX réel via OpenPyXL · lecture cellule OpenPyXL · protection contre l’injection de formules"
+      sub="Mapping de colonnes, formules calculées sûres & export XLSX réel via OpenPyXL"
       right={
         <>
           <ModeBadges settings={settings} connected={connected} onSyncLiveDwg={onRefreshLiveDwg} />
-          <span className="text-[10px] font-mono px-2 py-1 rounded bg-slate-800 text-slate-300">
-            {isDocLive ? 'DWG RÉEL' : 'DÉMO'}
-          </span>
+          <button
+            className={`${btnGhost} ${showMapping ? '!border-cyan-400/60 !bg-cyan-500/15 !text-cyan-200' : ''}`}
+            onClick={() => setShowMapping(v => !v)}
+            title="Configurer le mapping de colonnes et les formules"
+          >
+            <Filter size={13} /> Colonnes &amp; Formules{formulaCount > 0 ? ` (${formulaCount})` : ''}
+          </button>
           <button className={btnGhost} disabled={readingCell} onClick={() => void verifyCellOpenPyxl()} title="Lire la cellule sélectionnée via OpenPyXL">
-            {readingCell ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />} Lire {cell} (OpenPyXL)
+            {readingCell ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />} Lire {cell}
           </button>
           <button className={btnGhost} onClick={() => { downloadStudioFile(`kjl_${sheets[sheet].name.replace(/\s+/g, '_')}.csv`, toCsv(rows), 'text/csv'); log(`Feuille « ${sheets[sheet].name} » exportée en CSV (${rows.length} lignes)`, 'success'); }}>
             <Download size={13} /> CSV
@@ -2145,6 +2251,116 @@ export function ExcelStudio({
         </>
       }
     >
+      {showMapping && (
+        <div className="mb-3 rounded-lg border border-slate-800 bg-[#0d1526] p-3.5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold text-slate-100">
+                Mapping de colonnes — {sheets[sheet].name}
+              </div>
+              <div className="text-[10.5px] text-slate-400">
+                Activez, renommez, réordonnez les colonnes ou ajoutez des colonnes calculées (exportées dans CSV et XLSX).
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setColMappingsBySheet(prev => {
+                  const next = { ...prev };
+                  delete next[sheet];
+                  return next;
+                });
+                log(`Mapping de « ${sheets[sheet].name} » réinitialisé.`, 'info');
+              }}
+              className="text-[10.5px] text-slate-400 hover:text-cyan-300 underline"
+            >
+              Réinitialiser
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-1.5">
+            {activeMapping.map((col, idx) => (
+              <div key={col.id} className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg border border-slate-800 bg-[#070d19] text-[11px]">
+                <input
+                  type="checkbox"
+                  checked={col.enabled}
+                  onChange={e => {
+                    const next = activeMapping.map(c => c.id === col.id ? { ...c, enabled: e.target.checked } : c);
+                    updateSheetMapping(next);
+                  }}
+                  className="accent-emerald-400 cursor-pointer"
+                />
+                <input
+                  value={col.header}
+                  onChange={e => {
+                    const next = activeMapping.map(c => c.id === col.id ? { ...c, header: e.target.value } : c);
+                    updateSheetMapping(next);
+                  }}
+                  className="flex-1 min-w-0 bg-transparent font-mono text-[11px] text-slate-100 outline-none border-b border-transparent focus:border-cyan-400"
+                  title={col.formula ? `Formule : ${col.formula}` : `Source : ${col.sourceKey}`}
+                />
+                {col.formula && (
+                  <span className="text-[9px] font-mono text-emerald-300 shrink-0" title={col.formula}>fx</span>
+                )}
+                <button type="button" onClick={() => moveCol(idx, -1)} disabled={idx === 0} className="text-slate-500 hover:text-slate-200 disabled:opacity-30 px-0.5" title="Monter">↑</button>
+                <button type="button" onClick={() => moveCol(idx, 1)} disabled={idx === activeMapping.length - 1} className="text-slate-500 hover:text-slate-200 disabled:opacity-30 px-0.5" title="Descendre">↓</button>
+                {col.formula && (
+                  <button
+                    type="button"
+                    onClick={() => updateSheetMapping(activeMapping.filter(c => c.id !== col.id))}
+                    className="text-rose-400 hover:text-rose-300 px-0.5"
+                    title="Supprimer la colonne calculée"
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+
+          {/* Add calculated formula column */}
+          <div className="pt-2 border-t border-slate-800 space-y-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                value={newFormulaHeader}
+                onChange={e => setNewFormulaHeader(e.target.value)}
+                placeholder="Nom colonne (ex. Longueur_m)"
+                className="w-48 bg-[#070d19] border border-slate-700/80 rounded-md px-2.5 py-1.5 text-[11px] font-mono text-slate-100 outline-none focus:border-cyan-400"
+              />
+              <input
+                value={newFormulaExpr}
+                onChange={e => setNewFormulaExpr(e.target.value)}
+                placeholder="=ROUND(Length / 1000, 2)"
+                className="flex-1 min-w-[200px] bg-[#070d19] border border-slate-700/80 rounded-md px-2.5 py-1.5 text-[11px] font-mono text-emerald-300 outline-none focus:border-emerald-400"
+                onKeyDown={e => { if (e.key === 'Enter') addFormulaColumn(); }}
+              />
+              <button type="button" onClick={addFormulaColumn} className={btnPrimary}>
+                <Plus size={12} /> Ajouter formule
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+              <span className="text-slate-500">Modèles :</span>
+              {EXCEL_FORMULA_EXAMPLES.map(ex => (
+                <button
+                  key={ex.label}
+                  type="button"
+                  onClick={() => {
+                    setNewFormulaHeader(ex.label.replace(/[^A-Za-z0-9_]+/g, '_'));
+                    setNewFormulaExpr(ex.formula);
+                  }}
+                  className="px-2 py-0.5 rounded border border-slate-700/80 text-slate-300 hover:border-cyan-500/40 hover:text-cyan-200 font-mono"
+                >
+                  {ex.label}
+                </button>
+              ))}
+              <span className="ml-auto text-slate-500 font-mono">
+                Champs : {rawKeys.slice(0, 8).join(', ')}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="rounded-lg border border-slate-800 bg-[#0d1526] overflow-hidden">
         <div className="flex items-center gap-2 px-3 py-2 border-b border-slate-800">
           <input
@@ -2153,10 +2369,10 @@ export function ExcelStudio({
             className="font-mono text-xs bg-slate-800 rounded px-2 py-1 text-cyan-300 w-16 text-center outline-none"
           />
           <span className="font-mono text-xs text-slate-400 flex-1 truncate">
-            fx&nbsp;&nbsp;{cellVal ? `${keys[colIdx]} = ${JSON.stringify(cellVal)}` : '— cellule vide'}
+            fx&nbsp;&nbsp;{activeColFormula ? `${activeColFormula} → ` : ''}{cellVal ? `${keys[colIdx]} = ${JSON.stringify(cellVal)}` : '— cellule vide'}
             {serverCellVal !== null && <span className="text-emerald-300 ml-2">· OpenPyXL: {JSON.stringify(serverCellVal)}</span>}
           </span>
-          <span className="text-[10px] text-slate-500 font-mono">{xlsxFilename}</span>
+          <span className="text-[10px] text-slate-500 font-mono">{isDocLive ? 'DWG RÉEL' : 'DÉMO'} · {xlsxFilename}</span>
         </div>
         <div className="overflow-auto max-h-[380px]">
           <table className="w-full text-xs">
@@ -2167,9 +2383,9 @@ export function ExcelStudio({
                   <th
                     key={k}
                     onClick={() => { setCell(`${indexToColLetters(ci)}${rowIdx + 2}`); setServerCellVal(null); }}
-                    className={`text-left px-3 py-1.5 font-mono cursor-pointer ${ci === colIdx ? 'text-emerald-300 bg-emerald-500/10' : ''}`}
+                    className={`text-left px-3 py-1.5 font-mono cursor-pointer whitespace-nowrap ${ci === colIdx ? 'text-emerald-300 bg-emerald-500/10' : ''}`}
                   >
-                    {indexToColLetters(ci)} · {k}
+                    {indexToColLetters(ci)} · {k}{enabledMapping[ci]?.formula ? ' (fx)' : ''}
                   </th>
                 ))}
               </tr>
@@ -2177,12 +2393,12 @@ export function ExcelStudio({
             <tbody>
               {rows.slice(0, 60).map((r, ri) => (
                 <tr key={ri} className="border-t border-slate-800/50">
-                  <td className="px-2 py-1 text-slate-600 font-mono text-center">{ri + 2}</td>
+                  <td className="px-2 py-1 text-slate-600 font-mono text-center tabular-nums">{ri + 2}</td>
                   {keys.map((k, ci) => (
                     <td
                       key={k}
                       onClick={() => { setCell(`${indexToColLetters(ci)}${ri + 2}`); setServerCellVal(null); }}
-                      className={`px-3 py-1 font-mono cursor-cell ${ci === colIdx && ri === rowIdx ? 'outline outline-1 outline-emerald-400 bg-emerald-500/10 text-emerald-200' : 'text-slate-300'}`}
+                      className={`px-3 py-1 font-mono cursor-cell tabular-nums ${ci === colIdx && ri === rowIdx ? 'outline outline-1 outline-emerald-400 bg-emerald-500/10 text-emerald-200' : 'text-slate-300'}`}
                     >
                       {String(r[k] ?? '')}
                     </td>
@@ -2190,13 +2406,28 @@ export function ExcelStudio({
                 </tr>
               ))}
             </tbody>
+            {rows.length > 0 && keys.some(k => columnSums[k]?.numeric) && (
+              <tfoot className="bg-slate-900/90 border-t border-slate-700 sticky bottom-0 text-[11px]">
+                <tr>
+                  <td className="px-2 py-1.5 font-mono text-cyan-300 text-center">Σ</td>
+                  {keys.map(k => {
+                    const stat = columnSums[k];
+                    return (
+                      <td key={k} className="px-3 py-1.5 font-mono text-cyan-300 tabular-nums whitespace-nowrap">
+                        {stat?.numeric ? `${stat.sum}` : ''}
+                      </td>
+                    );
+                  })}
+                </tr>
+              </tfoot>
+            )}
           </table>
         </div>
         <div className="flex items-center gap-1 px-2 py-1.5 border-t border-slate-800 bg-slate-900/60">
           {sheets.map((s, i) => (
             <button key={s.name} onClick={() => { setSheet(i); setCell('A2'); setServerCellVal(null); }} className={`text-xs px-3 py-1 rounded ${sheet === i ? 'bg-emerald-500/25 text-emerald-200 font-bold' : 'text-slate-400 hover:bg-slate-800'}`}>{s.name}</button>
           ))}
-          <span className="ml-auto text-[11px] text-slate-500">{rows.length} lignes · cliquez une cellule</span>
+          <span className="ml-auto text-[11px] text-slate-500 tabular-nums">{rows.length} lignes · {keys.length} colonnes</span>
         </div>
       </div>
     </StudioShell>

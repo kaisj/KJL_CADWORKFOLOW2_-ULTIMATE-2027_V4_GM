@@ -13,6 +13,7 @@ import {
   type SequenceTargetKind, compileSequenceToBridgePayload, expandTargetList,
   parseSequenceSteps, runAtomicForEachList, runAtomicSequence,
 } from './utils/sequenceChain';
+import type { SubWorkflowDef } from './utils/subWorkflows';
 
 export type ExecSource = 'live-direct' | 'live-flask' | 'local-core' | 'demo';
 
@@ -72,6 +73,7 @@ export interface ExecCtx {
   blocks?: LiveBlockRow[];
   simulation: boolean;
   confirmDestructive?: boolean;
+  subWorkflows?: SubWorkflowDef[];
   bridge?: { version: string; port: number; target: string; verified: boolean };
   bridgeSettings?: BridgeSettings;
 }
@@ -873,6 +875,35 @@ function executeCoreLocal(
     case 'core.if': out.result = (inp.condition !== false ? inp.ifTrue : inp.ifFalse) ?? inp.ifTrue ?? inp.ifFalse ?? '—'; break;
     case 'core.watch': out.value = inp.value; break;
     case 'core.string': out.result = `${inp.text ?? ''}${inp.value !== undefined ? (Array.isArray((inp.value as { entities?: unknown })?.entities) ? ((inp.value as { entities: unknown[] }).entities.length + ' entités') : String(inp.value)) : ''}`; break;
+    case 'core.subworkflow': {
+      const swId = String(prm.subworkflowId || '').trim();
+      const sw = (ctx.subWorkflows || []).find(s => s.id === swId);
+      if (!sw) {
+        throw new Error(swId ? `Sous-workflow « ${swId} » introuvable.` : 'Aucun sous-workflow associé.');
+      }
+      const order = topoSort(sw.nodes, sw.edges);
+      if (!order) {
+        throw new Error(`Cycle détecté dans le sous-workflow « ${sw.name} ».`);
+      }
+      const localMap = new Map<string, WNode>(sw.nodes.map(n => [n.id, { ...n, outputs: {}, inputs: {}, state: 'idle' }]));
+      let lastOut: unknown = inp.input;
+      for (const sid of order) {
+        const sn = localMap.get(sid);
+        if (!sn) continue;
+        const rOuts = executeNode(sn, sw.edges, localMap, ctx);
+        const updated: WNode = { ...sn, outputs: rOuts, state: 'success' };
+        localMap.set(sid, updated);
+        const vals = Object.values(rOuts);
+        if (vals.length) lastOut = vals[0];
+      }
+      if (sw.exitNodeId && localMap.has(sw.exitNodeId)) {
+        const exVals = Object.values(localMap.get(sw.exitNodeId)!.outputs);
+        if (exVals.length) lastOut = exVals[0];
+      }
+      out.result = lastOut;
+      out.summary = `${sw.name} (${sw.nodes.length} nœuds)`;
+      break;
+    }
     case 'list.fromPattern': {
       const kind = (String(prm.source || 'layer') as SequenceTargetKind);
       const pattern = String(prm.pattern ?? '*');
