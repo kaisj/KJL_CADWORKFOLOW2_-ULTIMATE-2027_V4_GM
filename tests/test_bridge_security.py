@@ -353,6 +353,39 @@ class TestBridgeApiSecurity(unittest.TestCase):
             non_cad = self.client.post("/api/bridge/sessions/focus-pid", json={"pid": 9999}, headers=self.auth_headers())
             self.assertEqual(non_cad.status_code, 404)
 
+    def test_launch_autocad_valide_auth_inventaire_et_dwg(self):
+        unauth = self.client.post("/api/bridge/sessions/launch", json={"year": 2026}, headers={"Origin": GOOD_ORIGIN})
+        self.assertEqual(unauth.status_code, 401)
+
+        bad_dwg_flag = self.client.post("/api/bridge/sessions/launch", json={"year": 2026, "dwgPath": "-switch.dwg"}, headers=self.auth_headers())
+        self.assertEqual(bad_dwg_flag.status_code, 400)
+
+        bad_ext = self.client.post("/api/bridge/sessions/launch", json={"year": 2026, "dwgPath": "C:\\tmp\\evil.exe"}, headers=self.auth_headers())
+        self.assertEqual(bad_ext.status_code, 400)
+
+        fake_exe = Path(self.tmp.name) / "acad.exe"
+        fake_exe.write_bytes(b"MZ")
+        installed = [
+            {"year": 2026, "series": "R25.1", "name": "AutoCAD 2026", "exePath": str(fake_exe), "exeExists": True, "supported": True, "isLt": False, "pluginForThisVersion": True, "runningInstances": 0},
+        ]
+
+        with mock.patch.object(bd, "_get_cached_installed_versions", return_value=installed):
+            unknown = self.client.post("/api/bridge/sessions/launch", json={"exePath": r"C:\Windows\System32\cmd.exe"}, headers=self.auth_headers())
+            self.assertEqual(unknown.status_code, 404)
+
+        fake_proc = mock.Mock()
+        fake_proc.pid = 42424
+        with mock.patch.object(bd, "_get_cached_installed_versions", return_value=installed), \
+             mock.patch.object(bd.os, "name", "nt"), \
+             mock.patch.object(bd.subprocess, "Popen", return_value=fake_proc) as popen_mock:
+            ok_res = self.client.post("/api/bridge/sessions/launch", json={"exePath": str(fake_exe)}, headers=self.auth_headers())
+        self.assertEqual(ok_res.status_code, 200)
+        body = ok_res.get_json()
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["pid"], 42424)
+        self.assertEqual(body["year"], 2026)
+        popen_mock.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

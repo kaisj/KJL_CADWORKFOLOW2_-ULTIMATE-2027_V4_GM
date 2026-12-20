@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle, Check, ChevronDown, Cpu, ExternalLink, FileText, Lock, Monitor, PlugZap, RefreshCw, Search, X,
+  AlertTriangle, Check, ChevronDown, Cpu, ExternalLink, FileText, Lock, Monitor, Play, PlugZap, RefreshCw, Search, X,
 } from 'lucide-react';
 import type {
   InstalledCadVersion, LiveCadSession, LiveOpenDoc, UnbridgedCadProcess,
@@ -20,8 +20,11 @@ interface CadSessionSwitcherProps {
   installedVersions: InstalledCadVersion[];
   scanning: boolean;
   switchingKey: string | null;
+  launchingKey?: string | null;
   onSelectSessionOrDoc: (session: LiveCadSession, doc?: LiveOpenDoc) => void;
   onFocusUnbridged: (proc: UnbridgedCadProcess) => void;
+  onLaunchVersion?: (version: InstalledCadVersion) => void;
+  onOpenCadManager?: () => void;
   onRefresh: () => void;
   onOpenConnector: () => void;
   onOpenBridge: () => void;
@@ -53,8 +56,11 @@ export function CadSessionSwitcher({
   installedVersions,
   scanning,
   switchingKey,
+  launchingKey = null,
   onSelectSessionOrDoc,
   onFocusUnbridged,
+  onLaunchVersion,
+  onOpenCadManager,
   onRefresh,
   onOpenConnector,
   onOpenBridge,
@@ -172,6 +178,15 @@ export function CadSessionSwitcher({
             Mode démo locale — activez Live pour lister et basculer en temps réel entre vos sessions AutoCAD ouvertes.
           </span>
           <div className="flex-1" />
+          {onOpenCadManager && (
+            <button
+              onClick={onOpenCadManager}
+              className="kjl-btn kjl-btn-ghost !py-1 !px-2.5 !text-[10px] shrink-0"
+              title="Lister les versions AutoCAD installées, ouvrir AutoCAD et basculer entre sessions/DWG"
+            >
+              <Monitor size={11} className="text-cyan-300" /> Versions &amp; Lancer
+            </button>
+          )}
           <button
             onClick={onEnableLive}
             className="kjl-btn !py-1 !px-2.5 !text-[10px] bg-emerald-500/15 border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/25 shrink-0"
@@ -187,6 +202,15 @@ export function CadSessionSwitcher({
             Aucune session AutoCAD ouverte détectée (ports {basePort}–{Math.min(65535, basePort + BRIDGE_PORT_SPAN - 1)}).
           </span>
           <div className="flex-1" />
+          {onOpenCadManager && (
+            <button
+              onClick={onOpenCadManager}
+              className="kjl-btn kjl-btn-primary !py-1 !px-2.5 !text-[10px] shrink-0"
+              title="Lister les versions AutoCAD installées et ouvrir AutoCAD directement"
+            >
+              <Play size={10} /> Versions &amp; Lancer
+            </button>
+          )}
           {installedVersions.length > 0 && (
             <button
               ref={btnRef}
@@ -322,6 +346,16 @@ export function CadSessionSwitcher({
           </div>
 
           <div className="flex items-center gap-1 shrink-0">
+            {onOpenCadManager && (
+              <button
+                onClick={onOpenCadManager}
+                title="Ouvrir le Centre AutoCAD (versions installées, lancement, sessions et fichiers DWG)"
+                className="kjl-btn kjl-btn-ghost !py-0.5 !px-2 !text-[10px] shrink-0"
+              >
+                <Play size={10} className="text-cyan-300" />
+                <span className="hidden xl:inline">Lancer</span>
+              </button>
+            )}
             <button
               onClick={onRefresh}
               title="Actualiser la liste des sessions AutoCAD et DWG ouverts"
@@ -559,25 +593,41 @@ export function CadSessionSwitcher({
                 </button>
                 {showInstalled && (
                   <div className="mt-1.5 space-y-1">
-                    {installedVersions.map((v, idx) => (
-                      <div
-                        key={`${v.year ?? 'x'}-${idx}`}
-                        className="flex items-center justify-between gap-2 text-[10px] px-2 py-1 rounded bg-[#070d19] border border-slate-800/80"
-                      >
-                        <div className="min-w-0 truncate">
-                          <span className="font-semibold text-slate-200">{v.name || `AutoCAD ${v.year ?? ''}`}</span>
-                          {v.series && <span className="text-slate-500 font-mono ml-1.5">({v.series})</span>}
+                    {installedVersions.map((v, idx) => {
+                      const vKey = v.exePath || `year:${v.year ?? idx}`;
+                      const isLaunching = launchingKey === vKey;
+                      return (
+                        <div
+                          key={`${v.year ?? 'x'}-${idx}`}
+                          className="flex items-center justify-between gap-2 text-[10px] px-2 py-1 rounded bg-[#070d19] border border-slate-800/80"
+                        >
+                          <div className="min-w-0 truncate flex-1">
+                            <span className="font-semibold text-slate-200">{v.name || `AutoCAD ${v.year ?? ''}`}</span>
+                            {v.series && <span className="text-slate-500 font-mono ml-1.5">({v.series})</span>}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0 font-mono text-[9px]">
+                            {v.runningInstances > 0 && (
+                              <span className="text-emerald-300 tabular-nums">{v.runningInstances} ouvert</span>
+                            )}
+                            <span className={v.isLt ? 'text-slate-500' : v.pluginForThisVersion ? 'text-cyan-300' : 'text-amber-300'}>
+                              {v.isLt ? 'LT' : v.pluginForThisVersion ? 'Bridge OK' : 'Sans bridge'}
+                            </span>
+                            {onLaunchVersion && (
+                              <button
+                                type="button"
+                                onClick={() => onLaunchVersion(v)}
+                                disabled={!v.exeExists || !v.exePath || launchingKey !== null}
+                                title={v.exeExists ? `Lancer ${v.name || `AutoCAD ${v.year ?? ''}`}` : 'Exécutable introuvable'}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-cyan-500/20 hover:bg-cyan-500/35 text-cyan-200 border border-cyan-500/35 font-sans font-bold text-[9px] disabled:opacity-35"
+                              >
+                                {isLaunching ? <RefreshCw size={8} className="animate-spin" /> : <Play size={8} />}
+                                Ouvrir
+                              </button>
+                            )}
+                          </div>
                         </div>
-                        <div className="flex items-center gap-2 shrink-0 font-mono text-[9px]">
-                          {v.runningInstances > 0 && (
-                            <span className="text-emerald-300 tabular-nums">{v.runningInstances} ouvert</span>
-                          )}
-                          <span className={v.isLt ? 'text-slate-500' : v.pluginForThisVersion ? 'text-cyan-300' : 'text-amber-300'}>
-                            {v.isLt ? 'LT' : v.pluginForThisVersion ? 'Bridge OK' : 'Sans bridge'}
-                          </span>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>

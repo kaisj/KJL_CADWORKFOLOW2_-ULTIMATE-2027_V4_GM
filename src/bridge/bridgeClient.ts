@@ -628,6 +628,8 @@ export interface DiscoverLiveSessionsResult {
   conflicts: { port: number; service: string; appId: string }[];
   unbridgedProcesses: UnbridgedCadProcess[];
   installedVersions: InstalledCadVersion[];
+  windows?: boolean;
+  flaskReachable?: boolean;
 }
 
 /**
@@ -638,7 +640,16 @@ export interface DiscoverLiveSessionsResult {
 export async function discoverLiveSessions(
   settings: BridgeSettings,
   viaFlask = Boolean(settings.viaFlask),
-  opts: { basePort?: number; ports?: number[]; timeoutMs?: number; force?: boolean } = {},
+  opts: {
+    basePort?: number;
+    ports?: number[];
+    timeoutMs?: number;
+    force?: boolean;
+    /** Ne jamais balayer la plage de ports directement depuis le navigateur si Flask échoue. */
+    skipDirectRangeScan?: boolean;
+    /** Force explicitement le balayage direct des 16 ports côté navigateur (désactivé par défaut). */
+    scanFullRange?: boolean;
+  } = {},
 ): Promise<DiscoverLiveSessionsResult> {
   const timeoutMs = opts.timeoutMs ?? 1200;
   const shouldQueryFlask = viaFlask || (!opts.ports?.length && Boolean(settings.authToken) && Number(settings.flaskPort) > 0);
@@ -657,6 +668,7 @@ export async function discoverLiveSessions(
       if (resp.ok) {
         const payload = await resp.json() as {
           ok?: boolean; simulated?: boolean;
+          windows?: boolean;
           sessions?: LiveCadSession[];
           conflicts?: { port: number; service: string; appId: string }[];
           unbridgedProcesses?: UnbridgedCadProcess[];
@@ -669,20 +681,30 @@ export async function discoverLiveSessions(
             conflicts: Array.isArray(payload.conflicts) ? payload.conflicts : [],
             unbridgedProcesses: Array.isArray(payload.unbridgedProcesses) ? payload.unbridgedProcesses : [],
             installedVersions: Array.isArray(payload.installedVersions) ? payload.installedVersions : [],
+            windows: typeof payload.windows === 'boolean' ? payload.windows : undefined,
+            flaskReachable: true,
           };
         }
       }
     } catch {
-      // Flask injoignable : on bascule sur la sonde directe des ports connus/actifs
+      // Flask injoignable : repli borné sans rafale de ports fermés dans la console
     } finally {
       globalThis.clearTimeout(timer);
     }
   }
 
   const basePort = opts.basePort ?? settings.port ?? 5280;
-  const ports = (opts.ports && opts.ports.length)
-    ? Array.from(new Set(opts.ports.filter(p => Number.isInteger(p) && p >= 1024 && p <= 65535)))
-    : Array.from({ length: BRIDGE_PORT_SPAN }, (_, i) => basePort + i).filter(p => p <= 65535);
+  let ports: number[];
+  if (opts.ports && opts.ports.length) {
+    ports = Array.from(new Set(opts.ports.filter(p => Number.isInteger(p) && p >= 1024 && p <= 65535)));
+  } else if (opts.skipDirectRangeScan) {
+    return { ok: true, sessions: [], conflicts: [], unbridgedProcesses: [], installedVersions: [], flaskReachable: false };
+  } else if (opts.scanFullRange) {
+    ports = Array.from({ length: BRIDGE_PORT_SPAN }, (_, i) => basePort + i).filter(p => p <= 65535);
+  } else {
+    // En mode direct sans Flask, sonder uniquement le port principal (évite 15x ERR_CONNECTION_REFUSED sur 5281..5295).
+    ports = Array.from(new Set([basePort, settings.port].filter(p => Number.isInteger(p) && p >= 1024 && p <= 65535)));
+  }
 
   const probes = await Promise.all(ports.map(p => probeDirectSessionPort(settings, p, timeoutMs)));
   const sessions: LiveCadSession[] = [];
@@ -696,7 +718,7 @@ export async function discoverLiveSessions(
     if (b.lastActivityUtcMs !== a.lastActivityUtcMs) return b.lastActivityUtcMs - a.lastActivityUtcMs;
     return a.port - b.port;
   });
-  return { ok: true, sessions, conflicts, unbridgedProcesses: [], installedVersions: [] };
+  return { ok: true, sessions, conflicts, unbridgedProcesses: [], installedVersions: [], flaskReachable: false };
 }
 
 /** Met au premier plan une fenêtre AutoCAD ouverte qui n'a pas encore chargé le plugin Bridge. */
@@ -725,6 +747,56 @@ export async function focusUnbridgedCadProcess(
       return { ok: false, error: data.error || `HTTP ${resp.status}` };
     }
     return { ok: true, focused: Boolean(data.focused) };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
+}
+
+export interface LaunchAutoCadResult {
+  ok: boolean;
+  pid?: number;
+  name?: string;
+  year?: number | null;
+  exePath?: string;
+  dwgPath?: string | null;
+  error?: string;
+}
+
+/**
+ * Lance une version d'AutoCAD réellement installée sur le poste Windows via le backend Flask
+ * (`/api/bridge/sessions/launch`), optionnellement en ouvrant directement un fichier DWG/DWT/DXF.
+ */
+export async function launchInstalledAutoCad(
+  settings: BridgeSettings,
+  target: { exePath?: string; year?: number | null; dwgPath?: string },
+): Promise<LaunchAutoCadResult> {
+  if (!settings.flaskPort || !settings.authToken) {
+    return { ok: false, error: 'Backend Flask local ou jeton API indisponible.' };
+  }
+  const ctrl = new AbortController();
+  const timer = globalThis.setTimeout(() => ctrl.abort(), 8000);
+  try {
+    const resp = await fetch(`http://127.0.0.1:${settings.flaskPort}/api/bridge/sessions/launch`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        [DEFAULT_AUTH_HEADER]: settings.authToken,
+      },
+      body: JSON.stringify({
+        ...(target.exePath ? { exePath: target.exePath } : {}),
+        ...(target.year != null ? { year: target.year } : {}),
+        ...(target.dwgPath?.trim() ? { dwgPath: target.dwgPath.trim() } : {}),
+      }),
+      signal: ctrl.signal,
+      cache: 'no-store',
+    });
+    const data = await resp.json().catch(() => ({})) as LaunchAutoCadResult;
+    if (!resp.ok || !data.ok) {
+      return { ok: false, error: data.error || `HTTP ${resp.status}` };
+    }
+    return data;
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Erreur réseau' };
   } finally {

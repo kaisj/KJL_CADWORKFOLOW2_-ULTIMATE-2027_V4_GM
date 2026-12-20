@@ -686,7 +686,7 @@ def _get_cached_installed_versions(bundle_name: str, force: bool = False) -> lis
         cached_bundle = str(_INSTALL_CACHE.get("bundle") or "")
         cached_rows = _INSTALL_CACHE.get("rows")
         if not force and cached_bundle == bundle_name and (now - cached_ts) < 30.0 and isinstance(cached_rows, list):
-            return list(cached_rows)
+            return [dict(r) for r in cached_rows]
     try:
         report = scan_autocad(bundle_name=bundle_name, runner=None, is_windows=True)
     except Exception:  # noqa: BLE001
@@ -710,8 +710,8 @@ def _get_cached_installed_versions(bundle_name: str, force: bool = False) -> lis
     with _INSTALL_CACHE_LOCK:
         _INSTALL_CACHE["ts"] = time.monotonic()
         _INSTALL_CACHE["bundle"] = bundle_name
-        _INSTALL_CACHE["rows"] = list(out)
-    return out
+        _INSTALL_CACHE["rows"] = [dict(r) for r in out]
+    return [dict(r) for r in out]
 
 
 def _probe_session_port(
@@ -973,6 +973,98 @@ def focus_autocad_pid():
             "focused": focused,
             "pid": pid,
             "title": str(target_proc.get("title") or ""),
+        }), 200
+    except Exception as exc:  # noqa: BLE001
+        return jsonify({"ok": False, "error": _redact_secrets(str(exc))}), 500
+
+
+@bridge_bp.post("/sessions/launch")
+def launch_installed_autocad():
+    """Lance une installation AutoCAD réelle détectée sur le poste Windows (optionnellement avec un DWG)."""
+    data = request.get_json(silent=True) or {}
+    req_exe = str(data.get("exePath") or "").strip()
+    req_dwg = str(data.get("dwgPath") or "").strip()
+    raw_year = data.get("year")
+    req_year: int | None = None
+    if raw_year is not None and raw_year != "":
+        try:
+            req_year = int(raw_year)
+        except (TypeError, ValueError):
+            return jsonify({"ok": False, "error": "Année AutoCAD invalide."}), 400
+
+    if not req_exe and req_year is None:
+        return jsonify({"ok": False, "error": "Précisez exePath ou year pour lancer AutoCAD."}), 400
+
+    if req_dwg:
+        if "\x00" in req_dwg or any(ord(c) < 32 for c in req_dwg):
+            return jsonify({"ok": False, "error": "Chemin DWG invalide."}), 400
+        if req_dwg.startswith("-") or (req_dwg.startswith("/") and not os.path.isabs(req_dwg)):
+            return jsonify({"ok": False, "error": "Chemin DWG invalide (option de ligne de commande refusée)."}), 400
+        if Path(req_dwg).suffix.lower() not in {".dwg", ".dwt", ".dxf"}:
+            return jsonify({"ok": False, "error": "Extension non supportée (attendu : .dwg, .dwt ou .dxf)."}), 400
+
+    expected_service = _get_runtime_cfg("bundle_name", "KJL_BUNDLE_NAME", DEFAULT_BUNDLE_NAME)
+    installed = _get_cached_installed_versions(expected_service, force=False)
+
+    def _find_target(items: list[dict]) -> dict | None:
+        if req_exe:
+            norm_req = _normalize_win_path(req_exe)
+            for inst in items:
+                if _normalize_win_path(str(inst.get("exePath") or "")) == norm_req:
+                    return inst
+        if req_year is not None:
+            matches = [i for i in items if i.get("year") == req_year]
+            if matches:
+                # Privilégier une version complète supportée et présente sur disque
+                matches.sort(key=lambda i: (not bool(i.get("exeExists")), not bool(i.get("supported")), bool(i.get("isLt"))))
+                return matches[0]
+        return None
+
+    target = _find_target(installed)
+    if target is None:
+        installed = _get_cached_installed_versions(expected_service, force=True)
+        target = _find_target(installed)
+    if target is None:
+        return jsonify({"ok": False, "error": "Version AutoCAD demandée introuvable dans l'inventaire du poste."}), 404
+
+    exe_path_str = str(target.get("exePath") or "").strip()
+    if not exe_path_str or not target.get("exeExists"):
+        return jsonify({"ok": False, "error": f"Exécutable AutoCAD introuvable : {exe_path_str or '?'}"}), 400
+
+    if os.name != "nt":
+        return jsonify({"ok": False, "error": "Lancement d'AutoCAD disponible uniquement sous Windows."}), 400
+
+    exe_path = Path(exe_path_str)
+    if not exe_path.is_file():
+        return jsonify({"ok": False, "error": f"Exécutable AutoCAD absent du disque : {exe_path_str}"}), 400
+
+    args = [str(exe_path)]
+    dwg_resolved: str | None = None
+    if req_dwg:
+        dwg_file = Path(req_dwg)
+        if not dwg_file.is_file():
+            return jsonify({"ok": False, "error": f"Fichier DWG introuvable : {req_dwg}"}), 404
+        dwg_resolved = str(dwg_file)
+        args.append(dwg_resolved)
+
+    creationflags = int(getattr(subprocess, "DETACHED_PROCESS", 0)) | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    try:
+        proc = subprocess.Popen(
+            args,
+            cwd=str(exe_path.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            creationflags=creationflags,
+        )
+        return jsonify({
+            "ok": True,
+            "pid": int(proc.pid),
+            "name": str(target.get("name") or f"AutoCAD {target.get('year') or ''}").strip(),
+            "year": target.get("year"),
+            "exePath": str(exe_path),
+            "dwgPath": dwg_resolved,
         }), 200
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": _redact_secrets(str(exc))}), 500

@@ -7,7 +7,7 @@ import {
   Clock, Zap, PlugZap, Server, Database, Sparkles, Info,
   FileText, GitBranch, Blocks, RefreshCw, Palette, PanelLeftClose, PanelLeftOpen, PanelRightClose,
   PanelRightOpen, FolderKanban, FilePlus2, Broom, CircleDot, FolderArchive, Gauge,
-  HelpCircle, AlertTriangle,
+  HelpCircle, AlertTriangle, Pencil, Check, Monitor,
 } from 'lucide-react';
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import {
@@ -36,12 +36,13 @@ import { HelpTip } from './components/HelpTip';
 import { NodeStatusButton, type NodeStatusKey } from './components/NodeStatusButton';
 import { WorkflowVariablesPanel } from './components/WorkflowVariablesPanel';
 import { IssuesPanel } from './components/IssuesPanel';
+import { SubWorkflowNameModal } from './components/SubWorkflowNameModal';
 import {
   loadWorkflowVariables, resolveNodeParams, saveWorkflowVariables, type WorkflowVariable,
 } from './utils/workflowVariables';
 import {
   type SubWorkflowDef, createSubWorkflowFromSelection, expandSubWorkflowInstance,
-  loadSubWorkflows, saveSubWorkflows,
+  loadSubWorkflows, reconnectSubWorkflowBoundaryEdges, renameSubWorkflow, saveSubWorkflows,
 } from './utils/subWorkflows';
 import { computeWorkflowIssues } from './utils/workflowDiagnostics';
 import {
@@ -78,9 +79,10 @@ import { ACAD_RELEASES, BridgeSettings, DEFAULT_BRIDGE_PORT, migrateLegacyBridge
 import {
   BRIDGE_PORT_SPAN, InstalledCadVersion, LiveBlockRow, LiveCadSession, LiveDwgSnapshot, LiveOpenDoc,
   UnbridgedCadProcess, callLiveEndpoint, discoverLiveSessions, focusUnbridgedCadProcess,
-  switchLiveSessionDocument, syncDocumentFromLiveBridge,
+  launchInstalledAutoCad, switchLiveSessionDocument, syncDocumentFromLiveBridge,
 } from './bridge/bridgeClient';
 import { CadSessionSwitcher } from './components/CadSessionSwitcher';
+import { AutoCadManagerModal } from './components/AutoCadManagerModal';
 import { workspacePrefs, DEFAULT_WORKSPACE_PREFS } from './design/WorkspacePrefs';
 import { edgeRouter } from './design/EdgeRouter';
 import { dialogService } from './design/DialogService';
@@ -474,6 +476,10 @@ export default function App() {
   const [installedVersions, setInstalledVersions] = useState<InstalledCadVersion[]>([]);
   const [scanningSessions, setScanningSessions] = useState(false);
   const [switchingSessionKey, setSwitchingSessionKey] = useState<string | null>(null);
+  const [showCadManager, setShowCadManager] = useState(false);
+  const [cadHostWindows, setCadHostWindows] = useState<boolean | null>(null);
+  const [cadFlaskReachable, setCadFlaskReachable] = useState<boolean | null>(null);
+  const [launchingCadKey, setLaunchingCadKey] = useState<string | null>(null);
   const [catOpen, setCatOpen] = useState<Record<string, boolean>>({ document: true, selection: true, pipeline: true, reader: true, geometry: true, core: true });
   const [favorites, setFavorites] = useState<Set<string>>(new Set(['pipe.chain', 'sel.advanced', 'cs.bridgeVerify', 'xl.export', 'qa.audit']));
   const [simulation, setSimulation] = useState(true);
@@ -524,6 +530,17 @@ export default function App() {
   const [subWorkflows, setSubWorkflows] = useState<SubWorkflowDef[]>(() => loadSubWorkflows());
   useEffect(() => { saveWorkflowVariables(workflowVars); }, [workflowVars]);
   useEffect(() => { saveSubWorkflows(subWorkflows); }, [subWorkflows]);
+  const [swModal, setSwModal] = useState<
+    | { mode: 'create'; nodeIds: string[]; defaultName: string; internalEdgeCount: number; externalEdgeCount: number }
+    | { mode: 'rename'; subworkflowId: string; defaultName: string }
+    | null
+  >(null);
+  const [editingSwLibId, setEditingSwLibId] = useState<string | null>(null);
+  const [editingSwLibName, setEditingSwLibName] = useState('');
+  const [editingSwInsp, setEditingSwInsp] = useState(false);
+  const [editingSwInspName, setEditingSwInspName] = useState('');
+  const swRenameCancelRef = useRef(false);
+  useEffect(() => { setEditingSwInsp(false); }, [selectedId]);
   const [bottomOpen, setBottomOpen] = useState(true);
   const [bridgeBottomOpen, setBridgeBottomOpen] = useState(false);
   const isBottomOpen = mode === 'bridge' ? bridgeBottomOpen : bottomOpen;
@@ -744,6 +761,7 @@ export default function App() {
           ports,
           timeoutMs: forceFull ? 1600 : 1000,
           force: forceFull,
+          skipDirectRangeScan: viaFlask,
         });
         if (!alive) return;
 
@@ -752,6 +770,8 @@ export default function App() {
         setLiveSessions(sessions);
         setUnbridgedProcesses(disc.unbridgedProcesses);
         setInstalledVersions(disc.installedVersions);
+        if (typeof disc.windows === 'boolean') setCadHostWindows(disc.windows);
+        if (typeof disc.flaskReachable === 'boolean') setCadFlaskReachable(disc.flaskReachable);
 
         if (sessions.length === 0) {
           setConnected(false);
@@ -955,7 +975,142 @@ export default function App() {
     log(created.length > 1 ? `${created.length} nœuds dupliqués` : `Nœud dupliqué : ${nodeDef(list[0].defId).code}`);
   };
   const duplicateNode = (n: WNode) => duplicateNodes([n]);
-  const updateParam = (id: string, key: string, val: string | number | boolean) => setNodes(ns => ns.map(n => n.id === id ? { ...n, params: { ...n.params, [key]: val }, state: n.state === 'success' ? 'ready' : n.state } : n));
+  const renameSubWorkflowById = (swId: string, rawName: string, opts?: { silent?: boolean }) => {
+    const trimmed = rawName.trim();
+    if (!trimmed) return false;
+    const existing = subWorkflows.find(x => x.id === swId);
+    if (existing && existing.name === trimmed) return true;
+    setSubWorkflows(prev => renameSubWorkflow(prev, swId, trimmed));
+    setNodes(prev => prev.map(n => (
+      n.defId === 'core.subworkflow' && String(n.params?.subworkflowId || '') === swId
+        ? { ...n, params: { ...n.params, label: trimmed } }
+        : n
+    )));
+    if (!opts?.silent) log(`Sous-workflow renommé en « ${trimmed} ».`, 'success');
+    return true;
+  };
+  const openCompactSubWorkflowModal = (nodeIds: string[]) => {
+    const selNodes = nodes.filter(n => nodeIds.includes(n.id));
+    if (selNodes.length < 2) return;
+    const idSet = new Set(selNodes.map(n => n.id));
+    const internalEdgeCount = edges.filter(e => idSet.has(e.from) && idSet.has(e.to)).length;
+    const externalEdgeCount = edges.filter(e => (idSet.has(e.from) && !idSet.has(e.to)) || (!idSet.has(e.from) && idSet.has(e.to))).length;
+    const defaultName = `Sous-workflow ${subWorkflows.length + 1}`;
+    setSwModal({ mode: 'create', nodeIds: selNodes.map(n => n.id), defaultName, internalEdgeCount, externalEdgeCount });
+  };
+  const executeCompactSubWorkflow = (nodeIds: string[], name: string, description: string) => {
+    const selNodes = nodes.filter(n => nodeIds.includes(n.id));
+    if (selNodes.length < 2) return;
+    pushHistory();
+    const res = createSubWorkflowFromSelection(selNodes, edges, name, description || undefined);
+    setSubWorkflows(prev => [...prev, res.def]);
+    const idSet = new Set(selNodes.map(n => n.id));
+    const newNodeId = `n_${uid()}`;
+    const swNode: WNode = {
+      id: newNodeId,
+      defId: 'core.subworkflow',
+      x: workspacePrefs.snap(res.centerX),
+      y: workspacePrefs.snap(res.centerY),
+      params: { subworkflowId: res.def.id, label: res.def.name },
+      state: 'idle',
+      inputs: {},
+      outputs: {},
+    };
+    const keptEdges = edges.filter(e => !idSet.has(e.from) && !idSet.has(e.to));
+    const seenIn = new Set<string>();
+    const boundaryIn: WEdge[] = [];
+    for (const e of res.incomingEdges) {
+      const k = `${e.from}:${e.fromPort}`;
+      if (seenIn.has(k)) continue;
+      seenIn.add(k);
+      boundaryIn.push({ id: `e_${uid()}`, from: e.from, fromPort: e.fromPort, to: newNodeId, toPort: 'input' });
+    }
+    const seenOut = new Set<string>();
+    const boundaryOut: WEdge[] = [];
+    for (const e of res.outgoingEdges) {
+      const k = `${e.to}:${e.toPort}`;
+      if (seenOut.has(k)) continue;
+      seenOut.add(k);
+      boundaryOut.push({ id: `e_${uid()}`, from: newNodeId, fromPort: 'result', to: e.to, toPort: e.toPort });
+    }
+    setNodes(prev => [...prev.filter(n => !idSet.has(n.id)), swNode]);
+    setEdges([...keptEdges, ...boundaryIn, ...boundaryOut]);
+    setSelectedIds([newNodeId]);
+    log(`${selNodes.length} nœuds compactés en « ${res.def.name} » (réutilisable depuis la bibliothèque).`, 'success');
+  };
+  const uncompactSubWorkflowNodes = (wrapperIds: string[]) => {
+    const wrappers = nodes.filter(n => wrapperIds.includes(n.id) && n.defId === 'core.subworkflow');
+    if (!wrappers.length) return;
+    const resolvePort = (defId: string, dir: 'in' | 'out') => {
+      const d = nodeDef(defId);
+      return dir === 'in' ? d.ins[0]?.name : d.outs[0]?.name;
+    };
+    const validPairs: { wrapper: WNode; sw: SubWorkflowDef }[] = [];
+    let missingCount = 0;
+    for (const wrapper of wrappers) {
+      const swId = String(wrapper.params?.subworkflowId || '');
+      const sw = subWorkflows.find(x => x.id === swId);
+      if (sw) validPairs.push({ wrapper, sw });
+      else missingCount += 1;
+    }
+    if (!validPairs.length) {
+      log('Sous-workflow introuvable — impossible de décompacter.', 'error');
+      return;
+    }
+    pushHistory();
+    let nextNodes = [...nodes];
+    let nextEdges = [...edges];
+    const restoredIds: string[] = [];
+    let totalReconnected = 0;
+    for (const { wrapper, sw } of validPairs) {
+      const expanded = expandSubWorkflowInstance(sw, wrapper.x, wrapper.y, uid, { centerOnOrigin: true });
+      const snappedNodes = expanded.nodes.map(rn => ({
+        ...rn,
+        x: workspacePrefs.snap(rn.x),
+        y: workspacePrefs.snap(rn.y),
+      }));
+      const reconnected = reconnectSubWorkflowBoundaryEdges(
+        nextEdges,
+        wrapper.id,
+        { ...expanded, nodes: snappedNodes },
+        uid,
+        resolvePort,
+      );
+      nextNodes = [...nextNodes.filter(x => x.id !== wrapper.id), ...snappedNodes];
+      nextEdges = reconnected.edges;
+      restoredIds.push(...snappedNodes.map(x => x.id));
+      totalReconnected += reconnected.reconnectedIn + reconnected.reconnectedOut;
+    }
+    setNodes(nextNodes);
+    setEdges(nextEdges);
+    setSelectedIds(restoredIds);
+    const labelSummary = validPairs.length === 1
+      ? `« ${validPairs[0].sw.name} »`
+      : `${validPairs.length} sous-workflows`;
+    const linkInfo = totalReconnected > 0 ? ` · ${totalReconnected} lien${totalReconnected > 1 ? 's' : ''} externe${totalReconnected > 1 ? 's' : ''} reconnecté${totalReconnected > 1 ? 's' : ''}` : '';
+    const missInfo = missingCount > 0 ? ` (${missingCount} introuvable${missingCount > 1 ? 's' : ''} ignoré${missingCount > 1 ? 's' : ''})` : '';
+    log(`${labelSummary} décompacté${validPairs.length > 1 ? 's' : ''} (${restoredIds.length} nœuds restaurés${linkInfo})${missInfo}.`, missingCount > 0 ? 'warn' : 'success');
+  };
+  const uncompactSubWorkflowNode = (wrapperNodeId: string) => uncompactSubWorkflowNodes([wrapperNodeId]);
+  const updateParam = (id: string, key: string, val: string | number | boolean) => {
+    const target = nodes.find(n => n.id === id);
+    if (target?.defId === 'core.subworkflow' && key === 'label' && typeof val === 'string') {
+      const swId = String(target.params?.subworkflowId || '');
+      const trimmed = val.trim();
+      setNodes(ns => ns.map(n => {
+        if (n.id === id) return { ...n, params: { ...n.params, label: val }, state: n.state === 'success' ? 'ready' : n.state };
+        if (swId && trimmed && n.defId === 'core.subworkflow' && String(n.params?.subworkflowId || '') === swId) {
+          return { ...n, params: { ...n.params, label: trimmed } };
+        }
+        return n;
+      }));
+      if (swId && trimmed) {
+        setSubWorkflows(prev => renameSubWorkflow(prev, swId, trimmed));
+      }
+      return;
+    }
+    setNodes(ns => ns.map(n => n.id === id ? { ...n, params: { ...n.params, [key]: val }, state: n.state === 'success' ? 'ready' : n.state } : n));
+  };
   const updateBricks = (id: string, bricks: NodeBrick[]) => {
     pushHistory();
     setNodes(ns => ns.map(n => n.id === id ? { ...n, bricks, state: n.state === 'success' ? 'ready' : n.state } : n));
@@ -1085,6 +1240,66 @@ export default function App() {
       refreshSessionsFnRef.current?.(true);
     } finally {
       setSwitchingSessionKey(null);
+    }
+  };
+  const refreshCadInventory = async (force = true) => {
+    setScanningSessions(true);
+    try {
+      const disc = await discoverLiveSessions(bridgeSettings, true, {
+        basePort: discoveryBasePortRef.current,
+        timeoutMs: 2500,
+        force,
+        skipDirectRangeScan: true,
+      });
+      setLiveSessions(disc.sessions);
+      setUnbridgedProcesses(disc.unbridgedProcesses);
+      setInstalledVersions(disc.installedVersions);
+      if (typeof disc.windows === 'boolean') setCadHostWindows(disc.windows);
+      if (typeof disc.flaskReachable === 'boolean') setCadFlaskReachable(disc.flaskReachable);
+      if (disc.flaskReachable && disc.installedVersions.length > 0) {
+        log(`Inventaire AutoCAD actualisé : ${disc.installedVersions.length} version(s) installée(s), ${disc.sessions.length + disc.unbridgedProcesses.length} session(s) ouverte(s).`, 'info');
+      }
+    } finally {
+      setScanningSessions(false);
+    }
+  };
+  const handleOpenCadManager = () => {
+    setShowCadManager(true);
+    if (refreshSessionsFnRef.current) {
+      refreshSessionsFnRef.current(true);
+    } else {
+      void refreshCadInventory(true);
+    }
+  };
+  const handleLaunchAutoCad = async (version: InstalledCadVersion, dwgPath?: string) => {
+    const key = version.exePath || `year:${version.year ?? ''}`;
+    if (launchingCadKey !== null) return;
+    setLaunchingCadKey(key);
+    try {
+      const res = await launchInstalledAutoCad(bridgeSettings, {
+        exePath: version.exePath,
+        year: version.year,
+        dwgPath,
+      });
+      const label = version.name || `AutoCAD ${version.year ?? ''}`.trim();
+      if (!res.ok) {
+        log(`Impossible d’ouvrir ${label} : ${res.error}`, 'error');
+        return;
+      }
+      log(
+        `${res.name || label} lancé (PID ${res.pid})${res.dwgPath ? ` · ${res.dwgPath}` : ''} — détection automatique de la session en cours…`,
+        'success',
+      );
+      window.setTimeout(() => {
+        if (refreshSessionsFnRef.current) refreshSessionsFnRef.current(true);
+        else void refreshCadInventory(true);
+      }, 3500);
+      window.setTimeout(() => {
+        if (refreshSessionsFnRef.current) refreshSessionsFnRef.current(true);
+        else void refreshCadInventory(true);
+      }, 8000);
+    } finally {
+      setLaunchingCadKey(null);
     }
   };
   const disconnect = (edgeId: string) => {
@@ -1940,6 +2155,21 @@ export default function App() {
           <Cpu size={13} className="text-cyan-300" />
           <span className="hidden sm:inline">{mode === 'bridge' ? '← Workflow' : 'Bridge C#'}</span>
         </button>
+        <button
+          onClick={handleOpenCadManager}
+          title="Lister les versions AutoCAD installées, ouvrir AutoCAD directement, voir les fichiers DWG ouverts et basculer entre sessions"
+          className={`kjl-btn kjl-btn-ghost !py-1.5 !px-2.5 !text-[10.5px] shrink-0 ${showCadManager ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-200' : ''}`}
+        >
+          <Monitor size={13} className="text-cyan-300" />
+          <span className="hidden sm:inline">AutoCAD</span>
+          {(liveSessions.length + unbridgedProcesses.length > 0 || installedVersions.length > 0) && (
+            <span className="font-mono text-[9.5px] tabular-nums text-cyan-300">
+              {liveSessions.length + unbridgedProcesses.length > 0
+                ? `${liveSessions.length + unbridgedProcesses.length}`
+                : installedVersions.length}
+            </span>
+          )}
+        </button>
         <button data-tour="header-connector" onClick={() => setShowConnector(true)} title="Connecteur AutoCAD — basculer Démo / Bridge Réel (HTTP 127.0.0.1)"
           className={`kjl-btn !py-1.5 !px-2.5 !text-[10.5px] shrink-0 ${
             isLiveMode
@@ -1996,9 +2226,12 @@ export default function App() {
           installedVersions={installedVersions}
           scanning={scanningSessions}
           switchingKey={switchingSessionKey}
+          launchingKey={launchingCadKey}
           onSelectSessionOrDoc={(sess, doc) => { void handleSelectSessionOrDoc(sess, doc); }}
           onFocusUnbridged={(proc) => { void handleFocusUnbridged(proc); }}
-          onRefresh={() => refreshSessionsFnRef.current?.(true)}
+          onLaunchVersion={(v) => { void handleLaunchAutoCad(v); }}
+          onOpenCadManager={handleOpenCadManager}
+          onRefresh={() => { if (refreshSessionsFnRef.current) refreshSessionsFnRef.current(true); else void refreshCadInventory(true); }}
           onOpenConnector={() => setShowConnector(true)}
           onOpenBridge={() => setMode('bridge')}
           onEnableLive={() => {
@@ -2126,38 +2359,95 @@ export default function App() {
                         Sous-workflows ({subWorkflows.length})
                       </div>
                       <div className="space-y-1">
-                        {subWorkflows.map(sw => (
-                          <div key={sw.id} className="group flex items-center gap-2 px-2 py-1.5 rounded-lg border border-slate-800/80 bg-[#0b1220] hover:border-cyan-500/40">
-                            <Workflow size={13} className="text-cyan-300 shrink-0" />
-                            <div className="flex-1 min-w-0 leading-tight">
-                              <div className="text-[11px] font-semibold text-slate-200 truncate">{sw.name}</div>
-                              <div className="text-[9px] font-mono text-slate-500 truncate">{sw.nodes.length} nœuds · {sw.edges.length} liens</div>
+                        {subWorkflows.map(sw => {
+                          const isEditing = editingSwLibId === sw.id;
+                          const commitLibRename = () => {
+                            if (swRenameCancelRef.current) {
+                              swRenameCancelRef.current = false;
+                              setEditingSwLibId(null);
+                              return;
+                            }
+                            renameSubWorkflowById(sw.id, editingSwLibName);
+                            setEditingSwLibId(null);
+                          };
+                          return (
+                            <div key={sw.id} className="group flex items-center gap-1.5 px-2 py-1.5 rounded-lg border border-slate-800/80 bg-[#0b1220] hover:border-cyan-500/40">
+                              <Workflow size={13} className="text-cyan-300 shrink-0" />
+                              <div className="flex-1 min-w-0 leading-tight">
+                                {isEditing ? (
+                                  <input
+                                    type="text"
+                                    autoFocus
+                                    value={editingSwLibName}
+                                    onChange={e => setEditingSwLibName(e.target.value)}
+                                    onKeyDown={e => {
+                                      if (e.key === 'Enter') { e.preventDefault(); commitLibRename(); }
+                                      else if (e.key === 'Escape') { e.preventDefault(); swRenameCancelRef.current = true; setEditingSwLibId(null); }
+                                    }}
+                                    onBlur={commitLibRename}
+                                    maxLength={80}
+                                    className="w-full px-1.5 py-0.5 rounded bg-[#070d19] border border-cyan-400/70 text-[11px] font-semibold text-slate-100 focus:outline-none"
+                                  />
+                                ) : (
+                                  <>
+                                    <div
+                                      onDoubleClick={() => { setEditingSwLibId(sw.id); setEditingSwLibName(sw.name); }}
+                                      title={`${sw.name} — double-cliquer pour renommer`}
+                                      className="text-[11px] font-semibold text-slate-200 truncate cursor-text"
+                                    >
+                                      {sw.name}
+                                    </div>
+                                    <div className="text-[9px] font-mono text-slate-500 truncate">{sw.nodes.length} nœuds · {sw.edges.length} liens</div>
+                                  </>
+                                )}
+                              </div>
+                              {isEditing ? (
+                                <button
+                                  type="button"
+                                  title="Valider le nouveau nom"
+                                  onMouseDown={e => { e.preventDefault(); commitLibRename(); }}
+                                  className="w-5 h-5 rounded bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30 flex items-center justify-center shrink-0"
+                                >
+                                  <Check size={11} />
+                                </button>
+                              ) : (
+                                <>
+                                  <button
+                                    type="button"
+                                    title="Renommer ce sous-workflow"
+                                    onClick={() => { setEditingSwLibId(sw.id); setEditingSwLibName(sw.name); }}
+                                    className="w-5 h-5 rounded hover:bg-slate-800 text-slate-400 hover:text-cyan-300 flex items-center justify-center shrink-0 opacity-0 group-hover:opacity-100"
+                                  >
+                                    <Pencil size={10} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Insérer ce sous-workflow sur le canvas"
+                                    onClick={() => {
+                                      const created = addAtCenter('core.subworkflow');
+                                      setNodes(prev => prev.map(x => x.id === created.id ? { ...x, params: { subworkflowId: sw.id, label: sw.name } } : x));
+                                      log(`Sous-workflow « ${sw.name} » inséré sur le canvas.`, 'success');
+                                    }}
+                                    className="w-5 h-5 rounded bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-slate-300 flex items-center justify-center shrink-0"
+                                  >
+                                    <Plus size={11} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    title="Supprimer ce sous-workflow de la bibliothèque"
+                                    onClick={() => {
+                                      setSubWorkflows(prev => prev.filter(x => x.id !== sw.id));
+                                      log(`Sous-workflow « ${sw.name} » supprimé de la bibliothèque.`, 'info');
+                                    }}
+                                    className="w-5 h-5 rounded hover:bg-rose-500/20 text-slate-500 hover:text-rose-300 flex items-center justify-center shrink-0 opacity-0 group-hover:opacity-100"
+                                  >
+                                    <Trash2 size={10} />
+                                  </button>
+                                </>
+                              )}
                             </div>
-                            <button
-                              type="button"
-                              title="Insérer ce sous-workflow sur le canvas"
-                              onClick={() => {
-                                const created = addAtCenter('core.subworkflow');
-                                setNodes(prev => prev.map(x => x.id === created.id ? { ...x, params: { subworkflowId: sw.id, label: sw.name } } : x));
-                                log(`Sous-workflow « ${sw.name} » inséré sur le canvas.`, 'success');
-                              }}
-                              className="w-5 h-5 rounded bg-slate-800 hover:bg-cyan-500 hover:text-slate-950 text-slate-300 flex items-center justify-center shrink-0"
-                            >
-                              <Plus size={11} />
-                            </button>
-                            <button
-                              type="button"
-                              title="Supprimer ce sous-workflow de la bibliothèque"
-                              onClick={() => {
-                                setSubWorkflows(prev => prev.filter(x => x.id !== sw.id));
-                                log(`Sous-workflow « ${sw.name} » supprimé de la bibliothèque.`, 'info');
-                              }}
-                              className="w-5 h-5 rounded hover:bg-rose-500/20 text-slate-500 hover:text-rose-300 flex items-center justify-center shrink-0 opacity-0 group-hover:opacity-100"
-                            >
-                              <Trash2 size={10} />
-                            </button>
-                          </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     </div>
                   )}
@@ -2401,6 +2691,30 @@ export default function App() {
                       {/* Floating quick actions on hover/select */}
                       <div data-nodrag="1" className="kjl-node-actions kjl-glass-strong absolute -top-7 right-0 flex items-center gap-0.5 px-1 py-0.5 rounded-lg border border-slate-700/80">
                         <button onClick={() => void executeGraph('selected', n.id)} title="Exécuter ce nœud" className="p-1 rounded hover:bg-emerald-500/20 text-emerald-300"><Play size={10} /></button>
+                        {n.defId === 'core.subworkflow' && (
+                          <>
+                            <button
+                              onClick={e => {
+                                e.stopPropagation();
+                                const swId = String(n.params?.subworkflowId || '');
+                                const linked = subWorkflows.find(x => x.id === swId);
+                                if (linked) setSwModal({ mode: 'rename', subworkflowId: linked.id, defaultName: linked.name });
+                              }}
+                              disabled={!subWorkflows.some(x => x.id === String(n.params?.subworkflowId || ''))}
+                              title="Renommer ce sous-workflow"
+                              className="p-1 rounded hover:bg-cyan-500/20 text-cyan-300 disabled:opacity-35"
+                            >
+                              <Pencil size={10} />
+                            </button>
+                            <button
+                              onClick={e => { e.stopPropagation(); uncompactSubWorkflowNode(n.id); }}
+                              title="Décompacter ce sous-workflow"
+                              className="p-1 rounded hover:bg-amber-500/20 text-amber-300"
+                            >
+                              <Maximize2 size={10} />
+                            </button>
+                          </>
+                        )}
                         <button onClick={() => handleToggleBreakpoint(n.id)} title={n.breakpoint ? 'Retirer le point d’arrêt (F9)' : 'Poser un point d’arrêt (F9)'} className={`p-1 rounded hover:bg-rose-500/20 ${n.breakpoint ? 'text-rose-400' : 'text-slate-400'}`}><CircleDot size={10} /></button>
                         <button onClick={() => { setSelectedId(n.id); setPipelineNodeId(n.id); }} title="Éditeur de pipeline" className="p-1 rounded hover:bg-cyan-500/20 text-cyan-300"><Workflow size={10} /></button>
                         <button onClick={() => duplicateNode(n)} title="Dupliquer (Ctrl+D)" className="p-1 rounded hover:bg-slate-800 text-slate-300"><Copy size={10} /></button>
@@ -2410,8 +2724,23 @@ export default function App() {
                         <span className="absolute left-0 top-0 bottom-0 w-[2.5px]" style={{ background: n.breakpoint ? '#fb7185' : catColor(def.cat) }} />
                         <span className="w-5 h-5 rounded-md flex items-center justify-center shrink-0" style={{ background: catColor(def.cat) + '2c', color: catColor(def.cat) }}><Icon size={12} /></span>
                         <div className="flex-1 min-w-0 leading-tight">
-                          <div className="text-[10.5px] font-bold text-slate-100 truncate">{def.name}</div>
-                          <div className="text-[8px] font-mono text-slate-500 truncate">{getAcadCommandName(def)} · {def.code}</div>
+                          {(() => {
+                            const linkedSw = n.defId === 'core.subworkflow'
+                              ? subWorkflows.find(x => x.id === String(n.params?.subworkflowId || ''))
+                              : undefined;
+                            const nodeTitle = n.defId === 'core.subworkflow'
+                              ? (String(n.params?.label || '').trim() || linkedSw?.name || def.name)
+                              : def.name;
+                            const nodeSubtitle = n.defId === 'core.subworkflow'
+                              ? (linkedSw ? `${linkedSw.nodes.length} nœuds · ${linkedSw.edges.length} liens` : 'Sous-workflow non lié')
+                              : `${getAcadCommandName(def)} · ${def.code}`;
+                            return (
+                              <>
+                                <div className="text-[10.5px] font-bold text-slate-100 truncate" title={nodeTitle}>{nodeTitle}</div>
+                                <div className="text-[8px] font-mono text-slate-500 truncate">{nodeSubtitle}</div>
+                              </>
+                            );
+                          })()}
                         </div>
                         {n.breakpoint && (
                           <button
@@ -2681,42 +3010,21 @@ export default function App() {
                     <Copy size={11} /> Dupliquer
                   </button>
                   <button
-                    onClick={() => {
-                      const selNodes = nodes.filter(n => selectedIds.includes(n.id));
-                      if (selNodes.length < 2) return;
-                      pushHistory();
-                      const nextIdx = subWorkflows.length + 1;
-                      const res = createSubWorkflowFromSelection(selNodes, edges, `Sous-workflow ${nextIdx}`);
-                      setSubWorkflows(prev => [...prev, res.def]);
-                      const idSet = new Set(selNodes.map(n => n.id));
-                      const newNodeId = `n_${uid()}`;
-                      const swNode: WNode = {
-                        id: newNodeId,
-                        defId: 'core.subworkflow',
-                        x: workspacePrefs.snap(res.centerX),
-                        y: workspacePrefs.snap(res.centerY),
-                        params: { subworkflowId: res.def.id, label: res.def.name },
-                        state: 'idle',
-                        inputs: {},
-                        outputs: {},
-                      };
-                      const keptEdges = edges.filter(e => !idSet.has(e.from) && !idSet.has(e.to));
-                      const boundaryIn = res.incomingEdges[0]
-                        ? [{ id: `e_${uid()}`, from: res.incomingEdges[0].from, fromPort: res.incomingEdges[0].fromPort, to: newNodeId, toPort: 'input' }]
-                        : [];
-                      const boundaryOut = res.outgoingEdges[0]
-                        ? [{ id: `e_${uid()}`, from: newNodeId, fromPort: 'result', to: res.outgoingEdges[0].to, toPort: res.outgoingEdges[0].toPort }]
-                        : [];
-                      setNodes(prev => [...prev.filter(n => !idSet.has(n.id)), swNode]);
-                      setEdges([...keptEdges, ...boundaryIn, ...boundaryOut]);
-                      setSelectedIds([newNodeId]);
-                      log(`${selNodes.length} nœuds compactés en « ${res.def.name} » (réutilisable depuis la bibliothèque).`, 'success');
-                    }}
+                    onClick={() => openCompactSubWorkflowModal(selectedIds)}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 text-[10.5px] font-bold border border-cyan-500/35"
-                    title="Compacter la sélection en un sous-workflow réutilisable"
+                    title="Compacter et nommer la sélection en un sous-workflow réutilisable"
                   >
                     <Minimize2 size={11} /> Compacter
                   </button>
+                  {nodes.some(n => selectedIds.includes(n.id) && n.defId === 'core.subworkflow') && (
+                    <button
+                      onClick={() => uncompactSubWorkflowNodes(selectedIds)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 text-[10.5px] font-bold border border-amber-500/35"
+                      title="Décompacter les sous-workflows sélectionnés"
+                    >
+                      <Maximize2 size={11} /> Décompacter
+                    </button>
+                  )}
                   <button
                     onClick={() => deleteNodes(selectedIds)}
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-200 text-[10.5px] font-bold border border-rose-500/35"
@@ -3041,18 +3349,91 @@ export default function App() {
                   <div className="flex items-start gap-2">
                     <span className="w-8 h-8 rounded-lg flex items-center justify-center shrink-0" style={{ background: catColor(selDef.cat) + '2e', color: catColor(selDef.cat) }}>{(() => { const I = catIcon(selDef.cat); return <I size={16} />; })()}</span>
                     <div className="flex-1 min-w-0">
-                      <div className="font-bold text-[13px] text-slate-50 leading-tight">{selDef.name}</div>
+                      {(() => {
+                        const isSw = selected.defId === 'core.subworkflow';
+                        const linkedSw = isSw ? subWorkflows.find(x => x.id === String(selected.params?.subworkflowId || '')) : undefined;
+                        const displayName = isSw
+                          ? (String(selected.params?.label || '').trim() || linkedSw?.name || selDef.name)
+                          : selDef.name;
+                        const commitInspRename = () => {
+                          if (swRenameCancelRef.current) {
+                            swRenameCancelRef.current = false;
+                            setEditingSwInsp(false);
+                            return;
+                          }
+                          if (linkedSw) renameSubWorkflowById(linkedSw.id, editingSwInspName);
+                          else if (editingSwInspName.trim()) updateParam(selected.id, 'label', editingSwInspName.trim());
+                          setEditingSwInsp(false);
+                        };
+                        return isSw && editingSwInsp ? (
+                          <div className="flex items-center gap-1">
+                            <input
+                              type="text"
+                              autoFocus
+                              value={editingSwInspName}
+                              onChange={e => setEditingSwInspName(e.target.value)}
+                              onKeyDown={e => {
+                                if (e.key === 'Enter') { e.preventDefault(); commitInspRename(); }
+                                else if (e.key === 'Escape') { e.preventDefault(); swRenameCancelRef.current = true; setEditingSwInsp(false); }
+                              }}
+                              onBlur={commitInspRename}
+                              maxLength={80}
+                              className="w-full px-1.5 py-0.5 rounded bg-[#070d19] border border-cyan-400/70 text-[12.5px] font-bold text-slate-50 focus:outline-none"
+                            />
+                            <button
+                              type="button"
+                              title="Valider le nom"
+                              onMouseDown={e => { e.preventDefault(); commitInspRename(); }}
+                              className="p-1 rounded bg-emerald-500/20 text-emerald-300 shrink-0"
+                            >
+                              <Check size={12} />
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1 min-w-0">
+                            <div
+                              className="font-bold text-[13px] text-slate-50 leading-tight truncate"
+                              onDoubleClick={isSw ? () => { setEditingSwInspName(displayName); setEditingSwInsp(true); } : undefined}
+                              title={isSw ? 'Double-cliquer pour renommer ce sous-workflow' : undefined}
+                            >
+                              {displayName}
+                            </div>
+                            {isSw && (
+                              <button
+                                type="button"
+                                onClick={() => { setEditingSwInspName(displayName); setEditingSwInsp(true); }}
+                                title="Renommer ce sous-workflow"
+                                className="p-0.5 rounded hover:bg-slate-800 text-slate-400 hover:text-cyan-300 shrink-0"
+                              >
+                                <Pencil size={11} />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                       <div className="text-[10px] font-mono text-slate-500">{selDef.code} · {catLabel(selDef.cat)} · moteur {selDef.engine}</div>
                     </div>
                     <button onClick={() => duplicateNode(selected)} title="Dupliquer" className="p-1.5 rounded hover:bg-slate-800 text-slate-400"><Copy size={13} /></button>
                     <button onClick={() => deleteNode(selected.id)} title="Supprimer (Suppr)" className="p-1.5 rounded hover:bg-rose-500/20 text-rose-300"><Trash2 size={13} /></button>
                   </div>
                   <p className="text-[11px] text-slate-400 leading-relaxed mt-2">{selDef.desc}</p>
-                  <div className="flex items-center gap-2 mt-2">
+                  <div className="flex flex-wrap items-center gap-2 mt-2">
                     <span className="inline-flex items-center gap-1.5 text-[10px] font-bold px-2 py-0.5 rounded-full" style={{ background: stateDot(selected.state) + '22', color: stateDot(selected.state) }}><span className="w-1.5 h-1.5 rounded-full" style={{ background: stateDot(selected.state) }} />{selected.state}</span>
                     {selected.ms != null && <span className="text-[10px] font-mono text-slate-500">{selected.ms} ms</span>}
                     {selDef.destructive && <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-300">DESTRUCTIF</span>}
-                    <button onClick={() => void executeGraph('selected', selected.id)} className="ml-auto inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/30 border border-cyan-500/35"><Play size={11} />Exécuter ce nœud</button>
+                    <div className="ml-auto flex items-center gap-1.5">
+                      {selected.defId === 'core.subworkflow' && (
+                        <button
+                          type="button"
+                          onClick={() => uncompactSubWorkflowNode(selected.id)}
+                          title="Décompacter ce sous-workflow et reconnecter ses liens externes"
+                          className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-1 rounded bg-amber-500/15 text-amber-200 hover:bg-amber-500/25 border border-amber-500/35"
+                        >
+                          <Maximize2 size={11} /> Décompacter
+                        </button>
+                      )}
+                      <button onClick={() => void executeGraph('selected', selected.id)} className="inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded bg-cyan-500/20 text-cyan-200 hover:bg-cyan-500/30 border border-cyan-500/35"><Play size={11} />Exécuter ce nœud</button>
+                    </div>
                   </div>
                   {selected.state === 'error' && <div className="mt-2 text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded px-2 py-1.5 break-words">{selected.error}</div>}
                   <div className="grid grid-cols-3 gap-1 mt-2.5 p-0.5 rounded-lg bg-[#070d19] border border-slate-800 text-[10px] font-bold">
@@ -3090,20 +3471,10 @@ export default function App() {
                         {selected.defId === 'core.subworkflow' && (
                           <button
                             type="button"
-                            onClick={() => {
-                              const swId = String(selected.params?.subworkflowId || '');
-                              const sw = subWorkflows.find(x => x.id === swId);
-                              if (!sw) { log('Sous-workflow introuvable — impossible de déplier.', 'error'); return; }
-                              pushHistory();
-                              const expanded = expandSubWorkflowInstance(sw, selected.x, selected.y, uid);
-                              setNodes(prev => [...prev.filter(x => x.id !== selected.id), ...expanded.nodes]);
-                              setEdges(prev => [...prev.filter(e => e.from !== selected.id && e.to !== selected.id), ...expanded.edges]);
-                              setSelectedIds(expanded.nodes.map(x => x.id));
-                              log(`Sous-workflow « ${sw.name} » déplié (${expanded.nodes.length} nœuds restaurés).`, 'success');
-                            }}
-                            className="inline-flex items-center gap-1 text-[10px] font-semibold text-cyan-300 hover:underline"
+                            onClick={() => uncompactSubWorkflowNode(selected.id)}
+                            className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-300 hover:underline"
                           >
-                            <Maximize2 size={10} /> Déplier
+                            <Maximize2 size={10} /> Décompacter
                           </button>
                         )}
                       </div>
@@ -3498,6 +3869,51 @@ export default function App() {
           />
         ) : null;
       })()}
+      {swModal && (
+        <SubWorkflowNameModal
+          mode={swModal.mode}
+          initialName={swModal.defaultName}
+          nodeCount={swModal.mode === 'create' ? swModal.nodeIds.length : undefined}
+          internalEdgeCount={swModal.mode === 'create' ? swModal.internalEdgeCount : undefined}
+          externalEdgeCount={swModal.mode === 'create' ? swModal.externalEdgeCount : undefined}
+          onSubmit={(name, description) => {
+            if (swModal.mode === 'create') {
+              executeCompactSubWorkflow(swModal.nodeIds, name, description);
+            } else {
+              renameSubWorkflowById(swModal.subworkflowId, name);
+            }
+            setSwModal(null);
+          }}
+          onClose={() => setSwModal(null)}
+        />
+      )}
+      {showCadManager && (
+        <AutoCadManagerModal
+          isLiveMode={isLiveMode}
+          connected={connected}
+          activePort={bridgeSettings.port}
+          flaskReachable={cadFlaskReachable}
+          hostWindows={cadHostWindows}
+          installedVersions={installedVersions}
+          sessions={liveSessions}
+          unbridgedProcesses={unbridgedProcesses}
+          scanning={scanningSessions}
+          switchingKey={switchingSessionKey}
+          launchingKey={launchingCadKey}
+          commandPrefix={bridgeSettings.commandPrefix || 'KJLASTUDIO_'}
+          onRefresh={() => { if (refreshSessionsFnRef.current) refreshSessionsFnRef.current(true); else void refreshCadInventory(true); }}
+          onLaunchVersion={(v, dwg) => { void handleLaunchAutoCad(v, dwg); }}
+          onSelectSessionOrDoc={(sess, doc) => { void handleSelectSessionOrDoc(sess, doc); }}
+          onFocusUnbridged={(proc) => { void handleFocusUnbridged(proc); }}
+          onEnableLive={() => {
+            setBridgeSettings(s => ({ ...s, runMode: 'live' }));
+            log(`Mode Bridge Réel activé — scan des sessions AutoCAD ouvertes (${discoveryBasePortRef.current}–${Math.min(65535, discoveryBasePortRef.current + BRIDGE_PORT_SPAN - 1)})`, 'node');
+          }}
+          onOpenBridge={() => setMode('bridge')}
+          onOpenConnector={() => setShowConnector(true)}
+          onClose={() => setShowCadManager(false)}
+        />
+      )}
       <ConfirmModal />
       <ToastStack />
     </div>
