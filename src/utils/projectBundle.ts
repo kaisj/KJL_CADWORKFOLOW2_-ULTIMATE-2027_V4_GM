@@ -21,6 +21,7 @@ import {
   type QaProfile,
   sanitizeQaProfile,
 } from './qaEngine';
+import { sanitizeBusinessRules, type BusinessRule } from './businessRules';
 import type { LearnedRule } from '../nlp/nlpEngine';
 
 export const PROJECT_SCHEMA = 'kjl-project-v1';
@@ -61,6 +62,7 @@ export interface KjlProjectBundle {
     connections: WEdge[];
   };
   qaProfiles: QaProfile[];
+  businessRules: BusinessRule[];
   activeQaProfileId: string;
   batchRenamePresets: BlockRenamePreset[];
   nlpRules: LearnedRule[];
@@ -85,6 +87,7 @@ export interface ParsedProjectResult {
   nodes: WNode[];
   edges: WEdge[];
   qaProfiles?: QaProfile[];
+  businessRules?: BusinessRule[];
   activeQaProfileId?: string;
   batchRenamePresets?: BlockRenamePreset[];
   nlpRules?: LearnedRule[];
@@ -164,6 +167,7 @@ export function buildProjectBundle(params: {
   nodes: WNode[];
   edges: WEdge[];
   qaProfiles: QaProfile[];
+  businessRules?: BusinessRule[];
   activeQaProfileId: string;
   batchRenamePresets: BlockRenamePreset[];
   nlpRules: LearnedRule[];
@@ -189,6 +193,7 @@ export function buildProjectBundle(params: {
       connections: params.edges.map(e => ({ ...e })),
     },
     qaProfiles: params.qaProfiles.filter(p => !p.builtin),
+    businessRules: sanitizeBusinessRules(params.businessRules ?? []),
     activeQaProfileId: params.activeQaProfileId || BUILTIN_QA_PROFILES[0].id,
     batchRenamePresets: params.batchRenamePresets.filter(p => !p.builtin),
     nlpRules: params.nlpRules,
@@ -277,6 +282,9 @@ export function parseProjectOrWorkflowJson(
   const activeQaProfileId = typeof obj.activeQaProfileId === 'string' && obj.activeQaProfileId.trim()
     ? obj.activeQaProfileId.trim().slice(0, 64)
     : undefined;
+  const businessRules = Array.isArray(obj.businessRules)
+    ? sanitizeBusinessRules(obj.businessRules)
+    : undefined;
 
   const batchRenamePresets = Array.isArray(obj.batchRenamePresets)
     ? obj.batchRenamePresets.filter((p): p is BlockRenamePreset => Boolean(p && typeof p === 'object' && 'id' in p && 'name' in p && 'config' in p))
@@ -323,6 +331,7 @@ export function parseProjectOrWorkflowJson(
     nodes: cleanNodes,
     edges: cleanEdges,
     qaProfiles,
+    businessRules,
     activeQaProfileId,
     batchRenamePresets,
     nlpRules,

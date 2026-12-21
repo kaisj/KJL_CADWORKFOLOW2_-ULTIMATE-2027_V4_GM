@@ -1,9 +1,9 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import {
-  AlertTriangle, ArrowRightLeft, Box, Check, CheckCircle2, Code, Crosshair, Download,
-  Eye, EyeOff, File, FileSpreadsheet, Filter, FolderOpen, History, Layers, Loader2,
+  AlertTriangle, ArrowRightLeft, Box, Check, CheckCircle2, ChevronLeft, ChevronRight, Code, Crosshair, Download,
+  Eye, EyeOff, File, FileSpreadsheet, FileText, Filter, FolderOpen, History, Layers, Loader2,
   Lock, Network, Pencil, Play, Plus, RefreshCw, RotateCcw, Save, Shapes, ShieldCheck, Snowflake,
-  Sparkles, Trash2, Unlock, X, XCircle,
+  Sparkles, Trash2, Unlock, Wrench, X, XCircle,
 } from 'lucide-react';
 import { PRIMARY_DXF_TYPES } from '../cadEntities';
 import { BLOCK_ROWS, CadEnt, LayerRow, NODE_CATALOG } from '../catalog';
@@ -26,9 +26,19 @@ import {
   saveCustomRenamePresets, validateNewBlockName,
 } from '../utils/blockRenameEngine';
 import {
-  type QaProfile, buildQaBridgePayload, cloneQaProfile, evaluateLocalQaWithProfile,
-  formatQaMarkdownReport, isQaRuleAutoFixable,
+  type QaIssue, type QaProfile, buildQaBridgePayload, cloneQaProfile, evaluateLocalQaWithProfile,
+  isQaRuleAutoFixable, qaPenalty,
 } from '../utils/qaEngine';
+import {
+  type BusinessRule, createBusinessRule, describeBusinessRule, evaluateBusinessRules,
+  parseBusinessRuleSentence,
+} from '../utils/businessRules';
+import {
+  applyGuidedRepair, buildCommittedRepairRecord, buildManualRepairRecord, buildSkippedRepairRecord,
+  captureEntityProof, formatEntityProof, isGuidedRepairSupported, resolveRepairLayer,
+  summarizeRepairRecords, type QaRepairRecord, type QaRepairStatus,
+} from '../utils/qaRepair';
+import { buildBatchNarrative, buildQaEnrichedSheets, buildQaNarrative } from '../utils/qaNarrative';
 import {
   type BatchJobConfig, type BatchOperationMode, type BatchResultRow,
   DEMO_BATCH_FILES, buildBatchExportSheets, buildBatchProcessPayload,
@@ -99,6 +109,10 @@ export interface QaIssueRow {
   expected: string;
   actual: string;
   fix: string;
+  ruleId?: string;
+  ruleName?: string;
+  source?: 'profile' | 'business';
+  repairLayer?: string;
 }
 
 export function computeLocalQaIssues(ents: CadEnt[], opts: { checkDuplicates?: boolean } = {}): QaIssueRow[] {
@@ -2444,6 +2458,9 @@ export function QaStudio({
   layers,
   qaProfiles,
   activeQaProfileId,
+  businessRules,
+  onChangeBusinessRules,
+  documentName,
   onSelectQaProfile,
   onSaveCustomQaProfile,
   onDeleteCustomQaProfile,
@@ -2460,6 +2477,9 @@ export function QaStudio({
   layers: LayerRow[];
   qaProfiles: QaProfile[];
   activeQaProfileId: string;
+  businessRules: BusinessRule[];
+  onChangeBusinessRules: (rules: BusinessRule[]) => void;
+  documentName?: string;
   onSelectQaProfile: (id: string) => void;
   onSaveCustomQaProfile: (profile: QaProfile) => void;
   onDeleteCustomQaProfile: (id: string) => void;
@@ -2479,6 +2499,7 @@ export function QaStudio({
   const [draft, setDraft] = useState<QaProfile>(() => cloneQaProfile(activeProfile));
   useEffect(() => {
     setDraft(cloneQaProfile(activeProfile));
+    setGuideIssues(null);
   }, [activeProfile]);
 
   const [ran, setRan] = useState(false);
@@ -2489,17 +2510,82 @@ export function QaStudio({
   const [liveScore, setLiveScore] = useState<number | null>(null);
   const [newProfileName, setNewProfileName] = useState('');
   const [showSaveAs, setShowSaveAs] = useState(false);
+  const [repairRecords, setRepairRecords] = useState<QaRepairRecord[]>([]);
+  const [guideIssues, setGuideIssues] = useState<QaIssueRow[] | null>(null);
+  const [guideIndex, setGuideIndex] = useState(0);
+  const [nlSentence, setNlSentence] = useState('');
+  const [nlError, setNlError] = useState<string | null>(null);
+  const [showNarrative, setShowNarrative] = useState(false);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
 
-  const localSummary = useMemo(() => evaluateLocalQaWithProfile(entities, draft, fixed), [entities, draft, fixed]);
-  const allIssues: QaIssueRow[] = isLive && liveIssues !== null ? liveIssues : localSummary.issues;
+  const docName = documentName?.trim() || (isLive ? 'DWG AutoCAD actif' : 'DWG Démo');
+  const businessIssuesAll = useMemo(
+    () => evaluateBusinessRules(entities, businessRules, { tolerance: draft.tolerance, fallbackLayer: draft.fallbackLayer }) as QaIssueRow[],
+    [entities, businessRules, draft.tolerance, draft.fallbackLayer],
+  );
+  const localSummary = useMemo(
+    () => evaluateLocalQaWithProfile(entities, draft, fixed, businessRules),
+    [entities, draft, fixed, businessRules],
+  );
+  const allIssues: QaIssueRow[] = useMemo(() => {
+    if (isLive && liveIssues !== null) return [...liveIssues, ...businessIssuesAll];
+    return localSummary.issues as QaIssueRow[];
+  }, [isLive, liveIssues, businessIssuesAll, localSummary.issues]);
   const visibleIssues = useMemo(
     () => (severityFilter === 'all' ? allIssues : allIssues.filter(i => i.severity === severityFilter)),
     [allIssues, severityFilter],
   );
-  const score = isLive && liveScore !== null ? liveScore : localSummary.score;
+  const remainingBusiness = useMemo(
+    () => businessIssuesAll.filter(i => !fixed.has(i.handle + i.rule)),
+    [businessIssuesAll, fixed],
+  );
+  const score = isLive && liveScore !== null
+    ? Math.max(0, liveScore - qaPenalty(remainingBusiness))
+    : localSummary.score;
+  const activeBusinessCount = businessRules.filter(r => r.enabled).length;
+  const repairSummary = useMemo(() => summarizeRepairRecords(repairRecords), [repairRecords]);
+  const nlPreview = useMemo(
+    () => (nlSentence.trim()
+      ? parseBusinessRuleSentence(nlSentence, {
+        fallbackLayer: draft.fallbackLayer,
+        boundsMaxX: draft.boundsMaxX,
+        boundsMaxY: draft.boundsMaxY,
+      })
+      : null),
+    [nlSentence, draft.fallbackLayer, draft.boundsMaxX, draft.boundsMaxY],
+  );
+  const narrativeReport = useMemo(() => buildQaNarrative({
+    documentName: docName,
+    source: isLive ? 'live' : 'demo',
+    profileName: draft.name,
+    score,
+    issues: allIssues as QaIssue[],
+    repairRecords,
+    businessRules,
+    entities,
+  }), [docName, isLive, draft.name, score, allIssues, repairRecords, businessRules, entities]);
 
   const sevColor = (s: string) => s === 'Critique' ? 'text-rose-300' : s === 'Majeure' ? 'text-amber-300' : 'text-sky-300';
-  const canFix = isQaRuleAutoFixable;
+  const canFix = (issue: Pick<QaIssueRow, 'rule' | 'repairLayer'>) => (
+    isLive ? isQaRuleAutoFixable(issue.rule) : isGuidedRepairSupported(issue, draft)
+  );
+  const repairStatusCls = (status?: QaRepairStatus) => (
+    status === 'fixed' ? 'text-emerald-300' : status === 'manual' ? 'text-amber-300' : status === 'failed' ? 'text-rose-300' : status === 'skipped' ? 'text-slate-400' : 'text-slate-300'
+  );
+  const repairStatusLabel = (status?: QaRepairStatus) => (
+    status === 'fixed' ? 'CORRIGÉE' : status === 'manual' ? 'MANUELLE' : status === 'failed' ? 'ÉCHEC' : status === 'skipped' ? 'IGNORÉE' : 'À TRAITER'
+  );
+  const latestRecordFor = (rule: string, handle: string): QaRepairRecord | undefined => {
+    for (let i = repairRecords.length - 1; i >= 0; i -= 1) {
+      const record = repairRecords[i];
+      if (record.rule === rule && record.handle === handle) return record;
+    }
+    return undefined;
+  };
+  const issueFixed = (issue: QaIssueRow) => fixed.has(issue.handle + issue.rule) || latestRecordFor(issue.rule, issue.handle)?.status === 'fixed';
+  const recordRepair = (record: QaRepairRecord) => {
+    setRepairRecords(prev => [...prev, record].slice(-500));
+  };
 
   const saveProfileChanges = (asNew: boolean) => {
     const cleanName = (asNew ? newProfileName : draft.name).trim();
@@ -2527,7 +2613,10 @@ export function QaStudio({
       return;
     }
     setBusy(true);
-    const res = await callStudioBridge<{ score?: number; issues?: { rule?: string; handle?: string; severity?: string; msg?: string }[] }>(
+    const res = await callStudioBridge<{
+      score?: number;
+      issues?: { rule?: string; handle?: string; severity?: string; msg?: string; expected?: string; actual?: string; fix?: string }[];
+    }>(
       settings, 'POST', '/api/v1/qa/audit',
       buildQaBridgePayload(draft, { autoFix: false, simulation: true }),
     );
@@ -2536,22 +2625,29 @@ export function QaStudio({
       log(`Audit QA/QC AutoCAD : ${res.error}`, 'error');
       return;
     }
-    const mapped: QaIssueRow[] = (res.data.issues || []).map(x => ({
-      rule: String(x.rule || 'QA'),
-      handle: String(x.handle || '—'),
-      msg: String(x.msg || ''),
-      severity: String(x.severity || 'Majeure'),
-      expected: x.rule === 'QA-01' || x.rule === 'QA-02' ? draft.fallbackLayer : 'Conforme',
-      actual: x.rule === 'QA-01' ? 'DEFPOINTS' : x.rule === 'QA-02' ? '0' : 'Non conforme',
-      fix: canFix(String(x.rule || '')) ? `Déplacer vers ${draft.fallbackLayer}` : 'Manuel / OVERKILL',
-    }));
+    const mapped: QaIssueRow[] = (res.data.issues || []).map(x => {
+      const rule = String(x.rule || 'QA');
+      return {
+        rule,
+        handle: String(x.handle || '—'),
+        msg: String(x.msg || ''),
+        severity: String(x.severity || 'Majeure'),
+        expected: x.expected || (rule === 'QA-01' || rule === 'QA-02' ? draft.fallbackLayer : 'Conforme'),
+        actual: x.actual || (rule === 'QA-01' ? 'DEFPOINTS' : rule === 'QA-02' ? '0' : 'Non conforme'),
+        fix: x.fix || (isQaRuleAutoFixable(rule) ? `Déplacer vers ${draft.fallbackLayer}` : 'Manuel / OVERKILL'),
+      };
+    });
     setLiveIssues(mapped);
     setLiveScore(Number(res.data.score ?? Math.max(0, 100 - mapped.length * 9)));
-    log(`QA/QC AutoCAD réel [${draft.name}] : ${mapped.length} anomalie(s) — score ${res.data.score ?? '—'}/100 (${res.elapsedMs} ms)`, mapped.length ? 'warn' : 'success');
+    const bizCount = businessIssuesAll.length;
+    log(
+      `QA/QC AutoCAD réel [${draft.name}] : ${mapped.length} anomalie(s) profil${bizCount ? ` + ${bizCount} anomalie(s) métier` : ''} — score ${res.data.score ?? '—'}/100 (${res.elapsedMs} ms)`,
+      mapped.length + bizCount ? 'warn' : 'success',
+    );
   };
 
-  const fixAutoCad = async () => {
-    if (!isLive) return;
+  const fixAutoCad = async (): Promise<boolean> => {
+    if (!isLive) return false;
     if (!simulation) {
       const ok = await dialogService.confirm({
         title: 'Correction automatique QA/QC dans AutoCAD',
@@ -2560,7 +2656,7 @@ export function QaStudio({
         cancelLabel: 'Annuler',
         tone: 'danger',
       });
-      if (!ok) return;
+      if (!ok) return false;
     }
     setBusy(true);
     const res = await callStudioBridge<{ fixedCount?: number; simulation?: boolean; score?: number }>(
@@ -2570,44 +2666,191 @@ export function QaStudio({
     setBusy(false);
     if (!res.ok) {
       log(`Correction auto QA/QC AutoCAD : ${res.error}`, 'error');
-      return;
+      return false;
     }
     if (res.data.simulation) {
       log('Dry-run C# (tr.Abort) : activez « ÉCRITURE DWG » pour commiter la correction QA-01/QA-02.', 'warn');
-      return;
+      return false;
     }
     log(`Correction AutoCAD commitée : ${res.data.fixedCount ?? 0} entité(s) corrigée(s)`, 'success');
     await onRefreshLiveDwg();
     await runAudit();
+    return true;
+  };
+
+  const applyRepair = async (issue: QaIssueRow): Promise<boolean> => {
+    const meta = { source: isLive ? 'live' as const : 'demo' as const, documentName: docName };
+    if (isLive) {
+      if (!isGuidedRepairSupported(issue, draft) || !isQaRuleAutoFixable(issue.rule)) {
+        const record = buildManualRepairRecord(
+          issue as QaIssue,
+          entities,
+          meta,
+          'Correction directe dans AutoCAD non automatisée pour cette règle',
+        );
+        recordRepair(record);
+        log(`Réparation manuelle requise pour ${issue.rule} #${issue.handle} : ${issue.fix}`, 'warn');
+        return false;
+      }
+      if (simulation) {
+        log('Dry-run : activez « ÉCRITURE DWG » pour corriger les entités dans AutoCAD.', 'warn');
+        return false;
+      }
+      const committed = await fixAutoCad();
+      if (!committed) return false;
+      const target = resolveRepairLayer(issue, draft);
+      const committedRecord = buildCommittedRepairRecord(issue as QaIssue, draft, entities, {
+        ...meta,
+        note: `Correction AutoCAD appliquée${target ? ` sur le calque ${target}` : ''}`,
+      });
+      if (committedRecord) recordRepair(committedRecord);
+      return true;
+    }
+    const res = applyGuidedRepair(entities, issue as QaIssue, draft, meta);
+    recordRepair(res.record);
+    if (res.changed) {
+      setEntities(res.entities);
+      setFixed(s => new Set(s).add(issue.handle + issue.rule));
+      log(`Réparation guidée ${issue.rule} sur ${issue.handle} : ${res.record.action} (preuve avant/après enregistrée)`, 'success');
+    } else if (res.record.status === 'skipped') {
+      log(`Aucune modification pour ${issue.rule} #${issue.handle} : ${res.record.note || 'entité déjà conforme'}`, 'info');
+    } else if (res.record.status === 'manual') {
+      log(`Correction manuelle requise pour ${issue.rule} #${issue.handle} : ${issue.fix}`, 'warn');
+    } else {
+      log(`Réparation impossible pour ${issue.rule} #${issue.handle} : ${res.record.note || 'entité introuvable'}`, 'error');
+    }
+    return res.record.status === 'fixed' || res.record.status === 'skipped';
+  };
+
+  const advanceGuide = (fromIndex: number) => {
+    if (!guideIssues || !guideIssues.length) return;
+    setGuideIndex(Math.min(guideIssues.length - 1, fromIndex + 1));
+  };
+
+  const startGuidedRepair = (issue?: QaIssueRow) => {
+    const list = allIssues.filter(i => i.handle && i.handle !== '—' && !issueFixed(i));
+    if (!list.length) {
+      log('Aucune anomalie ouverte à traiter dans la réparation guidée.', 'info');
+      return;
+    }
+    const idx = issue ? list.findIndex(i => i.rule === issue.rule && i.handle === issue.handle) : 0;
+    setGuideIssues(list);
+    setGuideIndex(Math.max(0, idx));
+  };
+
+  const guideIssue = guideIssues && guideIssues.length ? guideIssues[guideIndex] : null;
+
+  const handleGuideApply = async () => {
+    if (!guideIssue) return;
+    const ok = await applyRepair(guideIssue);
+    if (ok) advanceGuide(guideIndex);
+  };
+
+  const handleGuideManual = () => {
+    if (!guideIssue) return;
+    const meta = { source: isLive ? 'live' as const : 'demo' as const, documentName: docName };
+    const record = buildManualRepairRecord(guideIssue as QaIssue, entities, meta);
+    recordRepair(record);
+    log(`Anomalie ${guideIssue.rule} #${guideIssue.handle} consignée en correction manuelle`, 'info');
+    advanceGuide(guideIndex);
+  };
+
+  const handleGuideSkip = () => {
+    if (!guideIssue) return;
+    const meta = { source: isLive ? 'live' as const : 'demo' as const, documentName: docName };
+    const record = buildSkippedRepairRecord(guideIssue as QaIssue, entities, meta);
+    recordRepair(record);
+    log(`Anomalie ${guideIssue.rule} #${guideIssue.handle} ignorée (trace conservée)`, 'info');
+    advanceGuide(guideIndex);
+  };
+
+  const addBusinessRule = () => {
+    const res = createBusinessRule(nlSentence, businessRules, {
+      fallbackLayer: draft.fallbackLayer,
+      boundsMaxX: draft.boundsMaxX,
+      boundsMaxY: draft.boundsMaxY,
+    });
+    if (!res.ok || !res.rule) {
+      setNlError(res.error || 'Interprétation impossible.');
+      return;
+    }
+    onChangeBusinessRules([...businessRules, res.rule]);
+    setNlSentence('');
+    setNlError(null);
+    log(`Règle métier ${res.rule.code} ajoutée : ${describeBusinessRule(res.rule)}`, 'success');
+  };
+
+  const toggleBusinessRule = (id: string) => {
+    onChangeBusinessRules(businessRules.map(rule => (
+      rule.id === id ? { ...rule, enabled: !rule.enabled, updatedAt: new Date().toISOString() } : rule
+    )));
+  };
+
+  const changeBusinessRuleSeverity = (id: string, severity: BusinessRule['severity']) => {
+    onChangeBusinessRules(businessRules.map(rule => (
+      rule.id === id ? { ...rule, severity, updatedAt: new Date().toISOString() } : rule
+    )));
+  };
+
+  const deleteBusinessRule = (id: string) => {
+    const target = businessRules.find(rule => rule.id === id);
+    onChangeBusinessRules(businessRules.filter(rule => rule.id !== id));
+    if (target) log(`Règle métier ${target.code} supprimée`, 'info');
   };
 
   const exportCsv = () => {
     downloadStudioFile(
       'rapport_qa_qc.csv',
-      toCsv(allIssues.map(i => ({
-        Profil: draft.name,
-        Règle: i.rule,
-        Handle: i.handle,
-        Sévérité: i.severity,
-        Description: i.msg,
-        Attendu: i.expected,
-        Réel: i.actual,
-        Correction: i.fix,
-      }))),
+      toCsv(allIssues.map(i => {
+        const record = latestRecordFor(i.rule, i.handle);
+        return {
+          Profil: draft.name,
+          Règle: i.rule,
+          'Nom règle': i.ruleName || (i.source === 'business' ? 'Règle métier' : 'Profil QA'),
+          Source: i.source === 'business' ? 'Règle métier' : 'Profil QA',
+          Handle: i.handle,
+          Sévérité: i.severity,
+          Description: i.msg,
+          Attendu: i.expected,
+          'Réel': i.actual,
+          Correction: i.fix,
+          'Statut réparation': repairStatusLabel(record?.status),
+          'Preuve avant': record?.before ? formatEntityProof(record.before) : '',
+          'Preuve après': record?.after ? formatEntityProof(record.after) : '',
+        };
+      })),
       'text/csv;charset=utf-8',
     );
-    log('Rapport QA/QC exporté en CSV', 'success');
+    log('Rapport QA/QC exporté en CSV (avec preuves de réparation)', 'success');
   };
 
   const exportMarkdown = () => {
-    const md = formatQaMarkdownReport(isLive ? 'DWG AutoCAD actif' : 'DWG Démo', {
-      ...localSummary,
-      score,
-      totalIssues: allIssues.length,
-      issues: allIssues as typeof localSummary.issues,
-    });
-    downloadStudioFile('RAPPORT_QA_QC.md', md, 'text/markdown;charset=utf-8');
-    log('Rapport QA/QC exporté en Markdown', 'success');
+    downloadStudioFile('RAPPORT_QA_QC.md', narrativeReport.markdown, 'text/markdown;charset=utf-8');
+    log('Rapport narratif QA/QC exporté en Markdown', 'success');
+  };
+
+  const exportXlsx = async () => {
+    setExportingXlsx(true);
+    try {
+      const sheets = buildQaEnrichedSheets({
+        documentName: docName,
+        source: isLive ? 'live' : 'demo',
+        profileName: draft.name,
+        score,
+        issues: allIssues as QaIssue[],
+        repairRecords,
+        businessRules,
+        entities,
+      }, narrativeReport);
+      const res = await downloadXlsxFromBackend(settings, sheets, 'rapport_qa_qc_enrichi.xlsx');
+      if (res.ok) {
+        log(`Rapport QA/QC Excel enrichi généré via OpenPyXL (${sheets.length} feuilles, ${res.rows ?? allIssues.length} lignes)`, 'success');
+      } else {
+        log(`Export XLSX QA/QC : ${res.error || 'backend Flask indisponible'}`, 'error');
+      }
+    } finally {
+      setExportingXlsx(false);
+    }
   };
 
   return (
@@ -2635,6 +2878,14 @@ export function QaStudio({
               <ShieldCheck size={13} /> Corriger QA-01/02
             </button>
           )}
+          <button
+            className={btnGhost}
+            disabled={busy || allIssues.length === 0}
+            onClick={() => startGuidedRepair()}
+            title="Corriger les anomalies une par une avec preuve avant/après"
+          >
+            <Wrench size={13} /> Réparation guidée
+          </button>
           <button className={btnPrimary} disabled={busy} onClick={() => void runAudit()}>
             {busy ? <Loader2 size={13} className="animate-spin" /> : <Play size={13} />} Lancer les contrôles
           </button>
@@ -2673,12 +2924,22 @@ export function QaStudio({
               <Trash2 size={12} /> Supprimer
             </button>
           )}
-          <div className="ml-auto flex items-center gap-1.5">
+          <div className="ml-auto flex items-center gap-1.5 flex-wrap">
             <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={exportCsv}>
               <Download size={12} /> CSV
             </button>
-            <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={exportMarkdown}>
+            <button
+              className={`${btnGhost} !py-1 !px-2 text-[11px] ${showNarrative ? '!border-violet-500/40 !text-violet-200' : ''}`}
+              onClick={() => setShowNarrative(v => !v)}
+              title="Afficher ou masquer le rapport narratif automatique"
+            >
+              <FileText size={12} /> {showNarrative ? 'Masquer le récit' : 'Aperçu récit'}
+            </button>
+            <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={exportMarkdown} title="Télécharger le rapport narratif Markdown complet">
               <Download size={12} /> Rapport MD
+            </button>
+            <button className={btnGhost + ' !py-1 !px-2 text-[11px] text-emerald-300'} disabled={exportingXlsx} onClick={() => void exportXlsx()} title="Télécharger le classeur Excel enrichi (6 feuilles)">
+              {exportingXlsx ? <Loader2 size={12} className="animate-spin" /> : <FileSpreadsheet size={12} />} Excel enrichi
             </button>
           </div>
         </div>
@@ -2769,6 +3030,222 @@ export function QaStudio({
         </div>
       </div>
 
+      {/* Règles métier locales en langage naturel */}
+      <div className="rounded-lg border border-violet-500/20 bg-[#0d1526] p-3 mb-3 space-y-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <Sparkles size={14} className="text-violet-300" />
+          <span className="text-xs font-bold text-slate-200">Règles métier locales en langage naturel</span>
+          <span className="text-[10px] px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
+            {activeBusinessCount}/{businessRules.length} active(s)
+          </span>
+          {remainingBusiness.length > 0 && (
+            <span className="text-[10px] px-2 py-0.5 rounded-full bg-violet-500/15 text-violet-200 border border-violet-500/30 font-mono">
+              {remainingBusiness.length} anomalie(s) métier
+            </span>
+          )}
+          <span className="text-[10px] text-slate-500 ml-auto hidden md:inline">100 % local · persistées · incluses dans le projet et les rapports</span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            className={inpCls + ' !py-1.5 text-xs flex-1 min-w-[260px]'}
+            value={nlSentence}
+            onChange={e => { setNlSentence(e.target.value); setNlError(null); }}
+            onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addBusinessRule(); } }}
+            placeholder="Ex. Les textes doivent mesurer au moins 20 mm / Aucune entité sur le calque DEFPOINTS…"
+          />
+          <button
+            type="button"
+            className={btnPrimary + ' !py-1.5 text-xs'}
+            disabled={!nlSentence.trim()}
+            onClick={addBusinessRule}
+          >
+            <Plus size={12} /> Interpréter & ajouter
+          </button>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+          <span className="text-slate-500">Exemples :</span>
+          {[
+            'Les textes doivent mesurer au moins 20 mm',
+            'Aucune entité sur le calque DEFPOINTS',
+            'Les blocs PT- doivent avoir un attribut MARK',
+            'Les textes doivent être sur le calque ANNOTATIONS',
+          ].map(example => (
+            <button
+              key={example}
+              type="button"
+              onClick={() => { setNlSentence(example); setNlError(null); }}
+              className="px-1.5 py-0.5 rounded border border-slate-700 bg-[#08101e] text-slate-400 hover:text-slate-200 hover:border-slate-600 transition-colors"
+            >
+              {example}
+            </button>
+          ))}
+        </div>
+        {nlPreview && (
+          nlPreview.ok && nlPreview.draft ? (
+            <div className="rounded-md border border-violet-500/30 bg-violet-500/10 px-2.5 py-2 text-[11px] text-violet-100 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="font-bold">Interprétation :</span>
+                <span>{nlPreview.draft.interpretation}</span>
+                <span className="ml-auto text-[10px] font-mono text-violet-300">Sévérité {nlPreview.draft.severity}</span>
+              </div>
+              <div className="text-violet-200/80">Correction guidée : {nlPreview.draft.fix}</div>
+            </div>
+          ) : (
+            <div className="rounded-md border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-200">
+              {nlPreview.error}
+            </div>
+          )
+        )}
+        {nlError && <div className="text-[11px] text-rose-300">{nlError}</div>}
+        {businessRules.length > 0 && (
+          <div className="space-y-1.5">
+            {businessRules.map(rule => {
+              const hits = businessIssuesAll.filter(i => i.rule === rule.code).length;
+              return (
+                <div key={rule.id} className="flex flex-wrap items-center gap-2 rounded-md border border-slate-800 bg-[#08101e] px-2.5 py-1.5 text-[11px]">
+                  <label className="inline-flex items-center gap-1.5 cursor-pointer shrink-0">
+                    <input type="checkbox" checked={rule.enabled} onChange={() => toggleBusinessRule(rule.id)} className="accent-violet-400" />
+                    <span className="font-mono font-bold text-violet-300">{rule.code}</span>
+                  </label>
+                  <span className="text-slate-200 min-w-[180px] flex-1 truncate" title={rule.sentence}>{rule.sentence}</span>
+                  <span className="text-slate-500 hidden lg:inline truncate max-w-[280px]" title={describeBusinessRule(rule)}>{describeBusinessRule(rule)}</span>
+                  <select
+                    className="bg-[#0d1526] border border-slate-700 rounded px-1.5 py-0.5 text-[10.5px] text-slate-300"
+                    value={rule.severity}
+                    onChange={e => changeBusinessRuleSeverity(rule.id, e.target.value as BusinessRule['severity'])}
+                    title="Sévérité de la règle"
+                  >
+                    {(['Critique', 'Majeure', 'Mineure', 'Info'] as const).map(sev => <option key={sev} value={sev}>{sev}</option>)}
+                  </select>
+                  <span className={`font-mono text-[10px] ${hits ? 'text-amber-300' : 'text-emerald-300'}`}>{hits} anomalie(s)</span>
+                  <button
+                    type="button"
+                    className="p-1 rounded text-rose-300 hover:bg-rose-500/15"
+                    onClick={() => deleteBusinessRule(rule.id)}
+                    title="Supprimer la règle métier"
+                  >
+                    <Trash2 size={11} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {guideIssue && guideIssues && (() => {
+        const current = guideIssue;
+        const record = latestRecordFor(current.rule, current.handle);
+        const entity = entities.find(e => e.handle === current.handle);
+        const beforeProof = record?.before ?? (entity ? captureEntityProof(entity) : null);
+        const afterProof = record?.after ?? null;
+        const targetLayer = resolveRepairLayer(current, draft);
+        const fixedDone = record?.status === 'fixed';
+        const canApply = canFix(current) && !fixedDone;
+        const atLast = guideIndex >= guideIssues.length - 1;
+        return (
+          <div className="rounded-lg border border-cyan-500/35 bg-cyan-500/[0.06] p-3 mb-3 space-y-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Wrench size={14} className="text-cyan-300" />
+              <span className="text-xs font-bold text-slate-100">Réparation QA guidée — pas-à-pas avec preuve</span>
+              <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-cyan-200 border border-slate-700">
+                Étape {guideIndex + 1} / {guideIssues.length}
+              </span>
+              <span className="text-[10px] text-slate-500">Source : {isLive ? 'DWG réel' : 'Démo locale'} · {docName}</span>
+              <button
+                type="button"
+                className="ml-auto p-1 rounded text-slate-400 hover:text-slate-100 hover:bg-slate-800"
+                onClick={() => setGuideIssues(null)}
+                title="Fermer la réparation guidée"
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]">
+              <span className="font-mono font-bold text-violet-300">{current.rule}</span>
+              {current.ruleName && <span className="text-violet-200">{current.ruleName}</span>}
+              <span className={`font-semibold ${sevColor(current.severity)}`}>{current.severity}</span>
+              <span className="font-mono text-cyan-300">#{current.handle}</span>
+              <span className="text-slate-200">{current.msg}</span>
+              {targetLayer && (
+                <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-200 font-mono">
+                  Cible : calque {targetLayer}
+                </span>
+              )}
+            </div>
+            <div className="grid sm:grid-cols-2 gap-2 text-[10.5px]">
+              <div className="rounded-md border border-slate-800 bg-[#08101e] px-2.5 py-2">
+                <div className="text-slate-500 uppercase tracking-wide font-bold text-[9.5px] mb-1">Avant</div>
+                <div className="font-mono text-slate-200 break-words">{formatEntityProof(beforeProof)}</div>
+                {record && <div className="text-slate-500 mt-1">{new Date(record.timestamp).toLocaleTimeString('fr-FR', { hour12: false })} · {repairStatusLabel(record.status)}</div>}
+              </div>
+              <div className="rounded-md border border-slate-800 bg-[#08101e] px-2.5 py-2">
+                <div className="text-slate-500 uppercase tracking-wide font-bold text-[9.5px] mb-1">Après</div>
+                <div className={`font-mono break-words ${fixedDone ? 'text-emerald-300' : 'text-slate-500'}`}>
+                  {afterProof ? formatEntityProof(afterProof) : 'En attente de correction'}
+                </div>
+                {record && <div className="text-slate-500 mt-1">{record.action}{record.note ? ` · ${record.note}` : ''}</div>}
+              </div>
+            </div>
+            <div className="rounded-md border border-slate-800 bg-[#0d1526] px-2.5 py-1.5 text-[10.5px] text-slate-400">
+              <span className="text-slate-500">Attendu :</span> {current.expected} · <span className="text-slate-500">Réel :</span> {current.actual} · <span className="text-slate-500">Correction :</span> {current.fix}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                className={btnGhost + ' !py-1 !px-2 text-[11px]'}
+                disabled={guideIndex <= 0}
+                onClick={() => setGuideIndex(i => Math.max(0, i - 1))}
+              >
+                <ChevronLeft size={12} /> Précédent
+              </button>
+              {canApply ? (
+                <button
+                  type="button"
+                  className={btnPrimary + ' !py-1 !px-2.5 text-[11px]'}
+                  disabled={busy || (isLive && simulation)}
+                  onClick={() => void handleGuideApply()}
+                  title={isLive && simulation ? 'Activez ÉCRITURE DWG pour appliquer dans AutoCAD' : undefined}
+                >
+                  <Wrench size={12} /> {isLive ? 'Corriger dans AutoCAD' : `Appliquer : ${current.fix}`}
+                </button>
+              ) : fixedDone ? (
+                <span className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-bold">
+                  <CheckCircle2 size={12} /> Correction appliquée avec preuve
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className={btnGhost + ' !py-1 !px-2 text-[11px] text-amber-200'}
+                  onClick={handleGuideManual}
+                >
+                  Prendre acte (manuel)
+                </button>
+              )}
+              <button
+                type="button"
+                className={btnGhost + ' !py-1 !px-2 text-[11px]'}
+                disabled={fixedDone}
+                onClick={handleGuideSkip}
+              >
+                Ignorer
+              </button>
+              <button
+                type="button"
+                className={btnGhost + ' !py-1 !px-2 text-[11px] ml-auto'}
+                disabled={atLast}
+                onClick={() => advanceGuide(guideIndex)}
+              >
+                Suivant <ChevronRight size={12} />
+              </button>
+            </div>
+            {isLive && simulation && canApply && (
+              <div className="text-[10.5px] text-amber-300">Dry-run actif : activez « ÉCRITURE DWG » pour corriger réellement les entités dans AutoCAD.</div>
+            )}
+          </div>
+        );
+      })()}
+
       <div className="rounded-lg border border-slate-800 overflow-hidden">
         <table className="w-full text-xs">
           <thead className="bg-slate-800/70 text-slate-400">
@@ -2777,35 +3254,56 @@ export function QaStudio({
           <tbody>
             {(ran ? visibleIssues : visibleIssues.slice(0, 6)).map((i, ix) => {
               const key = i.handle + i.rule;
-              const isFixed = fixed.has(key);
+              const rowRecord = latestRecordFor(i.rule, i.handle);
+              const isFixed = fixed.has(key) || rowRecord?.status === 'fixed';
               return (
                 <tr key={ix} className={`border-t border-slate-800/60 ${isFixed ? 'opacity-50' : ''}`}>
-                  <td className="px-3 py-2 font-mono text-rose-300">{i.rule}</td>
-                  <td className="px-3 py-2 font-mono text-cyan-300 cursor-pointer hover:underline" onClick={() => i.handle !== '—' && onHighlightHandles([i.handle], `Entité ${i.handle} localisée`)}>{i.handle}</td>
-                  <td className="px-3 py-2 text-slate-200">{i.msg}</td>
-                  <td className={`px-3 py-2 font-semibold ${sevColor(i.severity)}`}>{i.severity}</td>
-                  <td className="px-3 py-2 text-slate-400">{i.expected}</td>
-                  <td className="px-3 py-2 font-mono text-amber-200 tabular-nums">{i.actual}</td>
-                  <td className="px-3 py-2 text-slate-400">{i.fix}</td>
-                  <td className="px-3 py-2">
-                    {isLive ? (
-                      <span className="text-[10.5px] text-slate-500">{canFix(i.rule) ? 'auto via bouton' : 'manuel'}</span>
-                    ) : isFixed ? (
-                      <span className="text-emerald-300 text-[11px] font-bold">CORRIGÉ</span>
-                    ) : canFix(i.rule) ? (
-                      <button
-                        className="text-[11px] font-bold px-2 py-1 rounded bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/35"
-                        onClick={() => {
-                          setEntities(es => es.map(e => e.handle === i.handle ? { ...e, layer: draft.fallbackLayer || 'STRUCTURE' } : e));
-                          setFixed(s => new Set(s).add(key));
-                          log(`Correction locale ${i.rule} sur ${i.handle} (Démo)`, 'success');
-                        }}
-                      >
-                        Corriger
-                      </button>
-                    ) : (
-                      <span className="text-slate-600 text-[11px]">manuel</span>
+                  <td className="px-3 py-2 align-top">
+                    <div className="font-mono text-rose-300">{i.rule}</div>
+                    {i.source === 'business' && (
+                      <div className="text-[9.5px] text-violet-300 truncate max-w-[170px]" title={i.ruleName}>{i.ruleName || 'Règle métier'}</div>
                     )}
+                  </td>
+                  <td className="px-3 py-2 font-mono text-cyan-300 cursor-pointer hover:underline align-top" onClick={() => i.handle !== '—' && onHighlightHandles([i.handle], `Entité ${i.handle} localisée`)}>{i.handle}</td>
+                  <td className="px-3 py-2 text-slate-200 align-top">{i.msg}</td>
+                  <td className={`px-3 py-2 font-semibold align-top ${sevColor(i.severity)}`}>{i.severity}</td>
+                  <td className="px-3 py-2 text-slate-400 align-top">{i.expected}</td>
+                  <td className="px-3 py-2 font-mono text-amber-200 tabular-nums align-top">{i.actual}</td>
+                  <td className="px-3 py-2 text-slate-400 align-top">{i.fix}</td>
+                  <td className="px-3 py-2 align-top">
+                    <div className="flex items-center gap-1 flex-wrap">
+                      {isFixed ? (
+                        <span className="text-emerald-300 text-[11px] font-bold">CORRIGÉ</span>
+                      ) : (
+                        <>
+                          {canFix(i) && !isLive && (
+                            <button
+                              type="button"
+                              className="text-[11px] font-bold px-2 py-1 rounded bg-emerald-500/20 text-emerald-200 hover:bg-emerald-500/35"
+                              onClick={() => void applyRepair(i)}
+                              title="Correction guidée avec preuve avant/après"
+                            >
+                              Corriger
+                            </button>
+                          )}
+                          {i.handle && i.handle !== '—' && (
+                            <button
+                              type="button"
+                              className="text-[11px] font-bold px-2 py-1 rounded bg-cyan-500/15 text-cyan-200 border border-cyan-500/30 hover:bg-cyan-500/25"
+                              onClick={() => startGuidedRepair(i)}
+                              title="Ouvrir la réparation guidée pas-à-pas avec preuve"
+                            >
+                              <span className="inline-flex items-center gap-1"><Wrench size={11} /> Guider</span>
+                            </button>
+                          )}
+                          {!canFix(i) && <span className="text-[10px] text-slate-500">manuel</span>}
+                          {isLive && canFix(i) && <span className="text-[10px] text-slate-500">auto</span>}
+                        </>
+                      )}
+                      {rowRecord?.timestamp && (
+                        <span className="text-[9.5px] text-slate-500 font-mono">{new Date(rowRecord.timestamp).toLocaleTimeString('fr-FR', { hour12: false })}</span>
+                      )}
+                    </div>
                   </td>
                 </tr>
               );
@@ -2815,6 +3313,83 @@ export function QaStudio({
         </table>
       </div>
       {!ran && visibleIssues.length > 0 && <p className="mt-3 text-xs text-slate-500">Aperçu : {visibleIssues.length} anomalie(s) selon le profil actif. Cliquez « Lancer les contrôles » pour exécuter {isLive ? 'l’audit AutoCAD complet' : 'le rapport complet'}.</p>}
+
+      {showNarrative && (
+        <div className="mt-3 rounded-lg border border-violet-500/30 bg-[#0d1526] p-3 space-y-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <FileText size={14} className="text-violet-300" />
+            <span className="text-xs font-bold text-slate-100">Rapport narratif automatique</span>
+            <span className={`text-[10px] px-2 py-0.5 rounded-full border font-bold ${narrativeReport.riskLevel === 'conforme' ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30' : narrativeReport.riskLevel === 'faible' || narrativeReport.riskLevel === 'modéré' ? 'bg-amber-500/10 text-amber-300 border-amber-500/30' : 'bg-rose-500/10 text-rose-300 border-rose-500/30'}`}>
+              Risque {narrativeReport.riskLabel}
+            </span>
+            <span className="text-[10px] text-slate-500 font-mono">{narrativeReport.score}/100 · {narrativeReport.counts.total} anomalie(s) restante(s) · {narrativeReport.fixedCount} réparation(s)</span>
+            <div className="ml-auto flex items-center gap-1.5">
+              <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={exportMarkdown}><Download size={11} /> MD</button>
+              <button className={btnGhost + ' !py-1 !px-2 text-[11px] text-emerald-300'} disabled={exportingXlsx} onClick={() => void exportXlsx()}>
+                {exportingXlsx ? <Loader2 size={11} className="animate-spin" /> : <FileSpreadsheet size={11} />} Excel enrichi
+              </button>
+            </div>
+          </div>
+          <p className="text-[11.5px] text-slate-300 leading-relaxed">{narrativeReport.executiveSummary}</p>
+          <div className="grid md:grid-cols-2 gap-2 text-[10.5px]">
+            <div className="rounded-md border border-slate-800 bg-[#08101e] p-2">
+              <div className="text-[9.5px] uppercase tracking-wide font-bold text-slate-500 mb-1">Constats clés</div>
+              <ul className="space-y-1 text-slate-300">
+                {narrativeReport.keyFindings.slice(0, 5).map((finding, idx) => <li key={idx} className="leading-snug">• {finding}</li>)}
+              </ul>
+            </div>
+            <div className="rounded-md border border-slate-800 bg-[#08101e] p-2">
+              <div className="text-[9.5px] uppercase tracking-wide font-bold text-slate-500 mb-1">Recommandations</div>
+              <ul className="space-y-1 text-slate-300">
+                {narrativeReport.recommendations.slice(0, 5).map((rec, idx) => (
+                  <li key={idx} className="leading-snug"><span className="font-mono font-bold text-violet-300">{rec.priority}</span> · {rec.title}</li>
+                ))}
+              </ul>
+            </div>
+          </div>
+          <div className="text-[10.5px] text-slate-400 border-t border-slate-800/80 pt-2"><span className="text-slate-500">Conclusion :</span> {narrativeReport.conclusion}</div>
+        </div>
+      )}
+
+      {repairRecords.length > 0 && (
+        <div className="mt-3 rounded-lg border border-slate-800 bg-[#0d1526] p-3">
+          <div className="flex flex-wrap items-center gap-2 mb-2">
+            <History size={14} className="text-emerald-300" />
+            <span className="text-xs font-bold text-slate-100">Journal de preuves — réparation guidée</span>
+            <span className="text-[10px] font-mono text-slate-400">
+              {repairSummary.fixed} corrigée(s) · {repairSummary.manual} manuelle(s) · {repairSummary.skipped} ignorée(s) · {repairSummary.failed} échec(s)
+            </span>
+            <button
+              type="button"
+              className={btnGhost + ' !py-1 !px-2 text-[10.5px] ml-auto text-rose-300'}
+              onClick={() => { setRepairRecords([]); log('Journal de preuves QA/QC effacé', 'info'); }}
+            >
+              <Trash2 size={11} /> Effacer le journal
+            </button>
+          </div>
+          <div className="overflow-x-auto max-h-56 overflow-y-auto rounded-md border border-slate-800">
+            <table className="w-full text-[10.5px]">
+              <thead className="bg-slate-800/70 text-slate-400 sticky top-0">
+                <tr>{['Heure', 'Règle', 'Handle', 'Statut', 'Action', 'Preuve avant', 'Preuve après', 'Note'].map(h => <th key={h} className="text-left px-2 py-1.5 font-semibold">{h}</th>)}</tr>
+              </thead>
+              <tbody>
+                {repairRecords.slice().reverse().map(record => (
+                  <tr key={record.id} className="border-t border-slate-800/60 align-top">
+                    <td className="px-2 py-1.5 font-mono text-slate-500 whitespace-nowrap">{new Date(record.timestamp).toLocaleTimeString('fr-FR', { hour12: false })}</td>
+                    <td className="px-2 py-1.5 font-mono text-violet-300">{record.rule}</td>
+                    <td className="px-2 py-1.5 font-mono text-cyan-300">{record.handle}</td>
+                    <td className={`px-2 py-1.5 font-bold font-mono ${repairStatusCls(record.status)}`}>{repairStatusLabel(record.status)}</td>
+                    <td className="px-2 py-1.5 text-slate-300">{record.action}</td>
+                    <td className="px-2 py-1.5 font-mono text-slate-400">{formatEntityProof(record.before)}</td>
+                    <td className="px-2 py-1.5 font-mono text-emerald-300/90">{formatEntityProof(record.after)}</td>
+                    <td className="px-2 py-1.5 text-slate-500 max-w-[220px]">{record.note || '—'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
     </StudioShell>
   );
 }
@@ -2825,6 +3400,7 @@ export function BatchStudio({
   nodes,
   edges,
   qaProfiles,
+  businessRules,
   batchConfig,
   setBatchConfig,
   settings,
@@ -2837,6 +3413,7 @@ export function BatchStudio({
   nodes: WNode[];
   edges: WEdge[];
   qaProfiles: QaProfile[];
+  businessRules: BusinessRule[];
   batchConfig: BatchJobConfig;
   setBatchConfig: React.Dispatch<React.SetStateAction<BatchJobConfig>>;
   settings: BridgeSettings;
@@ -2850,6 +3427,7 @@ export function BatchStudio({
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
   const [expandedFile, setExpandedFile] = useState<string | null>(null);
+  const [exportingXlsx, setExportingXlsx] = useState(false);
   const [selectedDemoNames, setSelectedDemoNames] = useState<Set<string>>(
     () => new Set(DEMO_BATCH_FILES.map(f => f.name)),
   );
@@ -2862,6 +3440,12 @@ export function BatchStudio({
     () => compileWorkflowToBatchSpec(nodes, edges, workflowName),
     [nodes, edges, workflowName],
   );
+  const activeBusinessRuleCount = businessRules.filter(rule => rule.enabled).length;
+  const batchNarrative = useMemo(() => buildBatchNarrative(results, {
+    folder: batchConfig.folder,
+    profileName: selectedQaProfile.name,
+    workflowName,
+  }), [results, batchConfig.folder, selectedQaProfile.name, workflowName]);
 
   const runLiveBatch = async () => {
     if (!batchConfig.folder.trim()) return;
@@ -2909,7 +3493,7 @@ export function BatchStudio({
     const out: BatchResultRow[] = [];
     for (const f of chosen) {
       await sleep(220);
-      out.push(evaluateDemoBatchFile(f, batchConfig, selectedQaProfile, compiledWorkflow, simulation));
+      out.push(evaluateDemoBatchFile(f, batchConfig, selectedQaProfile, compiledWorkflow, simulation, businessRules));
       setResults([...out]);
     }
     setBusy(false);
@@ -2938,15 +3522,23 @@ export function BatchStudio({
     log('Rapport batch exporté en CSV', 'success');
   };
 
+  const exportMarkdownReport = () => {
+    downloadStudioFile('rapport_batch_narratif.md', batchNarrative.markdown, 'text/markdown;charset=utf-8');
+    log('Rapport narratif batch Markdown téléchargé', 'success');
+  };
+
   const exportXlsxReport = async () => {
+    setExportingXlsx(true);
     const sheets = buildBatchExportSheets(results, {
       folder: batchConfig.folder,
       profileName: selectedQaProfile.name,
       workflowName,
+      businessRules,
     });
     const res = await downloadXlsxFromBackend(settings, sheets, 'rapport_batch_multi_dwg.xlsx');
+    setExportingXlsx(false);
     if (res.ok) {
-      log(`Classeur Excel multi-DWG généré via OpenPyXL (${res.rows || results.length} lignes)`, 'success');
+      log(`Classeur Excel enrichi multi-DWG généré via OpenPyXL (${sheets.length} feuilles · ${res.rows || results.length} lignes)`, 'success');
     } else {
       log(`Export XLSX batch : ${res.error || 'backend Flask indisponible'}`, 'error');
     }
@@ -3091,6 +3683,11 @@ export function BatchStudio({
               Nœuds ignorés hors SideDatabase : {compiledWorkflow.skippedNodeCodes.join(', ')}
             </div>
           )}
+          <div className="text-[10px] text-violet-300/80">
+            {activeBusinessRuleCount > 0
+              ? `${activeBusinessRuleCount} règle(s) métier locale(s) active(s) — évaluées en Démo, listées dans le rapport et l’Excel enrichi.`
+              : 'Aucune règle métier locale active (ajoutez-les dans QA/QC Studio).'}
+          </div>
         </div>
       </div>
 
@@ -3131,18 +3728,64 @@ export function BatchStudio({
             <span className="text-cyan-300 font-mono">{totalActions} action(s)</span>
           </div>
           {done && (
-            <div className="flex items-center gap-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={exportCsvReport}>
                 <Download size={12} /> CSV
               </button>
               <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={() => { downloadStudioFile('rapport_batch_multi_dwg.json', JSON.stringify({ folder: batchConfig.folder, profile: selectedQaProfile.name, rows: results }, null, 2)); log('Rapport JSON batch téléchargé', 'success'); }}>
                 <Download size={12} /> JSON
               </button>
-              <button className={btnGhost + ' !py-1 !px-2 text-[11px] text-emerald-300'} onClick={() => void exportXlsxReport()}>
-                <FileSpreadsheet size={12} /> Export Excel (.xlsx)
+              <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={exportMarkdownReport} title="Télécharger le rapport narratif batch Markdown">
+                <FileText size={12} /> Rapport MD
+              </button>
+              <button className={btnGhost + ' !py-1 !px-2 text-[11px] text-emerald-300'} disabled={exportingXlsx} onClick={() => void exportXlsxReport()} title="Classeur Excel enrichi : synthèse, anomalies, récit, plan d’action, règles métier">
+                {exportingXlsx ? <Loader2 size={12} className="animate-spin" /> : <FileSpreadsheet size={12} />} Excel enrichi
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Rapport narratif batch automatique */}
+      {results.length > 0 && (
+        <div className="rounded-lg border border-violet-500/30 bg-[#0d1526] p-3 mb-3 space-y-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <FileText size={14} className="text-violet-300" />
+            <span className="text-xs font-bold text-slate-100">Rapport narratif automatique du lot</span>
+            <span className={`text-[10px] px-2 py-0.5 rounded-full border font-bold ${batchNarrative.riskLevel === 'conforme' ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30' : batchNarrative.riskLevel === 'faible' || batchNarrative.riskLevel === 'modéré' ? 'bg-amber-500/10 text-amber-300 border-amber-500/30' : 'bg-rose-500/10 text-rose-300 border-rose-500/30'}`}>
+              Risque {batchNarrative.riskLabel}
+            </span>
+            <span className="text-[10px] text-slate-500 font-mono">
+              {batchNarrative.counts.files} fichier(s) · {batchNarrative.counts.fichiersConformes} conforme(s) · {batchNarrative.counts.anomalies} anomalie(s) · {batchNarrative.counts.corrigees} corrigée(s)
+            </span>
+            <div className="ml-auto flex items-center gap-1.5">
+              <button className={btnGhost + ' !py-1 !px-2 text-[11px]'} onClick={exportMarkdownReport}><Download size={11} /> MD</button>
+              <button className={btnGhost + ' !py-1 !px-2 text-[11px] text-emerald-300'} disabled={exportingXlsx} onClick={() => void exportXlsxReport()}>
+                {exportingXlsx ? <Loader2 size={11} className="animate-spin" /> : <FileSpreadsheet size={11} />} Excel enrichi
+              </button>
+            </div>
+          </div>
+          <p className="text-[11.5px] text-slate-300 leading-relaxed">{batchNarrative.narrative}</p>
+          <div className="grid md:grid-cols-2 gap-2 text-[10.5px]">
+            <div className="rounded-md border border-slate-800 bg-[#08101e] p-2">
+              <div className="text-[9.5px] uppercase tracking-wide font-bold text-slate-500 mb-1">Constats clés</div>
+              <ul className="space-y-1 text-slate-300">
+                {batchNarrative.findings.slice(0, 6).map((finding, idx) => <li key={idx} className="leading-snug">• {finding}</li>)}
+              </ul>
+            </div>
+            <div className="rounded-md border border-slate-800 bg-[#08101e] p-2">
+              <div className="text-[9.5px] uppercase tracking-wide font-bold text-slate-500 mb-1">Plan d’action priorisé</div>
+              <ul className="space-y-1 text-slate-300">
+                {batchNarrative.recommendations.slice(0, 5).map((rec, idx) => (
+                  <li key={idx} className="leading-snug">
+                    <span className="font-mono font-bold text-violet-300">{rec.priority}</span> · <span className="text-slate-100">{rec.title}</span>
+                    <span className="text-slate-500"> — {rec.detail}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+          <div className="text-[10.5px] text-slate-400 border-t border-slate-800/80 pt-2"><span className="text-slate-500">Conclusion :</span> {batchNarrative.conclusion}</div>
         </div>
       )}
 
@@ -3205,10 +3848,23 @@ export function BatchStudio({
                         {r.Issues && r.Issues.length > 0 ? (
                           <div className="grid sm:grid-cols-2 gap-1.5">
                             {r.Issues.slice(0, 12).map((iss, j) => (
-                              <div key={j} className="px-2 py-1 rounded border border-slate-800 bg-[#0d1526] font-mono text-[10.5px] flex items-center gap-2">
-                                <span className="text-rose-300 font-bold">{iss.rule}</span>
-                                <span className="text-cyan-300">{iss.handle}</span>
-                                <span className="text-slate-300 truncate flex-1">{iss.msg}</span>
+                              <div key={j} className="px-2 py-1 rounded border border-slate-800 bg-[#0d1526] font-mono text-[10.5px] space-y-0.5">
+                                <div className="flex items-center gap-2">
+                                  <span className="text-rose-300 font-bold">{iss.rule}</span>
+                                  {iss.source === 'business' && (
+                                    <span className="text-violet-300 text-[9.5px] truncate max-w-[120px]" title={iss.ruleName}>{iss.ruleName || 'Règle métier'}</span>
+                                  )}
+                                  <span className="text-cyan-300">{iss.handle}</span>
+                                  <span className="text-slate-300 truncate flex-1">{iss.msg}</span>
+                                  <span className="text-[9.5px] text-slate-500">{iss.severity}</span>
+                                </div>
+                                {(iss.expected || iss.actual || iss.fix) && (
+                                  <div className="flex flex-wrap gap-2 text-[9.5px] text-slate-500">
+                                    {iss.expected && <span>Attendu : <span className="text-slate-400">{iss.expected}</span></span>}
+                                    {iss.actual && <span>Réel : <span className="text-amber-300/80">{iss.actual}</span></span>}
+                                    {iss.fix && <span>Correction : <span className="text-slate-400">{iss.fix}</span></span>}
+                                  </div>
+                                )}
                               </div>
                             ))}
                             {r.Issues.length > 12 && <div className="text-slate-500">+{r.Issues.length - 12} autre(s) anomalie(s)…</div>}

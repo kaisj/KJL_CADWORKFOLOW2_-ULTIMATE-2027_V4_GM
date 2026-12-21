@@ -3,6 +3,9 @@
  * Partagé entre QA/QC Studio, Batch Multi-DWG Studio, le moteur de workflow et les exports JSON projet.
  */
 import type { CadEnt } from '../catalog';
+import { evaluateBusinessRules, type BusinessRule } from './businessRules';
+
+export type QaSeverity = 'Critique' | 'Majeure' | 'Mineure' | 'Info';
 
 export interface QaRuleSet {
   checkDefpoints: boolean;
@@ -35,10 +38,14 @@ export interface QaIssue {
   rule: string;
   handle: string;
   msg: string;
-  severity: 'Critique' | 'Majeure' | 'Mineure' | 'Info';
+  severity: QaSeverity;
   expected: string;
   actual: string;
   fix: string;
+  ruleId?: string;
+  ruleName?: string;
+  source?: 'profile' | 'business';
+  repairLayer?: string;
 }
 
 export interface QaAuditSummary {
@@ -238,10 +245,25 @@ export function isQaRuleAutoFixable(rule: string): boolean {
   return rule === 'QA-01' || rule === 'QA-02';
 }
 
+export function qaPenalty(issues: Array<{ severity: string }>): number {
+  let penalty = 0;
+  for (const issue of issues) {
+    if (issue.severity === 'Critique') penalty += 15;
+    else if (issue.severity === 'Majeure') penalty += 9;
+    else if (issue.severity === 'Mineure') penalty += 4;
+  }
+  return penalty;
+}
+
+export function qaScoreFromIssues(issues: Array<{ severity: string }>): number {
+  return Math.max(0, 100 - qaPenalty(issues));
+}
+
 export function evaluateLocalQaWithProfile(
   entities: CadEnt[],
   profile: QaProfile,
   fixedKeys: ReadonlySet<string> = new Set(),
+  businessRules: BusinessRule[] = [],
 ): QaAuditSummary {
   const issues: QaIssue[] = [];
   const seen = new Set<string>();
@@ -356,11 +378,15 @@ export function evaluateLocalQaWithProfile(
     }
   }
 
+  if (businessRules.length) {
+    issues.push(...evaluateBusinessRules(entities, businessRules, { tolerance: tol, fallbackLayer: fallback }));
+  }
+
   const remaining = issues.filter(i => !fixedKeys.has(i.handle + i.rule));
   const critique = remaining.filter(i => i.severity === 'Critique').length;
   const majeure = remaining.filter(i => i.severity === 'Majeure').length;
   const mineure = remaining.filter(i => i.severity === 'Mineure').length;
-  const penalty = critique * 15 + majeure * 9 + mineure * 4;
+  const penalty = qaPenalty(remaining);
 
   return {
     profileId: profile.id,

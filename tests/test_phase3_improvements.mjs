@@ -1,7 +1,7 @@
 /**
  * Suite de tests automatisés Phase 3 :
  * - Moteur QA/QC configurable (profils standards/personnalisés, seuils, auto-fix, rapport Markdown, persistance sécurisée)
- * - Compilateur Batch Multi-DWG (Workflow -> SideDatabase C#, démo déterministe, export XLSX 3 feuilles)
+ * - Compilateur Batch Multi-DWG (Workflow -> SideDatabase C#, démo déterministe, export XLSX 6 feuilles enrichies)
  * - Points d'arrêt sur nœuds, file d'exécution DAG et inspecteur détaillé I/O (SelectionSet, DataTable, JSON)
  * - Bundle JSON complet (.kjlproject.json) & rétrocompatibilité (.kjlflow.json), exclusion stricte du jeton authToken, instantanés locaux
  * - Vérification statique .NET 4.5 du plugin C# modifié (CadBridgeService.cs ProcessBatchDwgs)
@@ -183,7 +183,7 @@ try {
     assert.equal(payload.autoFix, true);
     assert.ok(Array.isArray(payload.steps) && payload.steps.length >= 4);
 
-    // Simulation déterministe multi-DWG + export 3 feuilles Excel
+    // Simulation déterministe multi-DWG + export 6 feuilles Excel enrichies
     const demoRows = batch.DEMO_BATCH_FILES.map(f =>
       batch.evaluateDemoBatchFile(f, job, qa.BUILTIN_QA_PROFILES[0], compiled, false),
     );
@@ -195,10 +195,13 @@ try {
       profileName: qa.BUILTIN_QA_PROFILES[0].name,
       workflowName: compiled.workflowName,
     });
-    assert.equal(sheets.length, 3);
+    assert.equal(sheets.length, 6);
     assert.equal(sheets[0].name, 'Synthèse Batch');
     assert.equal(sheets[1].name, 'Détail par DWG');
     assert.equal(sheets[2].name, 'Anomalies QA Multi-DWG');
+    assert.equal(sheets[3].name, 'Rapport narratif batch');
+    assert.equal(sheets[4].name, "Plan d'action batch");
+    assert.equal(sheets[5].name, 'Règles métier');
   });
 
   await test('Workflow Debugger : breakpoints, file DAG & inspecteur I/O (SelectionSet / DataTable / scalar)', () => {

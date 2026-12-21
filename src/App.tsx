@@ -63,6 +63,7 @@ import {
   type QaProfile, BUILTIN_QA_PROFILES, cloneQaProfile, evaluateLocalQaWithProfile,
   loadActiveQaProfileId, loadAllQaProfiles, saveActiveQaProfileId, saveCustomQaProfiles,
 } from './utils/qaEngine';
+import { type BusinessRule, loadBusinessRules, saveBusinessRules } from './utils/businessRules';
 import { type BatchJobConfig, DEFAULT_BATCH_JOB_CONFIG } from './utils/batchWorkflow';
 import {
   type DebugState, buildDebugQueue, clearAllBreakpoints, countBreakpoints, toggleNodeBreakpoint,
@@ -610,6 +611,8 @@ export default function App() {
   ]);
   const [qaProfiles, setQaProfiles] = useState<QaProfile[]>(() => loadAllQaProfiles());
   const [activeQaProfileId, setActiveQaProfileId] = useState<string>(() => loadActiveQaProfileId());
+  const [businessRules, setBusinessRules] = useState<BusinessRule[]>(() => loadBusinessRules());
+  useEffect(() => { saveBusinessRules(businessRules); }, [businessRules]);
   const [batchConfig, setBatchConfig] = useState<BatchJobConfig>(() => {
     try {
       const raw = localStorage.getItem('kjl-batch-config-v1');
@@ -2121,6 +2124,7 @@ export default function App() {
     nodes,
     edges,
     qaProfiles,
+    businessRules,
     activeQaProfileId,
     batchRenamePresets: loadRenamePresets(),
     nlpRules: loadMemory().rules,
@@ -2170,6 +2174,9 @@ export default function App() {
         setActiveQaProfileId(res.activeQaProfileId);
         saveActiveQaProfileId(res.activeQaProfileId);
       }
+      if (res.businessRules) {
+        setBusinessRules(res.businessRules);
+      }
       if (res.batchRenamePresets) {
         const existingCustom = loadRenamePresets().filter(p => !p.builtin);
         const byId = new Map(existingCustom.map(p => [p.id, p]));
@@ -2186,7 +2193,7 @@ export default function App() {
       }
       if (res.batchConfig) setBatchConfig(res.batchConfig);
       if (res.bridgePreferences) setBridgeSettings(s => ({ ...s, ...res.bridgePreferences }));
-      log(`Projet complet restauré : « ${res.workflowName} » (${res.nodes.length} nœuds, ${res.qaProfiles?.length ?? 0} profils QA, ${res.nlpRules?.length ?? 0} règles NLP)`, 'success');
+      log(`Projet complet restauré : « ${res.workflowName} » (${res.nodes.length} nœuds, ${res.qaProfiles?.length ?? 0} profils QA, ${res.businessRules?.length ?? 0} règles métier, ${res.nlpRules?.length ?? 0} règles NLP)`, 'success');
     } else {
       log(`Workflow importé : ${res.workflowName} (${res.nodes.length} nœuds)`, 'success');
     }
@@ -2225,7 +2232,7 @@ export default function App() {
   const pipelineNode = pipelineNodeId ? (nodes.find(n => n.id === pipelineNodeId) || null) : null;
   const isLiveMode = bridgeSettings.runMode === 'live';
   const successCount = nodes.filter(n => n.state === 'success' || n.state === 'warning').length;
-  const qaTotal = evaluateLocalQaWithProfile(entities, activeQaProfile).totalIssues;
+  const qaTotal = evaluateLocalQaWithProfile(entities, activeQaProfile, new Set(), businessRules).totalIssues;
   const breakpointCount = countBreakpoints(nodes);
   const debugQueue = buildDebugQueue(
     debugQueueIds.length ? debugQueueIds : (topoSort(nodes, edges) || nodes.map(n => n.id)),
@@ -3364,6 +3371,9 @@ export default function App() {
                 layers={layers}
                 qaProfiles={qaProfiles}
                 activeQaProfileId={activeQaProfile.id}
+                businessRules={businessRules}
+                onChangeBusinessRules={setBusinessRules}
+                documentName={activeDoc.name}
                 onSelectQaProfile={handleSelectQaProfile}
                 onSaveCustomQaProfile={handleSaveCustomQaProfile}
                 onDeleteCustomQaProfile={handleDeleteCustomQaProfile}
@@ -3382,6 +3392,7 @@ export default function App() {
                 nodes={nodes}
                 edges={edges}
                 qaProfiles={qaProfiles}
+                businessRules={businessRules}
                 batchConfig={batchConfig}
                 setBatchConfig={setBatchConfig}
                 settings={bridgeSettings}

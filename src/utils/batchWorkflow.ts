@@ -6,6 +6,7 @@ import { INITIAL_ENTITIES, type CadEnt, nodeDef } from '../catalog';
 import { compileBricksToPipelinePayload } from '../bricks';
 import { topoSort, type WEdge, type WNode } from '../engine';
 import type { XlsxSheetPayload } from '../bridge/bridgeClient';
+import { describeBusinessRule, describeBusinessRuleParams, type BusinessRule } from './businessRules';
 import {
   BUILTIN_QA_PROFILES,
   type QaIssue,
@@ -13,6 +14,7 @@ import {
   buildQaBridgePayload,
   evaluateLocalQaWithProfile,
 } from './qaEngine';
+import { buildBatchNarrative, buildBatchNarrativeSheets } from './qaNarrative';
 
 export type BatchOperationMode = 'workflow_and_qa' | 'qa_only' | 'workflow_only';
 
@@ -58,6 +60,11 @@ export interface BatchDwgIssueDto {
   handle: string;
   severity: string;
   msg: string;
+  expected?: string;
+  actual?: string;
+  fix?: string;
+  source?: string;
+  ruleName?: string;
 }
 
 export interface BatchResultRow {
@@ -306,6 +313,7 @@ export function evaluateDemoBatchFile(
   qaProfile: QaProfile,
   compiledWorkflow: CompiledBatchWorkflow,
   simulation: boolean,
+  businessRules: BusinessRule[] = [],
 ): BatchResultRow {
   const t0 = typeof performance !== 'undefined' ? performance.now() : 0;
   let working = file.entities.map(e => ({ ...e }));
@@ -339,7 +347,7 @@ export function evaluateDemoBatchFile(
   let score = 100;
   let fixedCount = 0;
   if (job.mode === 'workflow_and_qa' || job.mode === 'qa_only') {
-    const auditBefore = evaluateLocalQaWithProfile(file.entities, qaProfile);
+    const auditBefore = evaluateLocalQaWithProfile(file.entities, qaProfile, new Set(), businessRules);
     if (job.autoFix && !simulation) {
       const fixedHandles = new Set(
         auditBefore.issues
@@ -347,7 +355,7 @@ export function evaluateDemoBatchFile(
           .map(i => i.handle + i.rule),
       );
       fixedCount = fixedHandles.size;
-      const postAudit = evaluateLocalQaWithProfile(file.entities, qaProfile, fixedHandles);
+      const postAudit = evaluateLocalQaWithProfile(file.entities, qaProfile, fixedHandles, businessRules);
       issues = postAudit.issues.filter(i => !fixedHandles.has(i.handle + i.rule));
       score = postAudit.score;
     } else {
@@ -379,13 +387,23 @@ export function evaluateDemoBatchFile(
       : '—',
     DuréeMs: elapsed,
     RésuméWorkflow: stepMsg,
-    Issues: issues.map(i => ({ rule: i.rule, handle: i.handle, severity: i.severity, msg: i.msg })),
+    Issues: issues.map(i => ({
+      rule: i.rule,
+      handle: i.handle,
+      severity: i.severity,
+      msg: i.msg,
+      expected: i.expected,
+      actual: i.actual,
+      fix: i.fix,
+      ...(i.source ? { source: i.source } : {}),
+      ...(i.ruleName ? { ruleName: i.ruleName } : {}),
+    })),
   };
 }
 
 export function buildBatchExportSheets(
   rows: BatchResultRow[],
-  meta: { folder: string; profileName: string; workflowName: string },
+  meta: { folder: string; profileName: string; workflowName: string; businessRules?: BusinessRule[] },
 ): XlsxSheetPayload[] {
   const avgScore = rows.length
     ? Math.round(rows.reduce((s, r) => s + Number(r.Score ?? 100), 0) / rows.length)
@@ -393,6 +411,7 @@ export function buildBatchExportSheets(
   const totalIssues = rows.reduce((s, r) => s + Number(r.Anomalies ?? 0), 0);
   const totalFixed = rows.reduce((s, r) => s + Number(r.Corrigées ?? 0), 0);
   const totalModified = rows.reduce((s, r) => s + Number(r.Modifiées ?? 0), 0);
+  const narrative = buildBatchNarrative(rows, meta);
 
   const summarySheet: XlsxSheetPayload = {
     name: 'Synthèse Batch',
@@ -400,11 +419,17 @@ export function buildBatchExportSheets(
       { Paramètre: 'Dossier analysé', Valeur: meta.folder },
       { Paramètre: 'Workflow compilé', Valeur: meta.workflowName },
       { Paramètre: 'Profil QA/QC', Valeur: meta.profileName },
+      { Paramètre: 'Date du rapport', Valeur: narrative.generatedAt },
       { Paramètre: 'Fichiers DWG traités', Valeur: rows.length },
+      { Paramètre: 'Fichiers conformes', Valeur: narrative.counts.fichiersConformes },
+      { Paramètre: 'Fichiers avec anomalies', Valeur: narrative.counts.fichiersAvecAnomalies },
       { Paramètre: 'Score moyen conformité', Valeur: `${avgScore}/100` },
+      { Paramètre: 'Niveau de risque', Valeur: narrative.riskLabel },
       { Paramètre: 'Total anomalies détectées', Valeur: totalIssues },
       { Paramètre: 'Anomalies auto-corrigées', Valeur: totalFixed },
       { Paramètre: 'Entités modifiées (workflow)', Valeur: totalModified },
+      { Paramètre: 'Résumé narratif', Valeur: narrative.narrative },
+      { Paramètre: 'Conclusion', Valeur: narrative.conclusion },
     ],
   };
 
@@ -430,9 +455,14 @@ export function buildBatchExportSheets(
       issueRows.push({
         Fichier: r.Fichier,
         Règle: iss.rule,
+        'Nom règle': iss.ruleName || (iss.source === 'business' ? 'Règle métier' : 'Profil QA'),
+        Source: iss.source === 'business' ? 'Règle métier' : 'Profil QA',
         Handle: iss.handle,
         Sévérité: iss.severity,
         Description: iss.msg,
+        Attendu: iss.expected || '—',
+        'Réel': iss.actual || '—',
+        Correction: iss.fix || '—',
       });
     }
   }
@@ -441,5 +471,20 @@ export function buildBatchExportSheets(
     rows: issueRows.length ? issueRows : [{ Fichier: '—', Règle: '—', Handle: '—', Sévérité: 'Info', Description: 'Aucune anomalie détectée sur le lot.' }],
   };
 
-  return [summarySheet, filesSheet, issuesSheet];
+  const rules = meta.businessRules ?? [];
+  const rulesSheet: XlsxSheetPayload = {
+    name: 'Règles métier',
+    rows: rules.length
+      ? rules.map(rule => ({
+        Code: rule.code,
+        Règle: rule.sentence,
+        Interprétation: describeBusinessRule(rule),
+        Sévérité: rule.severity,
+        Active: rule.enabled ? 'Oui' : 'Non',
+        Paramètres: describeBusinessRuleParams(rule),
+      }))
+      : [{ Code: '—', Règle: 'Aucune règle métier définie', Interprétation: '—', Sévérité: '—', Active: 'Non', Paramètres: '—' }],
+  };
+
+  return [summarySheet, filesSheet, issuesSheet, ...buildBatchNarrativeSheets(rows, meta, narrative), rulesSheet];
 }

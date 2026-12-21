@@ -37,8 +37,24 @@ def _cell_value(value):
 
 def build_xlsx(sheets: list[dict], filename: str) -> tuple[bytes, str, int]:
     from openpyxl import Workbook
-    from openpyxl.styles import Font
+    from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
+
+    header_fill = PatternFill("solid", fgColor="1F4E78")
+    header_align = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    body_align = Alignment(vertical="top", wrap_text=False)
+    status_styles = {
+        "Critique": ("C00000", True),
+        "Majeure": ("C65911", True),
+        "Mineure": ("BF8F00", False),
+        "Info": ("2F5597", False),
+        "Corrigée": ("2E7D32", True),
+        "CORRIGÉ": ("2E7D32", True),
+        "Conforme": ("2E7D32", True),
+        "Ignorée": ("7F6000", False),
+        "Manuelle": ("7F6000", False),
+        "Échec": ("C00000", True),
+    }
 
     safe_name = _safe_filename(filename)
     if not isinstance(sheets, list) or not 1 <= len(sheets) <= MAX_SHEETS:
@@ -80,17 +96,31 @@ def build_xlsx(sheets: list[dict], filename: str) -> tuple[bytes, str, int]:
         total_cells += len(rows) * len(columns)
         if total_cells > MAX_TOTAL_CELLS:
             raise ValueError(f"Trop de cellules dans le classeur ({total_cells} > {MAX_TOTAL_CELLS}).")
+        widths = [max(12, min(48, len(label) + 4)) for label in columns]
         for col_index, label in enumerate(columns, 1):
-            cell = ws.cell(row=1, column=col_index, value=_cell_value(label))
-            cell.font = Font(bold=True)
+            header_value = _cell_value(label)
+            cell = ws.cell(row=1, column=col_index, value=header_value)
+            cell.font = Font(bold=True, color="FFFFFF")
+            cell.fill = header_fill
+            cell.alignment = header_align
+        if columns:
+            ws.row_dimensions[1].height = 24
         for row_index, row in enumerate(rows, 2):
             for col_index, label in enumerate(columns, 1):
-                ws.cell(row=row_index, column=col_index, value=_cell_value(row.get(label)))
+                value = _cell_value(row.get(label))
+                cell = ws.cell(row=row_index, column=col_index, value=value)
+                cell.alignment = body_align
+                if isinstance(value, str):
+                    style = status_styles.get(value.strip())
+                    if style:
+                        cell.font = Font(color=style[0], bold=style[1])
+                    sample = value.splitlines()[0] if value else ""
+                    widths[col_index - 1] = min(48, max(widths[col_index - 1], min(60, len(sample)) + 2))
         if columns:
             ws.freeze_panes = "A2"
             ws.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{max(1, len(rows) + 1)}"
-            for col_index, label in enumerate(columns, 1):
-                ws.column_dimensions[get_column_letter(col_index)].width = min(40, max(10, len(label) + 4))
+            for col_index, width in enumerate(widths, 1):
+                ws.column_dimensions[get_column_letter(col_index)].width = width
 
     output = io.BytesIO()
     workbook.save(output)

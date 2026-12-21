@@ -180,6 +180,34 @@ class TestRealXlsxExport(unittest.TestCase):
         self.assertTrue(cell.font.bold)
         workbook.close()
 
+    def test_mise_en_forme_enrichie_rapport_qa(self):
+        content, _, total = build_xlsx([
+            {"name": "Anomalies", "rows": [
+                {"Règle": "BR-01", "Sévérité": "Critique", "Statut": "Corrigée", "Description": "Texte trop petit"},
+                {"Règle": "QA-01", "Sévérité": "Majeure", "Statut": "Manuelle", "Description": "Entité sur DEFPOINTS"},
+            ]},
+        ], "qa_enrichi.xlsx")
+        self.assertEqual(total, 2)
+        workbook = load_workbook(io.BytesIO(content), data_only=False)
+        sheet = workbook["Anomalies"]
+        header = sheet["A1"]
+        self.assertTrue(header.font.bold)
+        self.assertTrue(str(header.font.color.rgb).endswith("FFFFFF"))
+        self.assertEqual(header.alignment.horizontal, "center")
+        self.assertEqual(sheet.row_dimensions[1].height, 24)
+        self.assertEqual(sheet.freeze_panes, "A2")
+        self.assertEqual(sheet.auto_filter.ref, "A1:D3")
+        critical = sheet["B2"]
+        self.assertTrue(critical.font.bold)
+        self.assertTrue(str(critical.font.color.rgb).endswith("C00000"))
+        fixed = sheet["C2"]
+        self.assertTrue(str(fixed.font.color.rgb).endswith("2E7D32"))
+        manual = sheet["C3"]
+        self.assertTrue(str(manual.font.color.rgb).endswith("7F6000"))
+        self.assertFalse(manual.font.bold)
+        self.assertGreaterEqual(sheet.column_dimensions["D"].width, 18)
+        workbook.close()
+
     def test_lecture_cellule_openpyxl_et_confinement(self):
         rows = [{"Handle": "A1", "Layer": "STRUCTURE", "Length": 10}]
         res = read_xlsx_cell("B2", rows=rows)
