@@ -44,7 +44,7 @@ npm run deploy:plugin -- --targets 2026 --verify-only
 npm run deploy:plugin -- --targets 2025,2026 --strategy PerYear
 
 # Tests et vérifications réels (utilisables hors Windows)
-npm run deploy:plugin:tests       # 20 tests TCP/HTTP C# (dotnet requis)
+npm run deploy:plugin:tests       # 22 tests TCP/HTTP C# (dotnet requis)
 npm run plugin:verify-live        # 12 sondes HTTP réelles contre AutoCAD (:5280)
 npm run plugin:inventory          # inventaire AutoCAD + conflits plugins
 ```
@@ -218,6 +218,7 @@ Fichier : `KJLAutomationStudioBridge.bundle\Contents\bridge.config.json`
   "requireToken": true,
   "authToken": "<jeton-local-unique>",
   "allowedOrigins": ["http://localhost:5173", "http://127.0.0.1:5173"],
+  "allowedPathRoots": [],
   "requestTimeoutMs": 15000
 }
 ```
@@ -229,6 +230,7 @@ Fichier : `KJLAutomationStudioBridge.bundle\Contents\bridge.config.json`
 | `autoStart` | Démarrage automatique du serveur au lancement d'AutoCAD |
 | `requireToken` / `authToken` | Toujours actif ; un jeton vide ou trop court empêche le démarrage du bridge |
 | `allowedOrigins` | Origines exactes autorisées pour CORS ; les domaines comme `localhost.evil.com` sont refusés |
+| `allowedPathRoots` | Optionnel. Liste de racines autorisées pour les chemins DWG/DXF/PDF/dossiers batch. Vide = disques locaux autorisés hors dossiers système/sensibles, chemins UNC refusés. |
 | `requestTimeoutMs` | Délai maximum d'attente d'AutoCAD (évite les blocages) |
 
 Après modification, tapez `KJLASTUDIO_RESTART` dans AutoCAD.
@@ -245,6 +247,8 @@ Après modification, tapez `KJLASTUDIO_RESTART` dans AutoCAD.
 | `KJLASTUDIO_RESTART` | Redémarre (applique la configuration) |
 | `KJLASTUDIO_SELFTEST` | Test natif : verrou document, transaction, Handle, JSON |
 
+`POST /api/v1/command/execute` applique une **allowlist** de commandes AutoCAD natives non destructives (`REGEN`, `ZOOM`, `AUDIT`, `-PURGE`, `OVERKILL`, `-LAYER`, `QSAVE`, etc.) et les commandes du préfixe `CommandPrefix` (par défaut `KJLASTUDIO_*`). Les commandes fichier/système/script (`-WBLOCK`, `-SAVEAS`, `-PLOT`, `ERASE`, `SCRIPT`, `NETLOAD`, `SHELL`…), les LISP/scripts et les séparateurs de commandes sont refusés. Les chemins sont canonicalisés (noms longs 8.3, jonctions/liens) puis validés : dossiers système/sensibles, UNC (sauf `allowedPathRoots`), ADS, noms de périphériques et traversées `..` sont interdits.
+
 ---
 
 ## État de validation
@@ -256,7 +260,7 @@ Après modification, tapez `KJLASTUDIO_RESTART` dans AutoCAD.
 | `dotnet build` 2015, 2023, 2025, 2026 et 2027 | **Validé** avec les SDK locaux : 0 erreur et aucun attribut en double ; les autres cibles restent à compiler sur Windows |
 | Chargement dans AutoCAD 2015–2027 | **Non exécuté** |
 | Inventaire AutoCAD (registre, dossiers, SDK, processus, bundle) | Logique testée hors Windows (9 tests) ; **lecture réelle à confirmer** sur le PC cible |
-| Endpoints HTTP du bridge | Suite d'intégration C# **20/20** sous .NET 8 et .NET 10 ; reste à tester contre le plugin chargé dans AutoCAD |
+| Endpoints HTTP du bridge | Suite d'intégration C# **22/22** sous .NET 8 et .NET 10 ; reste à tester contre le plugin chargé dans AutoCAD |
 
 Avant mise en production, exécutez sur un poste Windows de référence :
 

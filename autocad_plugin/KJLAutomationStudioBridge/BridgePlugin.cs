@@ -102,7 +102,7 @@ namespace KJL.AutomationStudio.Bridge
                 Dispatcher = new MainThreadDispatcher(System.Threading.SynchronizationContext.Current);
                 Dispatcher.Attach();
 
-                CadService = new CadBridgeService(Dispatcher);
+                CadService = new CadBridgeService(Dispatcher, Config);
                 Server = new LoopbackHttpServer(Config, Dispatcher, CadService);
 
                 if (Config.AutoStart)
@@ -244,6 +244,7 @@ namespace KJL.AutomationStudio.Bridge
                 BridgeRuntimeInfo.AuthHeader = Config.AuthHeader;
                 if (Dispatcher != null && CadService != null)
                 {
+                    CadService = new CadBridgeService(Dispatcher, Config);
                     Server = new LoopbackHttpServer(Config, Dispatcher, CadService);
                 }
                 return StartServerSafe();

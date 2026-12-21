@@ -383,6 +383,75 @@ namespace KJL.AutomationStudio.Bridge.Tests
                 }
             });
 
+            run("Command_Policy_Allowlist_Blocks_Destructive_And_Unsafe", () =>
+            {
+                string err;
+                string[] allowed = { "_.REGEN", "REGEN", "ZOOM E", "-PURGE", "AUDIT", "OVERKILL", "_.KJLASTUDIO_STATUS", "KJLASTUDIO_SELFTEST" };
+                foreach (string c in allowed)
+                    Assert(BridgeCommandPolicy.TryValidate(c, "KJLASTUDIO_", out err), "Doit autoriser '" + c + "' -> " + err);
+                string[] blocked = {
+                    "_.-WBLOCK", "_.-SAVEAS", "_.ERASE _ALL", "_.-PLOT", "SHELL", "_.NETLOAD evil.dll",
+                    "_.SCRIPT foo.scr", "_.LISPSYS", "ERASE", "MOVE", "FOO", "KJLASTUDIO_",
+                    "_.ZOOM(1)", "REGEN;ERASE", "REGEN\nERASE", new string('A', 300)
+                };
+                foreach (string c in blocked)
+                    Assert(!BridgeCommandPolicy.TryValidate(c, "KJLASTUDIO_", out err), "Doit bloquer '" + c + "'");
+                Assert(!BridgeCommandPolicy.TryValidate("KJLASTUDIO_STATUS", "", out err), "Prefixe vide ne doit rien autoriser");
+                Assert(!BridgeCommandPolicy.TryValidate("KJLASTUDIO_STATUS", "K", out err), "Prefixe trop court ne doit rien autoriser");
+                Assert(BridgeCommandPolicy.TryValidate("KJLBRIDGE_STATUS", "KJLBRIDGE_", out err), "Prefixe personnalise attendu");
+            });
+
+            run("Path_Policy_Blocks_System_ShortNames_ADS_UNC_And_Junctions", () =>
+            {
+                if (Path.DirectorySeparatorChar != '\\') return;
+                string ok = BridgePathPolicy.ValidateSafePath("C:\\Projets\\QA\\PLAN_R+2.dwg", ".dwg", false, null);
+                Assert(ok.EndsWith("PLAN_R+2.dwg", StringComparison.OrdinalIgnoreCase), "Chemin valide refuse: " + ok);
+
+                string[] blocked = {
+                    "C:\\Windows\\System32\\evil.dwg",
+                    "c:\\WINDOWS\\System32\\evil.dwg",
+                    "C:\\Windows.\\System32\\evil.dwg",
+                    "C:\\Projets \\PLAN.dwg",
+                    "C:\\Program Files\\Autodesk\\PLAN.dwg",
+                    "C:\\ProgramData\\KJL\\PLAN.dwg",
+                    "C:\\Users\\Public\\AppData\\Local\\KJL\\PLAN.dwg",
+                    "C:\\Projets\\NUL.pdf",
+                    "C:\\Projets\\out.pdf:stream",
+                    "C:\\Projets\\.ssh\\id.dwg",
+                    "C:\\Projets\\..\\Windows\\PLAN.dwg",
+                    "\\\\localhost\\C$\\Windows\\evil.dwg",
+                    "\\\\?\\C:\\Windows\\evil.dwg",
+                    "\\\\.\\PhysicalDrive0",
+                    "C:\\"
+                };
+                foreach (string p in blocked)
+                    AssertThrowsArg(() => BridgePathPolicy.ValidateSafePath(p, ".dwg", false, null), "interdit");
+                AssertThrowsArg(() => BridgePathPolicy.ValidateSafePath("C:\\Projets\\PLAN.txt", ".pdf", false, null), "Extension attendue");
+                AssertThrowsArg(() => BridgePathPolicy.ValidateSafePath("C:\\Projets\\PLAN.dwg", ".dwg", false, new[] { "C:\\Autre" }), "allowedPathRoots");
+                string confined = BridgePathPolicy.ValidateSafePath("c:\\projets\\Sub\\PLAN.dwg", ".dwg", false, new[] { "C:\\Projets" });
+                Assert(confined.EndsWith("PLAN.dwg", StringComparison.OrdinalIgnoreCase), "Racine autorisee refusee");
+
+                string docs = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments);
+                if (string.IsNullOrEmpty(docs) || !Directory.Exists(docs)) return;
+                string baseDir = Path.Combine(docs, "KJLPolicyTest_" + Guid.NewGuid().ToString("N"));
+                string link = Path.Combine(baseDir, "lien_systeme");
+                try
+                {
+                    Directory.CreateDirectory(baseDir);
+                    string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+                    string system32 = Path.Combine(winDir, "System32");
+                    if (TryCreateJunction(link, system32))
+                    {
+                        AssertThrowsArg(() => BridgePathPolicy.ValidateSafePath(Path.Combine(link, "evil.dwg"), ".dwg", false, null), "interdit");
+                    }
+                }
+                finally
+                {
+                    try { if (Directory.Exists(link)) Directory.Delete(link, false); } catch { }
+                    try { if (Directory.Exists(baseDir)) Directory.Delete(baseDir, true); } catch { }
+                }
+            });
+
             var summary = new Dictionary<string, object>
             {
                 { "ok", failed == 0 }, { "passed", passed }, { "failed", failed },
@@ -441,6 +510,39 @@ namespace KJL.AutomationStudio.Bridge.Tests
         private static void Assert(bool cond, string msg)
         {
             if (!cond) throw new InvalidOperationException(msg);
+        }
+
+        private static void AssertThrowsArg(Action action, string expectedFragment)
+        {
+            try
+            {
+                action();
+            }
+            catch (ArgumentException ex)
+            {
+                Assert(ex.Message.IndexOf(expectedFragment, StringComparison.OrdinalIgnoreCase) >= 0, "Message inattendu : " + ex.Message);
+                return;
+            }
+            throw new InvalidOperationException("ArgumentException attendue (" + expectedFragment + ")");
+        }
+
+        private static bool TryCreateJunction(string link, string target)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo("cmd.exe", "/c mklink /J \"" + link + "\" \"" + target + "\"");
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.RedirectStandardOutput = true;
+                psi.RedirectStandardError = true;
+                using (var p = Process.Start(psi))
+                {
+                    if (p == null) return false;
+                    p.WaitForExit(5000);
+                    return p.ExitCode == 0 && Directory.Exists(link);
+                }
+            }
+            catch { return false; }
         }
     }
 }

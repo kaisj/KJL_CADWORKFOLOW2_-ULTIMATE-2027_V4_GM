@@ -24,12 +24,16 @@ namespace KJL.AutomationStudio.Bridge.Services
     public sealed class CadBridgeService : ICadBridgeService
     {
         private readonly IBridgeDispatcher _dispatcher;
+        private readonly BridgeConfig _config;
 
-        public CadBridgeService() : this(null) { }
+        public CadBridgeService() : this(null, null) { }
 
-        public CadBridgeService(IBridgeDispatcher dispatcher)
+        public CadBridgeService(IBridgeDispatcher dispatcher) : this(dispatcher, null) { }
+
+        public CadBridgeService(IBridgeDispatcher dispatcher, BridgeConfig config)
         {
             _dispatcher = dispatcher;
+            _config = config;
         }
 
         public Dictionary<string, object> RunSelfTest()
@@ -850,25 +854,15 @@ namespace KJL.AutomationStudio.Bridge.Services
             };
         }
 
-        private static readonly HashSet<string> BlockedCadCommands = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
-        {
-            "SHELL", "SH", "STARTAPP", "AI_STARTAPP", "VBALOAD", "VBARUN", "VBAIDE",
-            "NETLOAD", "ARX", "APPLOAD", "SCRIPT", "AI_EDITCUSTFILE",
-            "MENULOAD", "CUILOAD", "CUIUNLOAD", "BROWSER", "VLIDE", "VLISP", "SYSWAIT"
-        };
-
         public Dictionary<string, object> ExecuteCommand(Dictionary<string, object> req)
         {
             string cmd = GetString(req, "command", "").Trim();
             bool simulation = GetBool(req, "simulation", true);
             bool activate = GetBool(req, "activate", true);
-            if (string.IsNullOrEmpty(cmd)) throw new ArgumentException("Parametre 'command' requis.");
-            if (cmd.Length > 256) throw new ArgumentException("Commande AutoCAD trop longue (max 256 caracteres).");
-            if (cmd.IndexOfAny(new[] { '\r', '\n', '(', ')', ';', '"', '\'' }) >= 0)
-                throw new ArgumentException("Caracteres interdits dans la commande AutoCAD (LISP/scripts non autorises).");
-            string head = cmd.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries)[0].TrimStart('_', '.', '-');
-            if (BlockedCadCommands.Contains(head))
-                throw new ArgumentException("Commande AutoCAD bloquee par la politique de securite : " + head);
+            string prefix = _config != null && !string.IsNullOrEmpty(_config.CommandPrefix) ? _config.CommandPrefix : BridgeRuntimeInfo.CommandPrefix;
+            string policyError;
+            if (!BridgeCommandPolicy.TryValidate(cmd, prefix, out policyError))
+                throw new ArgumentException(policyError);
             if (simulation)
                 return new Dictionary<string, object> { { "ok", true }, { "simulated", false }, { "simulation", true }, { "queued", cmd } };
 
@@ -2382,24 +2376,9 @@ namespace KJL.AutomationStudio.Bridge.Services
             return Regex.Replace(input, Regex.Escape(find), replace ?? "", RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(250));
         }
 
-        private static string ValidateSafePath(string rawPath, string expectedExt, bool isDirectory)
+        private string ValidateSafePath(string rawPath, string expectedExt, bool isDirectory)
         {
-            if (string.IsNullOrWhiteSpace(rawPath))
-                throw new ArgumentException("Chemin de fichier ou dossier requis.");
-            if (rawPath.IndexOf("..", StringComparison.Ordinal) >= 0)
-                throw new ArgumentException("Traversee '..' interdite dans le chemin.");
-            if (rawPath.IndexOfAny(new[] { '"', '\'', ';', '|', '\r', '\n' }) >= 0)
-                throw new ArgumentException("Caracteres interdits dans le chemin.");
-            string full = Path.GetFullPath(rawPath);
-            string root = Path.GetPathRoot(full);
-            if (!string.IsNullOrEmpty(root) && string.Equals(full.TrimEnd('\\', '/'), root.TrimEnd('\\', '/'), StringComparison.OrdinalIgnoreCase))
-                throw new ArgumentException("Chemin racine interdit.");
-            string lower = full.ToLowerInvariant();
-            if (lower.Contains("\\windows\\") || lower.EndsWith("\\windows") || lower.Contains("\\system32") || lower.Contains("\\syswow64"))
-                throw new ArgumentException("Acces aux repertoires systeme Windows interdit.");
-            if (!isDirectory && !string.IsNullOrEmpty(expectedExt) && !full.EndsWith(expectedExt, StringComparison.OrdinalIgnoreCase))
-                throw new ArgumentException("Extension attendue : " + expectedExt);
-            return full;
+            return BridgePathPolicy.ValidateSafePath(rawPath, expectedExt, isDirectory, _config != null ? _config.AllowedPathRoots : null);
         }
 
         private static void ApplyTransform(Entity ent, string op, Point3d basePt, double dx, double dy, double dz, double angleDeg, double factor, Dictionary<string, object> req)

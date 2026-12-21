@@ -23,5 +23,6 @@
     <Compile Include="..\KJLAutomationStudioBridge\Core\BridgeContracts.cs" Link="Core\BridgeContracts.cs" />
     <Compile Include="..\KJLAutomationStudioBridge\Core\BridgeJson.cs" Link="Core\BridgeJson.cs" />
     <Compile Include="..\KJLAutomationStudioBridge\Core\LoopbackHttpServer.cs" Link="Core\LoopbackHttpServer.cs" />
+    <Compile Include="..\KJLAutomationStudioBridge\Core\BridgeSecurityPolicy.cs" Link="Core\BridgeSecurityPolicy.cs" />
   </ItemGroup>
 </Project>

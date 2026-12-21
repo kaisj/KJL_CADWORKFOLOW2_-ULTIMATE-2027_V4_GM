@@ -389,6 +389,7 @@ namespace KJL.AutomationStudio.Bridge.Core
         public bool RequireToken { get; set; } = true;
         public string AuthToken { get; set; } = "";
         public string[] AllowedOrigins { get; set; } = new[] { "http://localhost:3000", "http://127.0.0.1:3000", "http://localhost:5173", "http://127.0.0.1:5173" };
+        public string[] AllowedPathRoots { get; set; } = new string[0];
         public int RequestTimeoutMs { get; set; } = 15000;
         public int MaxPayloadBytes { get; set; } = 10 * 1024 * 1024;
 
@@ -440,6 +441,16 @@ namespace KJL.AutomationStudio.Bridge.Core
                             if (!string.IsNullOrWhiteSpace(origin)) origins.Add(origin.Trim());
                         }
                         if (origins.Count > 0) cfg.AllowedOrigins = origins.ToArray();
+                    }
+                    if (dict.ContainsKey("allowedPathRoots") && dict["allowedPathRoots"] is List<object>)
+                    {
+                        var roots = new List<string>();
+                        foreach (object item in (List<object>)dict["allowedPathRoots"])
+                        {
+                            string root = Convert.ToString(item);
+                            if (!string.IsNullOrWhiteSpace(root)) roots.Add(root.Trim());
+                        }
+                        cfg.AllowedPathRoots = roots.ToArray();
                     }
                     int timeout;
                     if (dict.ContainsKey("requestTimeoutMs") && int.TryParse(Convert.ToString(dict["requestTimeoutMs"]), out timeout) && timeout >= 1000)
