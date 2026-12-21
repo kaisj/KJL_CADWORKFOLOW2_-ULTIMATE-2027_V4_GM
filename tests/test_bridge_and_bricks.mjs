@@ -25,6 +25,7 @@ await esbuild.build({
     'src/bridge/verifier.ts',
     'src/bridge/zipBuilder.ts',
     'src/utils/digitalTwin.ts',
+    'src/utils/workflowMiner.ts',
   ],
   outdir,
   bundle: true,
@@ -37,6 +38,11 @@ const { NODE_CATALOG, INITIAL_ENTITIES, INITIAL_LAYERS } = await imp('catalog.js
 const { BRICK_CATALOG, makeBrick, applyBricksToEntities, compileBricksToBridgeOptions, compileBricksToPipelinePayload, formatAcadPrompt, getRecommendedBricks } = await imp('bricks.js');
 const { executeNodeAsync, topoSort } = await imp('engine.js');
 const { captureDigitalTwin, simulateWorkflowOnTwin, fingerprintTwinData } = await imp('utils/digitalTwin.js');
+const {
+  MINER_STORAGE_KEY, MAX_MINER_OBSERVATIONS,
+  buildMinerObservation, mineObservations, buildMinerSuggestions,
+  appendMinerObservation, loadMinerObservations, saveMinerObservations, clearStoredMinerObservations,
+} = await imp('utils/workflowMiner.js');
 const { ACAD_RELEASES, DEFAULT_BRIDGE_SETTINGS, DEFAULT_APP_ID, DEFAULT_BUNDLE_NAME, DEFAULT_AUTH_HEADER, migrateLegacyBridgeSettings, sanitizeAllowedOrigins, resolveBuildUnits, generatePackageContentsXml, generateBridgeConfigJson, generatePowerShellCommand, DEFAULT_COMMANDS } = await imp('bridge/acadMatrix.js');
 const { discoverLiveSessions, switchLiveSessionDocument, syncDocumentFromLiveBridge, callStudioBridge, downloadXlsxFromBackend, sanitizeXlsxFilename } = await imp('bridge/bridgeClient.js');
 const { inspectPeBinary } = await imp('bridge/peInspector.js');
@@ -993,6 +999,175 @@ try {
     assert.equal(demoRep.ok, true);
     assert.ok(demoRep.conflicts.some(c => c.code === 'TWIN-DEMO' && c.severity === 'warning'));
     assert.equal(demoRep.riskLevel, 'faible');
+  });
+
+  // ==================== WORKFLOW MINER ====================
+  const minerNode = (id, defId, params = {}, bricks = []) => ({ id, defId, x: 0, y: 0, params, bricks, state: 'idle', outputs: {}, inputs: {} });
+  const minerEdge = (from, fromPort, to, toPort) => ({ id: `e_${from}_${to}`, from, fromPort, to, toPort });
+  const minerChainNodes = () => [
+    minerNode('d', 'doc.active'),
+    minerNode('s', 'sel.byLayer', { layer: 'STRUCTURE' }, [{ id: 'b1', brickId: 'sel.space', enabled: true, params: { space: 'Model' } }]),
+    minerNode('c', 'mod.changeLayer', { layer: 'ARCHI' }),
+    minerNode('q', 'qa.audit'),
+  ];
+  const minerChainEdges = () => [
+    minerEdge('d', 'document', 's', 'document'),
+    minerEdge('s', 'selection', 'c', 'entities'),
+    minerEdge('c', 'entities', 'q', 'entities'),
+  ];
+  const minerObs = (nodes, edges, extra = {}) => buildMinerObservation({
+    nodes, edges, ok: nodes.length, fail: 0, simulated: true, live: false, trigger: 'all', ...extra,
+  });
+
+  await test('workflow miner : observation topologique, transitions, briques et assainissement des paramètres', () => {
+    const nodes = minerChainNodes();
+    nodes[1].params.note = 'x'.repeat(200);
+    const obs = minerObs(nodes, minerChainEdges(), { executedIds: ['d', 's', 'c', 'q'] });
+    assert.ok(obs);
+    assert.equal(obs.status, 'ok');
+    assert.equal(obs.okCount, 4);
+    assert.equal(obs.trigger, 'all');
+    assert.equal(obs.simulated, true);
+    assert.equal(obs.live, false);
+    assert.deepEqual(obs.sequence, ['doc.active', 'sel.byLayer', 'mod.changeLayer', 'qa.audit']);
+    assert.equal(obs.transitions.length, 3);
+    assert.deepEqual(obs.transitions[1], { fromDefId: 'sel.byLayer', fromPort: 'selection', toDefId: 'mod.changeLayer', toPort: 'entities' });
+    assert.equal(obs.nodes[1].params.note, undefined, 'les chaînes > 160 caractères doivent être ignorées');
+    assert.equal(obs.nodes[1].params.layer, 'STRUCTURE');
+    assert.equal(obs.nodes[1].bricks[0].brickId, 'sel.space');
+    assert.equal(obs.nodes[1].bricks[0].params.space, 'Model');
+
+    const subset = minerObs(minerChainNodes(), minerChainEdges(), { executedIds: ['s', 'c'], ok: 1, fail: 1 });
+    assert.equal(subset.status, 'partial');
+    assert.deepEqual(subset.sequence, ['sel.byLayer', 'mod.changeLayer']);
+    assert.equal(subset.transitions.length, 1);
+
+    const failed = minerObs(minerChainNodes(), minerChainEdges(), { ok: 0, fail: 4 });
+    assert.equal(failed.status, 'failed');
+    assert.equal(minerObs([], [], {}), null, 'aucun nœud exécuté = aucune observation');
+  });
+
+  await test('workflow miner : persistance locale tolérante (quota, JSON invalide, borne, effacement)', () => {
+    const prevStorage = globalThis.localStorage;
+    const store = new Map();
+    const mock = {
+      getItem: k => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      removeItem: k => { store.delete(k); },
+    };
+    globalThis.localStorage = mock;
+    try {
+      const base = minerObs(minerChainNodes(), minerChainEdges());
+      let list = [];
+      for (let i = 0; i < MAX_MINER_OBSERVATIONS + 5; i++) list = appendMinerObservation(list, base);
+      assert.equal(list.length, MAX_MINER_OBSERVATIONS);
+      saveMinerObservations(list);
+      const loaded = loadMinerObservations();
+      assert.equal(loaded.length, MAX_MINER_OBSERVATIONS);
+      assert.ok(store.has(MINER_STORAGE_KEY));
+      clearStoredMinerObservations();
+      assert.equal(store.has(MINER_STORAGE_KEY), false);
+      assert.deepEqual(loadMinerObservations(), []);
+      store.set(MINER_STORAGE_KEY, '{not-json');
+      assert.deepEqual(loadMinerObservations(), []);
+      store.set(MINER_STORAGE_KEY, JSON.stringify([{ bad: true }, base]));
+      assert.equal(loadMinerObservations().length, 1, 'les entrées corrompues sont filtrées');
+    } finally {
+      if (prevStorage === undefined) delete globalThis.localStorage;
+      else globalThis.localStorage = prevStorage;
+    }
+  });
+
+  await test('workflow miner : extraction des motifs, confiance et paramètres appris', () => {
+    const okObs = minerObs(minerChainNodes(), minerChainEdges());
+    const partialObs = minerObs(minerChainNodes(), minerChainEdges(), { ok: 3, fail: 1 });
+    const stats = mineObservations([okObs, okObs, partialObs]);
+    assert.equal(stats.totalRuns, 3);
+    assert.equal(stats.successfulRuns, 2);
+    const tr = stats.transitions.find(t => t.fromDefId === 'sel.byLayer' && t.toDefId === 'mod.changeLayer');
+    assert.ok(tr);
+    assert.equal(tr.count, 3);
+    assert.equal(tr.success, 2);
+    assert.ok(Math.abs(tr.successRate - 2 / 3) < 1e-9);
+    assert.ok(tr.score > 0.5 && tr.score <= 1);
+    assert.equal(stats.paramsByDef.get('mod.changeLayer').layer, 'ARCHI');
+    const brick = stats.bricks.find(b => b.defId === 'sel.byLayer' && b.brickId === 'sel.space');
+    assert.ok(brick);
+    assert.equal(brick.count, 3);
+    assert.equal(brick.params.space, 'Model');
+    const seq = stats.sequences.find(s => s.key === 'doc.active>sel.byLayer>mod.changeLayer>qa.audit');
+    assert.ok(seq);
+    assert.equal(seq.count, 3);
+    assert.ok(stats.sequences.some(s => s.sequence.length === 2));
+  });
+
+  await test('workflow miner : suggestions contextuelles (nœud suivant, brique, chaîne) et déduplication', () => {
+    const observations = [
+      minerObs(minerChainNodes(), minerChainEdges()),
+      minerObs(minerChainNodes(), minerChainEdges()),
+      minerObs(minerChainNodes(), minerChainEdges(), { ok: 4, fail: 0 }),
+    ];
+    const nodes = [minerNode('d', 'doc.active'), minerNode('s', 'sel.byLayer', { layer: 'STRUCTURE' })];
+    const edges = [minerEdge('d', 'document', 's', 'document')];
+    const result = buildMinerSuggestions({ observations, nodes, edges, selectedId: 's' });
+    assert.equal(result.totalRuns, 3);
+    assert.equal(result.successfulRuns, 3);
+    assert.ok(result.patterns.transitions >= 3);
+    assert.ok(result.patterns.bricks >= 1);
+    assert.ok(result.patterns.sequences >= 1);
+
+    const next = result.suggestions.find(s => s.kind === 'next-node' && s.action.type === 'add-node' && s.action.defId === 'mod.changeLayer');
+    assert.ok(next, 'le nœud suivant appris doit être proposé');
+    assert.equal(next.action.anchorNodeId, 's');
+    assert.equal(next.action.fromPort, 'selection');
+    assert.equal(next.action.toPort, 'entities');
+    assert.equal(next.action.params.layer, 'ARCHI');
+    assert.ok(next.confidence >= 90, `confiance élevée attendue, reçu ${next.confidence}`);
+
+    const brick = result.suggestions.find(s => s.kind === 'brick');
+    assert.ok(brick);
+    assert.equal(brick.action.type, 'add-brick');
+    assert.equal(brick.action.brickId, 'sel.space');
+    assert.equal(brick.action.params.space, 'Model');
+
+    const chain = result.suggestions.find(s => s.kind === 'chain');
+    assert.ok(chain, 'la chaîne apprise depuis le nœud sélectionné doit être proposée');
+    assert.equal(chain.action.type, 'add-chain');
+    assert.equal(chain.action.anchorNodeId, 's');
+    assert.deepEqual(chain.action.steps.map(st => st.defId), ['mod.changeLayer', 'qa.audit']);
+    assert.equal(chain.action.links.length, 1);
+    assert.equal(chain.action.anchorLink.fromPort, 'selection');
+    assert.equal(chain.action.anchorLink.toPort, 'entities');
+
+    const results = [...result.suggestions].sort((a, b) => b.score - a.score);
+    assert.ok(results.every((s, i) => i === 0 || results[i - 1].score >= s.score), 'tri par score décroissant');
+
+    const withEdge = [...edges, minerEdge('s', 'selection', 'c', 'entities')];
+    const withTarget = [...nodes, minerNode('c', 'mod.changeLayer', { layer: 'ARCHI' })];
+    const deduped = buildMinerSuggestions({ observations, nodes: withTarget, edges: withEdge, selectedId: 's' });
+    assert.equal(deduped.suggestions.some(s => s.kind === 'next-node' && s.action.type === 'add-node' && s.action.defId === 'mod.changeLayer'), false);
+    assert.equal(deduped.suggestions.some(s => s.kind === 'chain' && s.action.type === 'add-chain' && s.action.steps[0].defId === 'mod.changeLayer'), false);
+  });
+
+  await test('workflow miner : heuristiques de départ sans historique ni nœud sélectionné', () => {
+    const empty = buildMinerSuggestions({ observations: [], nodes: [], edges: [], selectedId: null });
+    assert.equal(empty.totalRuns, 0);
+    const starter = empty.suggestions.find(s => s.kind === 'heuristic' && s.action.type === 'add-chain');
+    assert.ok(starter, 'un workflow de départ est proposé sur canvas vide');
+    assert.deepEqual(starter.action.steps.map(st => st.defId), ['doc.active', 'sel.byLayer', 'mod.changeLayer', 'qa.audit']);
+    assert.equal(starter.action.links.length, 3);
+    assert.equal(starter.action.anchorNodeId, undefined);
+    assert.ok(starter.confidence < 50);
+
+    const nodes = [minerNode('s', 'selection', {})];
+    nodes[0].defId = 'sel.byLayer';
+    const contextual = buildMinerSuggestions({ observations: [], nodes, edges: [], selectedId: 's' });
+    const next = contextual.suggestions.find(s => s.kind === 'heuristic' && s.action.type === 'add-node');
+    assert.ok(next);
+    assert.equal(next.action.anchorNodeId, 's');
+    assert.equal(next.action.defId, 'mod.changeLayer');
+    assert.equal(next.action.fromPort, 'selection');
+    assert.equal(next.action.toPort, 'entities');
   });
 
   console.log(`\nTOUS LES TESTS PASSENT : ${passed}/${passed}`);

@@ -40,6 +40,12 @@ import { DigitalTwinPanel } from './components/DigitalTwinPanel';
 import {
   captureDigitalTwin, fingerprintTwinData, simulateWorkflowOnTwin, type TwinPreflightReport,
 } from './utils/digitalTwin';
+import { WorkflowMinerPanel } from './components/WorkflowMinerPanel';
+import {
+  appendMinerObservation, buildMinerObservation, buildMinerSuggestions,
+  clearStoredMinerObservations, loadMinerObservations, saveMinerObservations,
+  type MinerRunObservation, type MinerSuggestion,
+} from './utils/workflowMiner';
 import { SubWorkflowNameModal } from './components/SubWorkflowNameModal';
 import {
   loadWorkflowVariables, resolveNodeParams, saveWorkflowVariables, type WorkflowVariable,
@@ -532,9 +538,16 @@ export default function App() {
   const activeRelease = ACAD_RELEASES.find(r => r.year === bridgeSettings.activeAcadYear) || ACAD_RELEASES[11];
   const [showCad, setShowCad] = useState(true);
   const [running, setRunning] = useState(false);
-  const [bottomTab, setBottomTab] = useState<'console' | 'history' | 'results' | 'issues' | 'twin' | 'stats'>('console');
+  const [bottomTab, setBottomTab] = useState<'console' | 'history' | 'results' | 'issues' | 'twin' | 'miner' | 'stats'>('console');
   const [twinReport, setTwinReport] = useState<TwinPreflightReport | null>(null);
   const [twinBusy, setTwinBusy] = useState(false);
+  const [minerObservations, setMinerObservations] = useState<MinerRunObservation[]>(() => loadMinerObservations());
+  useEffect(() => { saveMinerObservations(minerObservations); }, [minerObservations]);
+  const minerResult = useMemo(
+    () => buildMinerSuggestions({ observations: minerObservations, nodes, edges, selectedId }),
+    [minerObservations, nodes, edges, selectedId],
+  );
+  const selectedMinerNode = useMemo(() => nodes.find(n => n.id === selectedId) || null, [nodes, selectedId]);
   const [workflowVars, setWorkflowVars] = useState<WorkflowVariable[]>(() => loadWorkflowVariables());
   const [subWorkflows, setSubWorkflows] = useState<SubWorkflowDef[]>(() => loadSubWorkflows());
   useEffect(() => { saveWorkflowVariables(workflowVars); }, [workflowVars]);
@@ -1141,6 +1154,111 @@ export default function App() {
     setNodes(ns => ns.map(n => n.id === nodeId ? { ...n, bricks: [...(n.bricks || []), nb], bricksCollapsed: false, state: n.state === 'success' ? 'ready' : n.state } : n));
     setSelectedId(nodeId); setInspTab('bricks');
     log(`Brique [${bd.key}] ${bd.name} attachée au nœud`, 'node');
+  };
+  const applyMinerSuggestion = (suggestion: MinerSuggestion) => {
+    const action = suggestion.action;
+    if (action.type === 'add-node') {
+      const anchor = nodes.find(n => n.id === action.anchorNodeId);
+      if (!anchor || !NODE_CATALOG.some(d => d.id === action.defId)) {
+        log('Suggestion ignorée : nœud ou définition introuvable.', 'warn');
+        return;
+      }
+      pushHistory();
+      const outgoing = edges.filter(e => e.from === anchor.id).length;
+      const created = makeNode(action.defId, anchor.x + NODE_W + 72, anchor.y + outgoing * 26, action.params);
+      setNodes(ns => [...ns, created]);
+      setEdges(es => [...es, E(anchor.id, action.fromPort, created.id, action.toPort)]);
+      setSelectedId(created.id);
+      setMode('workflow');
+      workspacePrefs.update({ rightCollapsed: false });
+      log(`Workflow Miner : ${nodeDef(action.defId).code} ajouté après ${nodeDef(anchor.defId).code}`, 'success');
+      return;
+    }
+    if (action.type === 'add-brick') {
+      const target = nodes.find(n => n.id === action.nodeId);
+      const bd = brickDef(action.brickId);
+      if (!target || !bd) {
+        log('Suggestion ignorée : nœud ou brique introuvable.', 'warn');
+        return;
+      }
+      if ((target.bricks || []).some(b => b.brickId === action.brickId)) {
+        log(`Workflow Miner : la brique [${bd.key}] ${bd.name} est déjà attachée.`, 'info');
+        return;
+      }
+      pushHistory();
+      const nb = makeBrick(action.brickId, action.params);
+      setNodes(ns => ns.map(n => n.id === target.id
+        ? { ...n, bricks: [...(n.bricks || []), nb], bricksCollapsed: false, state: n.state === 'success' ? 'ready' : n.state }
+        : n));
+      setSelectedId(target.id);
+      setInspTab('bricks');
+      setMode('workflow');
+      workspacePrefs.update({ rightCollapsed: false });
+      log(`Workflow Miner : brique [${bd.key}] ${bd.name} attachée à ${nodeDef(target.defId).code}`, 'success');
+      return;
+    }
+    if (action.type === 'add-chain') {
+      if (!action.steps.length) return;
+      const missing = action.steps.find(step => !NODE_CATALOG.some(d => d.id === step.defId));
+      if (missing) {
+        log(`Suggestion ignorée : définition inconnue (${missing.defId}).`, 'warn');
+        return;
+      }
+      const anchor = action.anchorNodeId ? nodes.find(n => n.id === action.anchorNodeId) : undefined;
+      if (action.anchorNodeId && !anchor) {
+        log('Suggestion ignorée : nœud d’ancrage introuvable.', 'warn');
+        return;
+      }
+      let baseX = 60;
+      let baseY = 80;
+      if (anchor) {
+        baseX = anchor.x + NODE_W + 72;
+        baseY = anchor.y;
+      } else if (nodes.length) {
+        baseX = Math.min(...nodes.map(n => n.x));
+        baseY = Math.max(...nodes.map(n => n.y + nodeHeight(n))) + 56;
+      }
+      const created: WNode[] = action.steps.map((step, idx) => {
+        const bricks = (step.bricks || [])
+          .filter(b => brickDef(b.brickId))
+          .map(b => makeBrick(b.brickId, b.params));
+        return makeNode(step.defId, baseX + idx * (NODE_W + 64), baseY, step.params, bricks);
+      });
+      const createdIds = created.map(n => n.id);
+      const newEdges: WEdge[] = [];
+      if (anchor && action.anchorLink) {
+        newEdges.push(E(anchor.id, action.anchorLink.fromPort, createdIds[0], action.anchorLink.toPort));
+      }
+      for (const link of action.links) {
+        const fromId = createdIds[link.fromIndex];
+        const toId = createdIds[link.toIndex];
+        if (fromId && toId) newEdges.push(E(fromId, link.fromPort, toId, link.toPort));
+      }
+      pushHistory();
+      setNodes(ns => [...ns, ...created]);
+      setEdges(es => [...es, ...newEdges]);
+      setSelectedId(createdIds[0]);
+      setMode('workflow');
+      workspacePrefs.update({ rightCollapsed: false });
+      if (anchor) smoothEnsureNodeVisible(anchor);
+      const codes = created.map(n => nodeDef(n.defId).code).join(' → ');
+      log(`Workflow Miner : chaîne de ${created.length} nœud(s) ajoutée (${codes})`, 'success');
+    }
+  };
+  const clearMinerLearning = async () => {
+    if (!minerObservations.length) return;
+    const accepted = await dialogService.confirm({
+      title: 'Effacer l’apprentissage du Workflow Miner ?',
+      message: `${minerObservations.length} exécution(s) locale(s) seront oubliées.`,
+      detail: 'Les workflows, briques et réglages existants ne sont pas modifiés. Les suggestions intégrées resteront disponibles.',
+      confirmLabel: 'Effacer l’apprentissage',
+      cancelLabel: 'Annuler',
+      tone: 'warning',
+    });
+    if (!accepted) return;
+    clearStoredMinerObservations();
+    setMinerObservations([]);
+    log('Workflow Miner : apprentissage local effacé.', 'info');
   };
   const toggleNodeBrick = (nodeId: string, brickInstanceId: string) => {
     setNodes(ns => ns.map(n => n.id === nodeId ? { ...n, bricks: (n.bricks || []).map(b => b.id === brickInstanceId ? { ...b, enabled: !b.enabled } : b), state: n.state === 'success' ? 'ready' : n.state } : n));
@@ -1901,6 +2019,19 @@ export default function App() {
     setExecutions(ex => [{ id: uid(), time: new Date().toLocaleTimeString('fr-FR', { hour12: false }), mode: `${isLive ? 'LIVE' : 'Démo'} · ${simulation ? 'Dry-run' : 'Écriture'} · ${kind}`, ok, fail, ms: totalMs }, ...ex].slice(0, 20));
     setRunProgress(100);
     log(`Exécution terminée : ${ok} succès, ${fail} erreur(s) en ${(totalMs / 1000).toFixed(2)} s (${transportLabel})`, fail ? 'error' : 'success');
+    try {
+      const obs = buildMinerObservation({
+        nodes: working,
+        edges,
+        executedIds: targets,
+        ok,
+        fail,
+        simulated: simulation,
+        live: isLive,
+        trigger: kind,
+      });
+      if (obs) setMinerObservations(prev => appendMinerObservation(prev, obs));
+    } catch { /* l’apprentissage ne doit jamais bloquer l’exécution */ }
     } finally {
       debugResumeRef.current = null;
       setReceivingNodeId(null);
@@ -3298,6 +3429,7 @@ export default function App() {
                   ['results', CheckCircle2, 'Résultats'],
                   ['issues', AlertTriangle, 'Anomalies'],
                   ['twin', Eye, 'Jumeau / Pré-vol'],
+                  ['miner', Sparkles, 'Suggestions'],
                   ['stats', BarChart3, 'Statistiques'],
                 ] as const).map(([k, Icon, l]) => (
                   <button key={k} onClick={() => { setBottomTab(k); setIsBottomOpen(true); }} className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${bottomTab === k && isBottomOpen ? 'bg-cyan-500/15 text-cyan-200 border border-cyan-500/30' : 'text-slate-400 hover:bg-slate-800/80 border border-transparent'}`}>
@@ -3313,6 +3445,9 @@ export default function App() {
                       <span className={`text-[9px] rounded-full px-1.5 font-black tabular-nums ${twinReport.ok ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500 text-white'}`}>
                         {twinReport.riskScore}
                       </span>
+                    ) : null}
+                    {k === 'miner' && minerResult.suggestions.length > 0 ? (
+                      <span className="text-[9px] bg-violet-500/25 text-violet-200 border border-violet-500/35 rounded-full px-1.5 font-black tabular-nums">{minerResult.suggestions.length}</span>
                     ) : null}
                   </button>
                 )));
@@ -3410,6 +3545,22 @@ export default function App() {
                     onHighlight={handles => {
                       setHighlighted(new Set(handles));
                       if (handles.length) log(`${handles.length} entité(s) prédite(s) par le jumeau mises en évidence`, 'info');
+                    }}
+                  />
+                )}
+                {bottomTab === 'miner' && (
+                  <WorkflowMinerPanel
+                    result={minerResult}
+                    selectedNode={selectedMinerNode}
+                    onApply={applyMinerSuggestion}
+                    onClear={() => void clearMinerLearning()}
+                    onJumpToNode={nodeId => {
+                      const target = nodes.find(x => x.id === nodeId);
+                      if (!target) return;
+                      setMode('workflow');
+                      setSelectedId(nodeId);
+                      workspacePrefs.update({ rightCollapsed: false });
+                      smoothEnsureNodeVisible(target);
                     }}
                   />
                 )}
