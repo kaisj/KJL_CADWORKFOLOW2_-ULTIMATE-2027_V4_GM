@@ -1951,6 +1951,277 @@ namespace KJL.AutomationStudio.Bridge.Services
             };
         }
 
+        public Dictionary<string, object> RenameSelectedBlocks(Dictionary<string, object> req)
+        {
+            bool simulation = GetBool(req, "simulation", true);
+            bool createMissing = GetBool(req, "createMissingAttribute", true);
+            bool skipLocked = GetBool(req, "skipLocked", true);
+            string tag = GetString(req, "attributeTag", "MARK").Trim();
+            if (string.IsNullOrEmpty(tag)) tag = "MARK";
+
+            var rawItems = req.ContainsKey("items") ? req["items"] as List<object> : null;
+            if (rawItems == null || rawItems.Count == 0)
+                throw new ArgumentException("Parametre 'items' requis (liste des blocs a renommer).");
+            if (rawItems.Count > 5000)
+                throw new ArgumentException("Lot limite a 5000 blocs par transaction.");
+
+            var work = new List<Dictionary<string, object>>();
+            var seenHandles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < rawItems.Count; i++)
+            {
+                var item = rawItems[i] as Dictionary<string, object>;
+                if (item == null) throw new ArgumentException("Item invalide a l'index " + i + ".");
+                string handle = GetString(item, "handle", "").Trim();
+                string name = GetString(item, "name", "");
+                if (string.IsNullOrEmpty(handle))
+                    throw new ArgumentException("Handle manquant a l'index " + i + ".");
+                long hvCheck;
+                if (!long.TryParse(handle, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out hvCheck))
+                    throw new ArgumentException("Handle hexadecimal invalide : " + handle);
+                if (string.IsNullOrEmpty(name) || name.Length > 255)
+                    throw new ArgumentException("Nom d'attribut invalide (1 a 255 caracteres) pour le handle " + handle + ".");
+                if (!seenHandles.Add(handle))
+                    throw new ArgumentException("Handle duplique dans le lot : " + handle);
+                double scale = GetDouble(item, "scale", 1.0);
+                if (!(scale > 0)) throw new ArgumentException("Facteur d'echelle invalide pour le handle " + handle + ".");
+                work.Add(item);
+            }
+
+            Document doc = RequireDocument();
+            int updatedAttributes = 0;
+            int createdAttributes = 0;
+            int transformedCount = 0;
+            int skipped = 0;
+            int okCount = 0;
+            var itemsOut = new List<Dictionary<string, object>>();
+            var modifiedHandles = new List<object>();
+
+            using (doc.LockDocument())
+            using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
+            {
+                var lt = (LayerTable)tr.GetObject(doc.Database.LayerTableId, OpenMode.ForRead);
+
+                for (int i = 0; i < work.Count; i++)
+                {
+                    if ((i % BatchYieldEveryEntities) == 0) EnsureOperationActive();
+                    var item = work[i];
+                    string handle = GetString(item, "handle", "").Trim();
+                    string name = GetString(item, "name", "");
+                    double dx = GetDouble(item, "dx", 0);
+                    double dy = GetDouble(item, "dy", 0);
+                    double scale = GetDouble(item, "scale", 1.0);
+                    double rotation = GetDouble(item, "rotation", 0);
+                    bool needsTransform = Math.Abs(scale - 1.0) > 1e-9 || Math.Abs(rotation) > 1e-9 || Math.Abs(dx) > 1e-9 || Math.Abs(dy) > 1e-9;
+
+                    string blockName = "";
+                    string previousMark = "";
+                    string status = simulation ? "DRY-RUN" : "OK";
+                    string reason = "";
+                    bool transformed = false;
+                    bool created = false;
+                    bool updated = false;
+
+                    long hv;
+                    ObjectId id = ObjectId.Null;
+                    if (!long.TryParse(handle, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out hv)
+                        || !doc.Database.TryGetObjectId(new Handle(hv), out id) || id.IsErased)
+                    {
+                        status = "IGNORE"; reason = "HANDLE_INTROUVABLE"; skipped++;
+                    }
+                    else
+                    {
+                        var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
+                        var br = ent as BlockReference;
+                        if (ent == null || br == null)
+                        {
+                            status = "IGNORE"; reason = "PAS_UN_BLOC"; skipped++;
+                        }
+                        else
+                        {
+                            string normalizedHandle = ent.Handle.Value.ToString("X", CultureInfo.InvariantCulture);
+                            try
+                            {
+                                var defId = br.IsDynamicBlock ? br.DynamicBlockTableRecord : br.BlockTableRecord;
+                                var defBtr = tr.GetObject(defId, OpenMode.ForRead) as BlockTableRecord;
+                                if (defBtr != null) blockName = defBtr.Name;
+                            }
+                            catch { }
+
+                            bool locked = false;
+                            if (skipLocked && lt.Has(ent.Layer))
+                            {
+                                var ltr = tr.GetObject(lt[ent.Layer], OpenMode.ForRead) as LayerTableRecord;
+                                if (ltr != null && ltr.IsLocked) locked = true;
+                            }
+
+                            if (locked)
+                            {
+                                status = "IGNORE"; reason = "CALQUE_VERROUILLE"; skipped++;
+                            }
+                            else
+                            {
+                                AttributeReference markAtt = null;
+                                foreach (ObjectId attId in br.AttributeCollection)
+                                {
+                                    if (attId.IsErased) continue;
+                                    var att = tr.GetObject(attId, OpenMode.ForRead) as AttributeReference;
+                                    if (att != null && string.Equals(att.Tag, tag, StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        markAtt = att;
+                                        previousMark = att.TextString ?? "";
+                                        break;
+                                    }
+                                }
+
+                                if (markAtt == null && !createMissing)
+                                {
+                                    status = "IGNORE"; reason = "SANS MARK"; skipped++;
+                                }
+                                else
+                                {
+                                    if (!simulation)
+                                    {
+                                        if (needsTransform || markAtt == null) br.UpgradeOpen();
+
+                                        if (needsTransform)
+                                        {
+                                            Point3d basePt = br.Position;
+                                            if (Math.Abs(scale - 1.0) > 1e-9)
+                                                br.TransformBy(Matrix3d.Scaling(scale, basePt));
+                                            if (Math.Abs(rotation) > 1e-9)
+                                                br.TransformBy(Matrix3d.Rotation(rotation * Math.PI / 180.0, Vector3d.ZAxis, basePt));
+                                            if (Math.Abs(dx) > 1e-9 || Math.Abs(dy) > 1e-9)
+                                                br.TransformBy(Matrix3d.Displacement(new Vector3d(dx, dy, 0)));
+                                            transformed = true;
+                                        }
+
+                                        if (markAtt != null)
+                                        {
+                                            markAtt.UpgradeOpen();
+                                            markAtt.TextString = name;
+                                            updated = true;
+                                        }
+                                        else
+                                        {
+                                            var newAtt = new AttributeReference();
+                                            AttributeDefinition attDef = null;
+                                            try
+                                            {
+                                                var defId2 = br.IsDynamicBlock ? br.DynamicBlockTableRecord : br.BlockTableRecord;
+                                                var defBtr2 = tr.GetObject(defId2, OpenMode.ForRead) as BlockTableRecord;
+                                                if (defBtr2 != null)
+                                                {
+                                                    foreach (ObjectId subId in defBtr2)
+                                                    {
+                                                        if (subId.IsErased) continue;
+                                                        var ad = tr.GetObject(subId, OpenMode.ForRead) as AttributeDefinition;
+                                                        if (ad != null && string.Equals(ad.Tag, tag, StringComparison.OrdinalIgnoreCase))
+                                                        {
+                                                            attDef = ad;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            catch { }
+
+                                            double textHeight = GetDouble(req, "textHeight", 0);
+                                            if (attDef != null)
+                                            {
+                                                try
+                                                {
+                                                    newAtt.Position = attDef.Position.TransformBy(br.BlockTransform);
+                                                    double sy = 1.0;
+                                                    try { sy = Math.Abs(br.ScaleFactors.Y); } catch { sy = 1.0; }
+                                                    newAtt.Height = Math.Max(0.01, attDef.Height * sy);
+                                                    newAtt.Rotation = attDef.Rotation + br.Rotation;
+                                                }
+                                                catch
+                                                {
+                                                    newAtt.Position = br.Position;
+                                                    newAtt.Height = textHeight > 0 ? textHeight : 2.5;
+                                                    newAtt.Rotation = br.Rotation;
+                                                }
+                                            }
+                                            else
+                                            {
+                                                if (textHeight <= 0)
+                                                {
+                                                    try
+                                                    {
+                                                        if (br.Bounds.HasValue)
+                                                        {
+                                                            double diag = br.Bounds.Value.MaxPoint.DistanceTo(br.Bounds.Value.MinPoint);
+                                                            textHeight = Math.Max(1.0, diag * 0.08);
+                                                        }
+                                                    }
+                                                    catch { }
+                                                    if (textHeight <= 0) textHeight = 2.5;
+                                                }
+                                                newAtt.Position = br.Position;
+                                                newAtt.Height = textHeight;
+                                                newAtt.Rotation = br.Rotation;
+                                            }
+                                            newAtt.Tag = tag;
+                                            newAtt.TextString = name;
+                                            newAtt.Layer = br.Layer;
+                                            br.AttributeCollection.AppendAttribute(newAtt);
+                                            tr.AddNewlyCreatedDBObject(newAtt, true);
+                                            created = true;
+                                        }
+                                    }
+                                    else
+                                    {
+                                        transformed = needsTransform;
+                                        if (markAtt != null) updated = true;
+                                        else created = true;
+                                    }
+
+                                    if (transformed) transformedCount++;
+                                    if (updated) updatedAttributes++;
+                                    if (created) createdAttributes++;
+                                    okCount++;
+                                    modifiedHandles.Add(normalizedHandle);
+                                }
+                            }
+                        }
+                    }
+
+                    var detail = new Dictionary<string, object>
+                    {
+                        { "handle", handle },
+                        { "name", name },
+                        { "previousMark", previousMark },
+                        { "block", blockName },
+                        { "status", status },
+                        { "transformed", transformed },
+                        { "created", created },
+                        { "updated", updated }
+                    };
+                    if (!string.IsNullOrEmpty(reason)) detail["reason"] = reason;
+                    itemsOut.Add(detail);
+                }
+
+                if (simulation) tr.Abort(); else SafeCommit(tr);
+            }
+            if (!simulation && okCount > 0) BridgeRuntimeInfo.TouchActivity();
+
+            return new Dictionary<string, object>
+            {
+                { "ok", true },
+                { "simulated", false },
+                { "simulation", simulation },
+                { "committed", !simulation },
+                { "count", okCount },
+                { "updatedAttributes", updatedAttributes },
+                { "createdAttributes", createdAttributes },
+                { "transformed", transformedCount },
+                { "skipped", skipped },
+                { "modifiedHandles", modifiedHandles },
+                { "items", itemsOut }
+            };
+        }
+
         public Dictionary<string, object> FindReplaceAnnotations(Dictionary<string, object> req)
         {
             string find = GetString(req, "find", "");

@@ -547,7 +547,7 @@ const ACAD_CMD_MAP: Record<string, string> = {
   'mod.move': '_MOVE', 'mod.copy': '_COPY', 'mod.rotate': '_ROTATE', 'mod.scale': '_SCALE',
   'mod.mirror': '_MIRROR', 'mod.erase': '_ERASE', 'mod.changeLayer': '_CHPROP',
   'geo.offset': '_OFFSET', 'layer.create': '-LAYER _M', 'layer.current': '-LAYER _S',
-  'block.count': '_BCOUNT', 'block.attributes': '_ATTEXT', 'anno.numbering': '_TCOUNT',
+  'block.count': '_BCOUNT', 'block.attributes': '_ATTEXT', 'block.renameSelected': '_RENAME', 'anno.numbering': '_TCOUNT',
   'anno.findReplace': '_FIND', 'qa.audit': '_AUDIT', 'qa.duplicates': '_OVERKILL',
   'qa.purgeReport': '-PURGE', 'xl.export': '_DATAEXTRACTION', 'pipe.chain': '_KJLPIPELINE',
   'pipe.transaction': '_UNDO _BE', 'aux.osnap': '_OSNAP', 'aux.ucs': '_UCS',

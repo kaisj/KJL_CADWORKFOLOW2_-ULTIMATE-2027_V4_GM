@@ -501,6 +501,38 @@ export const HELP_GUIDES: HelpGuide[] = [
     action: { label: 'Ouvrir le menu Templates', id: 'open-templates' },
   },
   {
+    id: 'renommage-bloc-selectionne',
+    title: 'Renommage bloc sélectionné (template)',
+    category: 'Sélection',
+    summary: 'Lancez une sélection interactive de blocs dans AutoCAD (clic, fenêtre, capture, ALL ou tout le dessin), attribuez un nom automatique de gauche à droite et de haut en bas, et appliquez échelle, rotation et décalage X/Y au point de base.',
+    readTime: '4 min',
+    keywords: ['template', 'modele', 'renommage', 'renommer', 'rename', 'bloc', 'blocs', 'block', 'insert', 'mark', 'attribut', 'selection interactive', 'fenetre', 'capture', 'all', 'tout', 'tous', 'gauche', 'droite', 'haut', 'bas', 'tri', 'prefixe', 'suffixe', 'echelle', 'rotation', 'decalage', 'point de base', 'excel', 'xlsx', 'dry-run', 'live'],
+    steps: [
+      {
+        title: 'Ouvrir le template prêt à l’emploi',
+        body: 'Cliquez sur « Renommage bloc sélectionné » dans le menu Templates (groupe Géométrie & BIM) ou sur le bouton épinglé dans la barre supérieure. Le graphe contient : Document actif → Sélection interactive → Garde (min 1) → Renommer blocs sélectionnés → export Excel (horodaté) → Observation (nombre).',
+      },
+      {
+        title: 'Sélectionner les blocs dans AutoCAD',
+        body: 'Par défaut, le nœud Sélection interactive lance une invite native dans AutoCAD : cliquez un ou plusieurs blocs, ou tracez une fenêtre/capture (zone active du dessin), ajoutez/retirez avec Shift, tapez ALL pour tout sélectionner dans le dessin puis Entrée. Pour une sélection automatique de tout l’espace modèle sans clic, choisissez « Tout le dessin (ALL automatique) » dans le paramètre Mode de sélection. Seules les références de bloc (INSERT) de la sélection sont traitées ; les lignes, textes et autres entités sont ignorés.',
+      },
+      {
+        title: 'Nommage de gauche à droite et de haut en bas',
+        body: 'Les blocs retenus sont triés ligne par ligne : hauteur Y décroissante (haut → bas), puis X croissante (gauche → droite), avec le handle comme départage. Le nœud « Renommer blocs sélectionnés » écrit le nom séquentiel dans l’attribut MARK de chaque bloc (créé automatiquement s’il est absent). Renseignez Préfixe (BLOC- par défaut), Suffixe, N° de départ (1) et Chiffres (zéro-padding, 2 par défaut) : BLOC-01, BLOC-02, BLOC-03…',
+      },
+      {
+        title: 'Échelle, rotation et décalage du point de base',
+        body: 'Les paramètres Échelle (1 = inchangé), Rotation ajoutée (°) et Décalage X / Y du point de base sont appliqués autour du point de base de chaque bloc : mise à l’échelle, puis rotation, puis translation du point d’insertion. Les valeurs par défaut laissent la géométrie inchangée. Le tableau de sortie liste N°, Handle, Ancien nom, Nouveau nom, Bloc, Calque, X, Y, Échelle, Rotation et Statut.',
+      },
+      {
+        title: 'Tester en Dry-run puis exporter',
+        body: 'Avec DRY-RUN actif, le plugin vérifie la sélection et prépare le renommage sans écrire dans le DWG (statut DRY-RUN). En LIVE avec ÉCRITURE DWG, les attributs MARK sont mis à jour et les transformations appliquées en une transaction atomique ; les blocs sur calque verrouillé sont ignorés. La branche Excel exporte le tableau au format XLSX sans écrasement silencieux (horodatage) ; en Démo locale, le tri et le nommage sont simulés pour l’aperçu.',
+      },
+    ],
+    tip: 'Le nom est écrit dans l’attribut MARK de chaque référence de bloc (et non dans le nom de définition partagé du bloc) afin que chaque instance puisse porter un repère unique. Avant un lot important, vérifiez le tableau en Dry-run, puis contrôlez les blocs sur calques verrouillés ou sans attribut MARK.',
+    action: { label: 'Ouvrir le menu Templates', id: 'open-templates' },
+  },
+  {
     id: 'implantation-poteaux',
     title: 'Implantation poteaux (axes → blocs + Excel/tableau)',
     category: 'Sélection',

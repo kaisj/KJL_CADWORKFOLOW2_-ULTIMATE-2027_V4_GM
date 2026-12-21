@@ -129,6 +129,15 @@ function startServer({ simulated = false, requireToken = true, token = 'kjl_test
         if (p === '/api/v1/document/export-dxf') return send(200, { ok: true, simulated, simulation: Boolean(body.simulation), exported: !body.simulation, path: body.outputPath || 'C:\\CAD\\REAL_SITE.dxf' });
         if (p === '/api/v1/layers/audit') return send(200, { ok: true, simulated, count: 1, issues: [{ rule: 'LAY-01', handle: '5B9', severity: 'Majeure', msg: 'Entite sur DEFPOINTS' }] });
         if (p === '/api/v1/blocks/replace') return send(200, { ok: true, simulated, simulation: Boolean(body.simulation), count: (body.handles || []).length || 1, newBlock: body.newBlock });
+        if (p === '/api/v1/blocks/rename-selected') {
+          const items = Array.isArray(body.items) ? body.items : [];
+          return send(200, {
+            ok: true, simulated, simulation: Boolean(body.simulation), committed: !body.simulation,
+            count: items.length, updatedAttributes: items.length, createdAttributes: 0, transformed: items.length, skipped: 0,
+            modifiedHandles: items.map(it => it.handle),
+            items: items.map(it => ({ handle: it.handle, name: it.name, status: body.simulation ? 'DRY-RUN' : 'OK' })),
+          });
+        }
         if (p === '/api/v1/annotations/find-replace') return send(200, { ok: true, simulated, simulation: Boolean(body.simulation), count: 2, modifiedHandles: ['5B1'] });
         if (p === '/api/v1/annotations/audit') return send(200, { ok: true, simulated, count: 1, issues: [{ rule: 'ANN-02', handle: '5B3', severity: 'Mineure', msg: 'Hauteur < 15 mm' }] });
         if (p === '/api/v1/transaction/execute') return send(200, { ok: true, simulated, simulation: Boolean(body.simulation), committed: !body.simulation, count: (body.handles || []).length, status: 'Transaction C# OK' });
@@ -313,6 +322,46 @@ try {
       const interactiveReqs = real.received.filter(r => r.path === '/api/v1/selection/interactive');
       const lastInteractiveBody = JSON.parse(interactiveReqs[interactiveReqs.length - 1].body);
       assert.equal(lastInteractiveBody.message, 'Cliquez une polyligne :');
+
+      // block.renameSelected en Live réel : tri haut→bas/gauche→droite, payload items et sortie tableau/entités
+      const renameSrcEnts = [
+        { handle: 'B4', type: 'INSERT', layer: 'STRUCTURE', block: 'PT-A1', mark: 'OLD-4', x: 200, y: 300, z: 0, length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0, scale: 1 },
+        { handle: 'B2', type: 'INSERT', layer: 'STRUCTURE', block: 'PT-A1', mark: 'OLD-2', x: 50, y: 300, z: 0, length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0, scale: 1 },
+        { handle: 'B1', type: 'INSERT', layer: 'STRUCTURE', block: 'PT-B2', mark: '', x: 300, y: 100, z: 0, length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0, scale: 1 },
+        { handle: 'B3', type: 'INSERT', layer: 'STRUCTURE', block: 'PT-B2', mark: 'OLD-3', x: 20, y: 100, z: 0, length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0, scale: 1 },
+        { handle: 'L5', type: 'LINE', layer: 'STRUCTURE', block: '', mark: '', x: 0, y: 0, z: 0, length: 100, area: 0, color: '#fff', lt: 'Continuous', rot: 0 },
+      ];
+      const renameSrcNode = { id: 'srcRename', defId: 'core.watch', x: 0, y: 0, params: {}, bricks: [], state: 'idle', outputs: { value: { __type: 'SelectionSet', entities: renameSrcEnts, count: renameSrcEnts.length } }, inputs: {} };
+      const renameLiveNode = {
+        id: 'rnLive', defId: 'block.renameSelected', x: 200, y: 0,
+        params: { prefix: 'BLK-', suffix: '', start: 1, padding: 2, scale: 2, rotation: 90, offsetX: 10, offsetY: -5 },
+        bricks: [], state: 'idle', outputs: {}, inputs: {},
+      };
+      const renameLiveRes = await executeNodeAsync(
+        renameLiveNode,
+        [{ id: 'er1', from: 'srcRename', fromPort: 'value', to: 'rnLive', toPort: 'entities' }],
+        new Map([['srcRename', renameSrcNode], ['rnLive', renameLiveNode]]),
+        { entities: [], layers: INITIAL_LAYERS, simulation: true, bridgeSettings: cfg },
+      );
+      assert.equal(renameLiveRes.execSource, 'live-direct');
+      assert.equal(renameLiveRes.outputs.count, 4);
+      assert.equal(renameLiveRes.outputs.table.rows.length, 4);
+      assert.deepEqual(renameLiveRes.outputs.table.rows.map(r => r.Handle), ['B2', 'B4', 'B3', 'B1']);
+      assert.deepEqual(renameLiveRes.outputs.table.rows.map(r => r['Nouveau nom']), ['BLK-01', 'BLK-02', 'BLK-03', 'BLK-04']);
+      assert.ok(renameLiveRes.outputs.table.rows.every(r => r.Statut === 'DRY-RUN'));
+      assert.ok(String(renameLiveRes.outputs.status).includes('DRY-RUN LIVE'));
+      assert.deepEqual(renameLiveRes.outputs.entities.entities.map(e => e.handle), ['B2', 'B4', 'B3', 'B1']);
+      assert.deepEqual(renameLiveRes.outputs.entities.entities.map(e => e.mark), ['BLK-01', 'BLK-02', 'BLK-03', 'BLK-04']);
+      const renameReq = JSON.parse(real.received.filter(r => r.path === '/api/v1/blocks/rename-selected').pop().body);
+      assert.equal(renameReq.attributeTag, 'MARK');
+      assert.equal(renameReq.createMissingAttribute, true);
+      assert.equal(renameReq.simulation, true);
+      assert.deepEqual(renameReq.items.map(it => ({ handle: it.handle, name: it.name, dx: it.dx, dy: it.dy, scale: it.scale, rotation: it.rotation })), [
+        { handle: 'B2', name: 'BLK-01', dx: 10, dy: -5, scale: 2, rotation: 90 },
+        { handle: 'B4', name: 'BLK-02', dx: 10, dy: -5, scale: 2, rotation: 90 },
+        { handle: 'B3', name: 'BLK-03', dx: 10, dy: -5, scale: 2, rotation: 90 },
+        { handle: 'B1', name: 'BLK-04', dx: 10, dy: -5, scale: 2, rotation: 90 },
+      ]);
 
       // create.table en Live réel : point d'insertion demandé par /selection/point puis TABLE avec titre
       const srcTableNode = { id: 'srcT', defId: 'core.watch', x: 0, y: 0, params: {}, bricks: [], state: 'idle', outputs: { value: { __type: 'DataTable', rows: [{ X: 12.5, Y: 34.5 }] } }, inputs: {} };

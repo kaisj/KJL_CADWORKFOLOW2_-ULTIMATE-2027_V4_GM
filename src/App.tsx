@@ -378,6 +378,30 @@ function tplPoteauLayout(): Template {
     ],
   };
 }
+function tplRenommageBlocSelectionne(): Template {
+  const a = makeNode('doc.active', 40, 160);
+  const b = makeNode('sel.interactive', 310, 130, {
+    message: 'Sélectionnez les blocs dans AutoCAD — clic, fenêtre, capture, ALL (tout sélectionner), puis Entrée :',
+    selectionMode: 'Interactif AutoCAD (clic, fenêtre, capture, ALL)',
+  });
+  const g = makeNode('pipe.guard', 580, 130, { min: 1, max: 0, onFail: 'Bloquer' });
+  const r = makeNode('block.renameSelected', 850, 110, {
+    prefix: 'BLOC-', suffix: '', start: 1, padding: 2, scale: 1, rotation: 0, offsetX: 0, offsetY: 0,
+  });
+  const xl = makeNode('xl.export', 1160, 230, { 'in:path': 'C:\\Rapports\\renommage_blocs.xlsx' }, [makeBrick('io.noOverwrite', { suffix: 'horodatage' })]);
+  const w = makeNode('core.watch', 1160, 40);
+  return {
+    name: 'Renommage bloc sélectionné',
+    nodes: [a, b, g, r, xl, w],
+    edges: [
+      E(a.id, 'document', b.id, 'document'),
+      E(b.id, 'selection', g.id, 'entities'),
+      E(g.id, 'entities', r.id, 'entities'),
+      E(r.id, 'table', xl.id, 'entities'),
+      E(r.id, 'count', w.id, 'value'),
+    ],
+  };
+}
 function tplRenumberPt(): Template {
   const a = makeNode('doc.active', 40, 140);
   const b = makeNode('sel.byBlock', 320, 100, { prefix: 'PT-' }, [
@@ -2433,6 +2457,7 @@ export default function App() {
     { id: 'calepinage', label: 'Calepinage 5 m', group: 'Géométrie & BIM', desc: 'Divise un segment au pas de 5 unités avec numérotation automatique PT-1…', accent: '#c084fc', pinned: true, onSelect: () => loadTemplate(tplCalepinage()) },
     { id: 'polyline-vertices', label: 'Bloc aux sommets polyligne', group: 'Géométrie & BIM', desc: 'Lance une sélection interactive dans AutoCAD : cliquez la polyligne, extrait ses sommets et insère le bloc choisi avec l’échelle et la rotation définies (PT-A1 par défaut).', accent: '#f472b6', pinned: true, onSelect: () => loadTemplate(tplBlockAtPolylineVertices()) },
     { id: 'implantation-poteaux', label: 'Implantation poteaux', group: 'Géométrie & BIM', desc: 'Sélection interactive des axes dans AutoCAD (clic, fenêtre, capture, ALL…), détection de toutes les intersections, insertion du bloc poteau (COL-300 par défaut), export Excel et tableau AutoCAD natif.', accent: '#f97316', pinned: true, onSelect: () => loadTemplate(tplPoteauLayout()) },
+    { id: 'rename-selected-block', label: 'Renommage bloc sélectionné', group: 'Géométrie & BIM', desc: 'Sélection interactive des blocs dans AutoCAD (clic, fenêtre, capture, ALL ou tout le dessin), nommage automatique MARK de gauche à droite et de haut en bas, avec préfixe, suffixe, échelle, rotation et décalage X/Y au point de base.', accent: '#f472b6', pinned: true, onSelect: () => loadTemplate(tplRenommageBlocSelectionne()) },
     { id: 'renumber-pt', label: 'Renuméroter repères PT', group: 'Géométrie & BIM', desc: 'Trie les blocs PT- par X, renumérote MARK en PT-201… et exporte le tableau avec horodatage.', accent: '#fbbf24', onSelect: () => loadTemplate(tplRenumberPt()) },
     { id: 'quantity', label: 'Métré / Quantités BIM', group: 'Géométrie & BIM', desc: 'Calcule linéiques, surfaces et quantités par calque puis exporte vers Excel.', accent: '#38bdf8', onSelect: () => loadTemplate(tplQuantity()) },
   ];

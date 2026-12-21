@@ -107,6 +107,14 @@ export const BRIDGE_ENDPOINTS: BridgeEndpointSpec[] = [
     sampleBody: JSON.stringify({ renames: [{ oldName: 'OLD_BLOC', newName: 'STD_BLOC' }], simulation: true }, null, 2),
   },
   {
+    id: 'blockRenameSelected', method: 'POST', path: '/api/v1/blocks/rename-selected', label: 'Renommer blocs sélectionnés',
+    desc: 'Attribue un nom séquentiel à l’attribut MARK de chaque bloc (INSERT) sélectionné et applique échelle, rotation et décalage X/Y autour de son point de base.',
+    sampleBody: JSON.stringify({
+      items: [{ handle: '5B1', name: 'BLOC-01', dx: 0, dy: 0, scale: 1, rotation: 0 }],
+      attributeTag: 'MARK', createMissingAttribute: true, skipLocked: true, simulation: true,
+    }, null, 2),
+  },
+  {
     id: 'annoFindReplace', method: 'POST', path: '/api/v1/annotations/find-replace', label: 'Rechercher/Remplacer texte',
     desc: 'TEXT, MTEXT et attributs de blocs (protégé par simulation).',
     sampleBody: JSON.stringify({ handles: [], find: 'PT-', replace: 'PT-NEW-', simulation: true }, null, 2),
@@ -1077,6 +1085,18 @@ export function simulateBridgeCall(
     case '/api/v1/blocks/rename': {
       const list = Array.isArray(req.renames) ? req.renames : [];
       data = { ok: true, simulated: true, simulation: true, committed: false, count: list.length, renamed: list, elapsedMs };
+      break;
+    }
+    case '/api/v1/blocks/rename-selected': {
+      const items = Array.isArray(req.items) ? req.items : [];
+      data = {
+        ok: true, simulated: true, simulation: true, committed: false, count: items.length,
+        updatedAttributes: items.length, createdAttributes: 0, transformed: items.length,
+        items: items.map((it: { handle?: string; name?: string }) => ({
+          handle: String(it.handle || ''), name: String(it.name || ''), status: 'DRY-RUN',
+        })),
+        elapsedMs,
+      };
       break;
     }
     case '/api/v1/transaction/execute':

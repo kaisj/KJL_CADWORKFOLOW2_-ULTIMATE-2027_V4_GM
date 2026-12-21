@@ -51,6 +51,74 @@ const pt = (v: unknown, fallback = { x: 250, y: 180, z: 0 }) => {
 const sel = (list: CadEnt[]) => ({ __type: 'SelectionSet', entities: list, count: list.length });
 const isObj = (v: unknown): v is Record<string, unknown> => Boolean(v && typeof v === 'object' && !Array.isArray(v));
 
+interface BlockRenameConfig {
+  prefix: string; suffix: string; start: number; padding: number;
+  scale: number; rotation: number; offsetX: number; offsetY: number;
+}
+function readBlockRenameConfig(prm: Record<string, string | number | boolean>): BlockRenameConfig {
+  const scale = num(prm.scale, 1);
+  if (!(scale > 0)) throw new Error('Facteur d’échelle invalide : saisissez une valeur > 0.');
+  return {
+    prefix: String(prm.prefix ?? 'BLOC-'),
+    suffix: String(prm.suffix ?? ''),
+    start: Math.trunc(num(prm.start, 1)),
+    padding: Math.max(1, Math.min(8, Math.trunc(num(prm.padding, 2)))),
+    scale,
+    rotation: num(prm.rotation, 0),
+    offsetX: num(prm.offsetX, 0),
+    offsetY: num(prm.offsetY, 0),
+  };
+}
+function formatBlockRename(cfg: BlockRenameConfig, index: number): string {
+  return `${cfg.prefix}${String(cfg.start + index).padStart(cfg.padding, '0')}${cfg.suffix}`;
+}
+/** Tri de lecture : lignes de haut en bas (Y décroissant), puis gauche → droite (X croissant). */
+function sortBlocksForReading(list: CadEnt[]): CadEnt[] {
+  return [...list].sort((a, b) =>
+    (b.y - a.y) || (a.x - b.x) || String(a.handle || '').localeCompare(String(b.handle || '')));
+}
+function buildBlockRenameRows(
+  blocks: CadEnt[], names: string[], cfg: BlockRenameConfig, details: Record<string, unknown>[],
+  statusDefault: string,
+): { __type: 'DataTable'; rows: Record<string, string | number>[] } {
+  return {
+    __type: 'DataTable',
+    rows: blocks.map((e, i) => {
+      const det = isObj(details[i]) ? details[i] : {};
+      const skipped = /ignore|skipp|sans mark/i.test(String(det.status || ''));
+      const rawStatus = String(det.status || statusDefault);
+      return {
+        'N°': i + 1,
+        Handle: e.handle,
+        'Ancien nom': e.mark || '',
+        'Nouveau nom': skipped ? (e.mark || '') : names[i],
+        Bloc: e.block || '',
+        Calque: e.layer,
+        X: skipped ? e.x : e.x + cfg.offsetX,
+        Y: skipped ? e.y : e.y + cfg.offsetY,
+        'Échelle': skipped ? (e.scale ?? 1) : Math.round(((e.scale ?? 1) * cfg.scale) * 10000) / 10000,
+        Rotation: skipped ? e.rot : Math.round((e.rot + cfg.rotation) * 100) / 100,
+        Statut: rawStatus,
+      };
+    }),
+  };
+}
+function applyBlockRenameLocally(
+  blocks: CadEnt[], names: string[], cfg: BlockRenameConfig, status: string,
+): { entities: CadEnt[]; table: { __type: 'DataTable'; rows: Record<string, string | number>[] } } {
+  const details = blocks.map(() => ({ status }));
+  const table = buildBlockRenameRows(blocks, names, cfg, details, status);
+  const entities = blocks.map((e, i) => ({
+    ...e,
+    mark: names[i],
+    x: Math.round((e.x + cfg.offsetX) * 1000) / 1000,
+    y: Math.round((e.y + cfg.offsetY) * 1000) / 1000,
+    rot: Math.round((e.rot + cfg.rotation) * 100) / 100,
+    scale: Math.round(((e.scale ?? 1) * cfg.scale) * 10000) / 10000,
+  }));
+  return { entities, table };
+}
+
 const ACI_HEX: Record<number, string> = {
   1: '#f87171', 2: '#fde047', 3: '#4ade80', 4: '#22d3ee', 5: '#60a5fa', 6: '#f472b6', 7: '#e2e8f0',
   30: '#fb923c', 40: '#fbbf24', 80: '#a3e635',
@@ -315,6 +383,18 @@ async function tryExecuteLive(
     return { outputs: { status: ctx.simulation ? 'REGEN (dry-run live)' : 'REGEN envoyé à AutoCAD' }, source: src };
   }
   if (id === 'sel.interactive') {
+    const mode = String(prm.selectionMode || '').trim();
+    if (/^tout\b/i.test(mode)) {
+      const r = await callWithRetry(settings, 'POST', '/api/v1/selection/query', {
+        space: 'Model', limit: 5000, ...bOpts,
+      }, bricks);
+      const d = isObj(r.data) ? r.data : {};
+      const list = (Array.isArray(d.entities) ? d.entities : []).map(x => mapDtoToCadEnt(x as Record<string, unknown>));
+      return {
+        outputs: { selection: sel(list), status: `Sélection « Tout le dessin » : ${list.length} entité(s)` },
+        source: src,
+      };
+    }
     // Une seule tentative et un délai large : l'utilisateur doit cliquer dans AutoCAD sans être relancé ni coupé.
     const r = await callWithRetry(settings, 'POST', '/api/v1/selection/interactive', {
       message: String(prm.message || 'Sélectionnez les entités dans AutoCAD :'),
@@ -414,6 +494,51 @@ async function tryExecuteLive(
     }, bricks);
     const d = isObj(r.data) ? r.data : {};
     return { outputs: { count: Number(d.count ?? 0) }, source: src };
+  }
+  if (id === 'block.renameSelected') {
+    if (!firstEnts.length) throw new Error('Aucune entité en entrée : sélectionnez des blocs dans AutoCAD.');
+    const blocks = firstEnts.filter(e => /^INSERT$/i.test(String(e.type || '')));
+    if (!blocks.length) throw new Error('Aucun bloc (INSERT) trouvé dans la sélection.');
+    const cfg = readBlockRenameConfig(prm);
+    const sorted = sortBlocksForReading(blocks);
+    const names = sorted.map((_, i) => formatBlockRename(cfg, i));
+    const items = sorted.map((e, i) => ({
+      handle: e.handle, name: names[i], dx: cfg.offsetX, dy: cfg.offsetY,
+      scale: cfg.scale, rotation: cfg.rotation,
+    }));
+    const r = await callWithRetry(settings, 'POST', '/api/v1/blocks/rename-selected', {
+      items,
+      attributeTag: 'MARK',
+      createMissingAttribute: true,
+      skipLocked: bOpts.skipLocked !== false,
+      simulation: ctx.simulation,
+    }, bricks);
+    const d = isObj(r.data) ? r.data : {};
+    const details = Array.isArray(d.items) ? (d.items as Record<string, unknown>[]) : [];
+    const table = buildBlockRenameRows(sorted, names, cfg, details, ctx.simulation ? 'DRY-RUN' : 'OK');
+    const entities = sorted.map((e, i) => {
+      const det = isObj(details[i]) ? details[i] : {};
+      if (/ignore|skipp|sans mark/i.test(String(det.status || ''))) return e;
+      return {
+        ...e,
+        mark: names[i],
+        x: Math.round((e.x + cfg.offsetX) * 1000) / 1000,
+        y: Math.round((e.y + cfg.offsetY) * 1000) / 1000,
+        rot: Math.round((e.rot + cfg.rotation) * 100) / 100,
+        scale: Math.round(((e.scale ?? 1) * cfg.scale) * 10000) / 10000,
+      };
+    });
+    const ignored = sorted.length - entities.filter((_, i) => !/ignore|skipp|sans mark/i.test(String((isObj(details[i]) ? details[i] : {}).status || ''))).length;
+    const last = names[names.length - 1];
+    return {
+      outputs: {
+        table,
+        count: Number(d.count ?? (sorted.length - ignored)),
+        status: `${ctx.simulation ? 'DRY-RUN LIVE' : 'LIVE'} : ${names.length - ignored} bloc(s) renommé(s)${ignored ? ` · ${ignored} ignoré(s)` : ''} — ${names[0]} … ${last}${ctx.simulation ? ' (aucune écriture)' : ''}`,
+        entities: sel(entities),
+      },
+      source: src,
+    };
   }
   if (id === 'anno.findReplace') {
     const r = await callWithRetry(settings, 'POST', '/api/v1/annotations/find-replace', {
@@ -836,12 +961,21 @@ function executeCoreLocal(
     case 'sel.interactive': {
       const blocked = new Set(layers.filter(l => l.locked || l.frozen).map(l => l.name.toUpperCase()));
       const msg = String(prm.message || '');
+      const mode = String(prm.selectionMode || '').trim();
+      if (/^tout\b/i.test(mode)) {
+        out.selection = sel(applyRegexOpt(ents));
+        out.status = `Sélection « Tout le dessin » (démo) : ${asEnts(out.selection).length} entité(s)`;
+        break;
+      }
       const wantsAxes = /axe|poteau|intersection|implantation/i.test(msg);
+      const wantsBlocks = /bloc|block|renomm/i.test(msg);
       let picked: CadEnt[] = [];
       if (wantsAxes) {
         const axisLike = ents.filter(e => /^(LINE|.*POLYLINE)$/i.test(e.type) && !blocked.has(e.layer.toUpperCase()));
         const onAxisLayer = axisLike.filter(e => /AXE|POTEAU/i.test(e.layer));
         picked = onAxisLayer.length ? onAxisLayer : axisLike.slice(0, 4);
+      } else if (wantsBlocks) {
+        picked = ents.filter(e => /^INSERT$/i.test(e.type) && !blocked.has(e.layer.toUpperCase()));
       } else {
         const pickedPoly = ents.find(e => /POLYLINE/i.test(e.type) && Array.isArray(e.points) && e.points.length > 0 && !blocked.has(e.layer.toUpperCase()));
         picked = pickedPoly ? [pickedPoly] : ents.filter(e => e.layer === 'STRUCTURE').slice(0, 1);
@@ -1138,6 +1272,21 @@ function executeCoreLocal(
     case 'block.attributes': case 'anno.numbering': out.table = { __type: 'DataTable', rows: firstEntInput().filter(e => e.block || e.mark).map((e, i) => ({ Handle: e.handle, MARK: id === 'anno.numbering' ? `${inp.prefix || 'PT-'}${201 + i}` : (e.mark || '—'), Block: e.block || '—', Layer: e.layer, X: Math.round(e.x), Y: Math.round(e.y) })) }; break;
     case 'block.unused': out.blocks = BLOCK_ROWS.filter(b => b.unused).map(b => b.name); break;
     case 'block.replace': out.count = firstEntInput().filter(e => e.block).length; break;
+    case 'block.renameSelected': {
+      const src = firstEntInput();
+      if (!src.length) throw new Error('Aucune entité en entrée : sélectionnez des blocs dans AutoCAD.');
+      const blocks = src.filter(e => /^INSERT$/i.test(e.type));
+      if (!blocks.length) throw new Error('Aucun bloc (INSERT) trouvé dans la sélection.');
+      const cfg = readBlockRenameConfig(prm);
+      const sorted = sortBlocksForReading(blocks);
+      const names = sorted.map((_, i) => formatBlockRename(cfg, i));
+      const done = applyBlockRenameLocally(sorted, names, cfg, 'DÉMO');
+      out.table = done.table;
+      out.count = done.entities.length;
+      out.status = `Renommage (démo) : ${done.entities.length} bloc(s) — ${names[0]} … ${names[names.length - 1]}`;
+      out.entities = sel(done.entities);
+      break;
+    }
     case 'anno.findReplace': { const f = String(inp.find || 'PT-'); out.count = firstEntInput().filter(e => (e.text || e.mark || '').includes(f)).length; break; }
     case 'anno.audit': out.issues = (hasEntInput ? firstEntInput() : ents).filter(e => e.type === 'TEXT' && ((e.hText || 25) < 15 || !e.text)).map(e => ({ handle: e.handle, msg: !e.text ? 'Texte vide' : `Hauteur ${e.hText} < standard 25`, severity: 'Mineure' })); break;
     case 'core.count': out.count = (inp.list && typeof inp.list === 'object' && Array.isArray((inp.list as { entities?: unknown }).entities)) ? ((inp.list as { entities: unknown[] }).entities.length) : Array.isArray(inp.list) ? inp.list.length : asEnts(inp.list).length || asList(inp.list).length; break;

@@ -838,6 +838,149 @@ try {
     assert.ok(bridgeSrc.includes('bulge: toFiniteNumber(p.bulge, 0)'), 'le mapper DTO doit préserver le bulge des sommets');
   });
 
+  await test('Template renommage bloc sélectionné : sélection interactive, tri haut→bas/gauche→droite, MARK + transformations (démo)', async () => {
+    const def = cat.nodeDef('block.renameSelected');
+    assert.equal(def.code, 'Block.RenameSelected');
+    assert.deepEqual(def.params.map(p => p.key), ['prefix', 'suffix', 'start', 'padding', 'scale', 'rotation', 'offsetX', 'offsetY']);
+    assert.ok(cat.nodeDef('sel.interactive').params.some(p => p.key === 'selectionMode' && (p.options || []).some(o => /Tout le dessin/i.test(o))), 'le nœud sélection interactive doit proposer le mode Tout le dessin');
+
+    const mkNode = (id, defId, params = {}, bricks = []) => ({ id, defId, x: 0, y: 0, params, bricks, state: 'idle', outputs: {}, inputs: {} });
+    const mkEnt = (o) => ({
+      handle: 'H', type: 'INSERT', layer: 'STRUCTURE', block: 'PT-A1', mark: '', x: 0, y: 0, z: 0,
+      length: 0, area: 0, color: '#fff', lt: 'Continuous', rot: 0, scale: 1, ...o,
+    });
+    const baseCtx = { entities: cat.INITIAL_ENTITIES, layers: cat.INITIAL_LAYERS, simulation: true };
+
+    // 1. Tri de lecture : haut → bas (Y décroissant) puis gauche → droite (X croissant), non-INSERT filtrés
+    const blocks = [
+      mkEnt({ handle: 'H4', x: 200, y: 300, mark: 'OLD-4', block: 'PT-A1' }),
+      mkEnt({ handle: 'H2', x: 50, y: 300, mark: 'OLD-2', block: 'PT-A1' }),
+      mkEnt({ handle: 'H1', x: 300, y: 100, mark: '', block: 'PT-B2' }),
+      mkEnt({ handle: 'H3', x: 20, y: 100, mark: 'OLD-3', block: 'PT-B2' }),
+      mkEnt({ handle: 'L1', type: 'LINE', block: '', mark: '', x: 0, y: 0 }),
+    ];
+    const src = mkNode('src', 'sel.all');
+    src.outputs = { selection: { __type: 'SelectionSet', entities: blocks, count: blocks.length } };
+    const rename = mkNode('rn', 'block.renameSelected', {
+      prefix: 'BLK-', suffix: '-A', start: 5, padding: 2, scale: 2, rotation: 90, offsetX: 10, offsetY: -5,
+    });
+    const r = executeNode(
+      rename,
+      [{ id: 'e1', from: 'src', fromPort: 'selection', to: 'rn', toPort: 'entities' }],
+      new Map([['src', src], ['rn', rename]]),
+      baseCtx,
+    );
+    assert.equal(r.count, 4, 'seules les références INSERT doivent être renommées');
+    assert.deepEqual(r.table.rows.map(row => row.Handle), ['H2', 'H4', 'H3', 'H1']);
+    assert.deepEqual(r.table.rows.map(row => row['Nouveau nom']), ['BLK-05-A', 'BLK-06-A', 'BLK-07-A', 'BLK-08-A']);
+    assert.deepEqual(r.table.rows.map(row => row['Ancien nom']), ['OLD-2', 'OLD-4', 'OLD-3', '']);
+    assert.deepEqual(Object.keys(r.table.rows[0]), ['N°', 'Handle', 'Ancien nom', 'Nouveau nom', 'Bloc', 'Calque', 'X', 'Y', 'Échelle', 'Rotation', 'Statut']);
+    assert.deepEqual(r.table.rows[0], {
+      'N°': 1, Handle: 'H2', 'Ancien nom': 'OLD-2', 'Nouveau nom': 'BLK-05-A', Bloc: 'PT-A1', Calque: 'STRUCTURE',
+      X: 60, Y: 295, 'Échelle': 2, Rotation: 90, Statut: 'DÉMO',
+    });
+    assert.deepEqual(r.entities.entities.map(e => e.handle), ['H2', 'H4', 'H3', 'H1']);
+    assert.deepEqual(r.entities.entities.map(e => e.mark), ['BLK-05-A', 'BLK-06-A', 'BLK-07-A', 'BLK-08-A']);
+    assert.ok(r.entities.entities.every(e => e.x % 1 === 0 && e.rot === 90 && e.scale === 2));
+    assert.equal(r.entities.entities[0].x, 60);
+    assert.equal(r.entities.entities[0].y, 295);
+    assert.ok(String(r.status).includes('BLK-05-A') && String(r.status).includes('BLK-08-A'));
+
+    // 2. Validations : échelle invalide, aucune entité, aucun bloc
+    const badScale = mkNode('bad', 'block.renameSelected', { scale: 0 });
+    assert.throws(
+      () => executeNode(badScale, [{ id: 'e2', from: 'src', fromPort: 'selection', to: 'bad', toPort: 'entities' }], new Map([['src', src], ['bad', badScale]]), baseCtx),
+      /Facteur d’échelle invalide/,
+    );
+    const lineOnly = mkNode('lineSrc', 'sel.all');
+    lineOnly.outputs = { selection: { __type: 'SelectionSet', entities: [blocks[4]], count: 1 } };
+    const noBlock = mkNode('noBlock', 'block.renameSelected', {});
+    assert.throws(
+      () => executeNode(noBlock, [{ id: 'e3', from: 'lineSrc', fromPort: 'selection', to: 'noBlock', toPort: 'entities' }], new Map([['lineSrc', lineOnly], ['noBlock', noBlock]]), baseCtx),
+      /Aucun bloc/,
+    );
+    assert.throws(
+      () => executeNode(noBlock, [], new Map([['noBlock', noBlock]]), baseCtx),
+      /Aucune entité/,
+    );
+
+    // 3. Sélection interactive démo : blocs uniquement + mode Tout le dessin
+    const selEnts = cat.INITIAL_ENTITIES;
+    const selBlocs = mkNode('selBlocs', 'sel.interactive', {
+      message: 'Sélectionnez les blocs dans AutoCAD — clic, fenêtre, capture, ALL (tout sélectionner), puis Entrée :',
+      selectionMode: 'Interactif AutoCAD (clic, fenêtre, capture, ALL)',
+    });
+    const selRes = executeNode(selBlocs, [], new Map([['selBlocs', selBlocs]]), baseCtx);
+    const expectedInserts = selEnts.filter(e => e.type === 'INSERT');
+    assert.equal(selRes.selection.entities.length, expectedInserts.length);
+    assert.ok(selRes.selection.entities.every(e => e.type === 'INSERT'), 'la sélection interactive démo des blocs ne doit retenir que les INSERT');
+    const selAllMode = mkNode('selAllMode', 'sel.interactive', {
+      message: 'Sélectionnez les blocs dans AutoCAD :',
+      selectionMode: 'Tout le dessin (ALL automatique)',
+    });
+    const selAllRes = executeNode(selAllMode, [], new Map([['selAllMode', selAllMode]]), baseCtx);
+    assert.equal(selAllRes.selection.entities.length, selEnts.length);
+    assert.ok(String(selAllRes.status).includes('Tout le dessin'));
+
+    // 4. Chaîne complète du template en démo : sélection → garde → renommage → Excel → observation
+    const doc = mkNode('doc', 'doc.active');
+    const sel = mkNode('sel', 'sel.interactive', {
+      message: 'Sélectionnez les blocs dans AutoCAD — clic, fenêtre, capture, ALL (tout sélectionner), puis Entrée :',
+      selectionMode: 'Interactif AutoCAD (clic, fenêtre, capture, ALL)',
+    });
+    const guard = mkNode('guard', 'pipe.guard', { min: 1, max: 0, onFail: 'Bloquer' });
+    const rnDemo = mkNode('rnDemo', 'block.renameSelected', {
+      prefix: 'BLOC-', suffix: '', start: 1, padding: 2, scale: 1, rotation: 0, offsetX: 0, offsetY: 0,
+    });
+    const xl = mkNode('xl', 'xl.export', { 'in:path': 'C:\\Rapports\\renommage_blocs.xlsx' }, [makeBrick('io.noOverwrite', { suffix: 'horodatage' })]);
+    const watch = mkNode('watch', 'core.watch');
+    const edges = [
+      { id: 'c1', from: 'doc', fromPort: 'document', to: 'sel', toPort: 'document' },
+      { id: 'c2', from: 'sel', fromPort: 'selection', to: 'guard', toPort: 'entities' },
+      { id: 'c3', from: 'guard', fromPort: 'entities', to: 'rnDemo', toPort: 'entities' },
+      { id: 'c4', from: 'rnDemo', fromPort: 'table', to: 'xl', toPort: 'entities' },
+      { id: 'c5', from: 'rnDemo', fromPort: 'count', to: 'watch', toPort: 'value' },
+    ];
+    const byId = new Map([doc, sel, guard, rnDemo, xl, watch].map(n => [n.id, n]));
+    doc.outputs = executeNode(doc, edges, byId, baseCtx);
+    sel.outputs = executeNode(sel, edges, byId, baseCtx);
+    guard.outputs = executeNode(guard, edges, byId, baseCtx);
+    rnDemo.outputs = executeNode(rnDemo, edges, byId, baseCtx);
+    assert.equal(rnDemo.outputs.count, expectedInserts.length);
+    assert.equal(rnDemo.outputs.table.rows.length, expectedInserts.length);
+    assert.equal(rnDemo.outputs.table.rows[0]['Nouveau nom'], 'BLOC-01');
+    assert.equal(rnDemo.outputs.table.rows[expectedInserts.length - 1]['Nouveau nom'], `BLOC-${String(expectedInserts.length).padStart(2, '0')}`);
+    assert.ok(rnDemo.outputs.entities.entities.every(e => /^BLOC-\d{2}$/.test(e.mark)));
+    const sortedYs = rnDemo.outputs.entities.entities.map(e => e.y);
+    assert.ok(sortedYs.every((y, i) => i === 0 || sortedYs[i - 1] >= y), 'les blocs doivent être ordonnés de haut en bas');
+    xl.outputs = executeNode(xl, edges, byId, baseCtx);
+    assert.equal(xl.outputs.rows, expectedInserts.length);
+    assert.equal(xl.outputs.table.rows[0]['Nouveau nom'], 'BLOC-01');
+    assert.ok(String(xl.outputs.workbook).includes('renommage_blocs'));
+    watch.outputs = executeNode(watch, edges, byId, baseCtx);
+    assert.equal(watch.outputs.value, expectedInserts.length);
+
+    // 5. Vérifications statiques Bridge C#, contrat, route HTTP, proxy Flask, client TS, template & aide
+    const cadServiceSrc = fs.readFileSync('autocad_plugin/KJLAutomationStudioBridge/Services/CadBridgeService.cs', 'utf8');
+    assert.ok(cadServiceSrc.includes('public Dictionary<string, object> RenameSelectedBlocks'), 'CadBridgeService doit exposer RenameSelectedBlocks');
+    assert.ok(cadServiceSrc.includes('Matrix3d.Scaling(scale, basePt)') && cadServiceSrc.includes('Matrix3d.Rotation(rotation * Math.PI / 180.0, Vector3d.ZAxis, basePt)'), 'les transformations doivent être appliquées autour du point de base');
+    assert.ok(cadServiceSrc.includes('new AttributeReference()') && cadServiceSrc.includes('br.AttributeCollection.AppendAttribute(newAtt)'), 'l’attribut MARK doit être créé s’il est absent');
+    const contractsSrc = fs.readFileSync('autocad_plugin/KJLAutomationStudioBridge/Core/BridgeContracts.cs', 'utf8');
+    assert.ok(contractsSrc.includes('RenameSelectedBlocks(Dictionary<string, object> req)'), 'ICadBridgeService doit déclarer RenameSelectedBlocks');
+    const httpSrc = fs.readFileSync('autocad_plugin/KJLAutomationStudioBridge/Core/LoopbackHttpServer.cs', 'utf8');
+    assert.ok(httpSrc.includes('/api/v1/blocks/rename-selected') && httpSrc.includes('_cad.RenameSelectedBlocks(req)'), 'la route POST /api/v1/blocks/rename-selected doit être servie');
+    const pySrc = fs.readFileSync('backend/bridge_deployer.py', 'utf8');
+    assert.ok(pySrc.includes('"/api/v1/blocks/rename-selected"'), 'le proxy Flask doit autoriser /api/v1/blocks/rename-selected');
+    const catSrc = fs.readFileSync('src/catalog.ts', 'utf8');
+    assert.ok(catSrc.includes("id: 'block.renameSelected'") && catSrc.includes("par('selectionMode'"), 'le catalogue doit exposer le nœud et le mode de sélection');
+    const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+    assert.ok(appSrc.includes('function tplRenommageBlocSelectionne') && appSrc.includes("id: 'rename-selected-block'") && appSrc.includes("makeNode('block.renameSelected'"), 'le template renommage bloc sélectionné doit exister et être référencé dans le menu');
+    const helpSrc = fs.readFileSync('src/help/helpData.ts', 'utf8');
+    assert.ok(helpSrc.includes("id: 'renommage-bloc-selectionne'"), 'un guide d’aide doit documenter le template');
+    const bridgeSrc = fs.readFileSync('src/bridge/bridgeClient.ts', 'utf8');
+    assert.ok(bridgeSrc.includes("path: '/api/v1/blocks/rename-selected'"), 'le client bridge doit lister l’endpoint rename-selected');
+  });
+
   console.log(`\n✓ Tous les tests Phase 3 ont réussi (${passed}/${passed}).\n`);
 } finally {
   fs.rmSync(outdir, { recursive: true, force: true });

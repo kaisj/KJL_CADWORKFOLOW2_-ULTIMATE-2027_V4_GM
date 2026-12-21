@@ -52,6 +52,7 @@ namespace KJL.AutomationStudio.Bridge.Tests
             public Dictionary<string, object> GetBlocks() { return new Dictionary<string, object> { { "ok", true }, { "count", 0 }, { "blocks", new object[0] } }; }
             public Dictionary<string, object> ReplaceBlocks(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "count", 0 } }; }
             public Dictionary<string, object> RenameBlocks(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "count", 0 }, { "renamed", new object[0] } }; }
+            public Dictionary<string, object> RenameSelectedBlocks(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "count", 0 }, { "items", new object[0] } }; }
             public Dictionary<string, object> QuerySelection(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "totalMatched", 0 }, { "entities", new object[0] } }; }
             public Dictionary<string, object> InteractiveSelection(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "status", "ok" }, { "entities", new object[0] } }; }
             public Dictionary<string, object> PickPoint(Dictionary<string, object> req) { return new Dictionary<string, object> { { "ok", true }, { "simulated", false }, { "cancelled", false }, { "status", "Point selectionne" }, { "x", 12.5 }, { "y", 34.5 }, { "z", 0.0 } }; }
