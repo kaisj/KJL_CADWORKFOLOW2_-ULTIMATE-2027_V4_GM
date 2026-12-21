@@ -472,14 +472,21 @@ export default function App() {
     if (action === 'open-bridge') { setMode('bridge'); return; }
     if (action === 'open-projects') { setShowProjectModal(true); return; }
     if (action === 'open-sim-speed') { setShowTheme(false); setShowTemplates(false); setShowSimSpeed(true); return; }
+    if (action === 'open-miner') { setMode('workflow'); setBottomTab('miner'); setIsBottomOpen(true); return; }
+    if (action === 'open-twin') { setMode('workflow'); setBottomTab('twin'); setIsBottomOpen(true); return; }
+    if (action === 'open-diagnostic') { setMode('workflow'); setBottomTab('diagnostic'); setIsBottomOpen(true); return; }
+    if (action === 'open-qa-studio') { setMode('qaqc'); return; }
+    if (action === 'open-blocks-studio') { setMode('blocks'); return; }
     if (action === 'fit-view') { setMode('workflow'); fitView(); return; }
-    if (action === 'start-tour-welcome' || action === 'start-tour-live' || action === 'start-tour-debug') {
+    if (action === 'start-tour-welcome' || action === 'start-tour-live' || action === 'start-tour-debug' || action === 'start-tour-smart') {
       setMode('workflow');
       if (action === 'start-tour-welcome') {
         workspacePrefs.update({ leftCollapsed: false, rightCollapsed: false });
         setActiveTourId('welcome');
       } else if (action === 'start-tour-live') {
         setActiveTourId('live-bridge');
+      } else if (action === 'start-tour-smart') {
+        setActiveTourId('smart');
       } else {
         setActiveTourId('debugger');
       }
@@ -2606,7 +2613,7 @@ export default function App() {
       {/* ---------- BODY ---------- */}
       <div className="flex-1 flex min-h-0">
         {/* rail */}
-        <nav className="w-[58px] shrink-0 bg-[#0b1220] border-r border-slate-800/90 flex flex-col items-center py-2 gap-1 z-20 overflow-y-auto">
+        <nav data-tour="rail-studios" className="w-[58px] shrink-0 bg-[#0b1220] border-r border-slate-800/90 flex flex-col items-center py-2 gap-1 z-20 overflow-y-auto">
           {railItems.map(r => (
             <button key={r.mode} title={r.label + (r.mode === 'workflow' ? ' (Mode B)' : r.mode === 'bridge' ? ' (Compiler, vérifier & déployer 2015–2027)' : ' (Mode A — outil autonome)')} onClick={() => setMode(r.mode)}
               className={`kjl-rail-btn ${mode === r.mode ? 'is-active' : ''}`}>
@@ -3530,7 +3537,7 @@ export default function App() {
             />
           )}
           <div style={isBottomOpen ? { height: prefs.bottomHeight } : undefined} className={`shrink-0 bg-[#090f1c] flex flex-col ${isBottomOpen ? '' : 'h-9 border-t border-slate-800'}`}>
-            <div className="flex items-center gap-1 px-2 h-9 shrink-0 overflow-x-auto">
+            <div data-tour="bottom-tabs" className="flex items-center gap-1 px-2 h-9 shrink-0 overflow-x-auto">
               {(() => {
                 const liveIssues = computeWorkflowIssues(nodes, edges, workflowVars, subWorkflows);
                 const errCount = liveIssues.filter(i => i.severity === 'error').length;

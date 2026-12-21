@@ -82,6 +82,13 @@ const SHORTCUT_GROUPS: ('Tous' | HelpShortcut['group'])[] = [
   'Outils',
 ];
 
+function tourActionId(tourId: string): HelpActionId {
+  if (tourId === 'welcome') return 'start-tour-welcome';
+  if (tourId === 'live-bridge') return 'start-tour-live';
+  if (tourId === 'smart') return 'start-tour-smart';
+  return 'start-tour-debug';
+}
+
 function StatusIcon({ statusKey }: { statusKey: string }) {
   if (statusKey === 'running') return <Loader2 size={9} className="animate-spin shrink-0" />;
   if (statusKey === 'success') return <CheckCircle2 size={9} className="shrink-0" />;
@@ -158,6 +165,7 @@ export function HelpCenter({
       || g.summary.toLowerCase().includes(q)
       || g.category.toLowerCase().includes(q)
       || g.keywords.some(k => k.includes(q))
+      || (g.tip ? g.tip.toLowerCase().includes(q) : false)
       || g.steps.some(s => s.title.toLowerCase().includes(q) || s.body.toLowerCase().includes(q)),
     );
   }, [q]);
@@ -184,7 +192,9 @@ export function HelpCenter({
   const filteredStatuses = useMemo(() => {
     if (!q) return HELP_STATUS_BADGES;
     return HELP_STATUS_BADGES.filter(s =>
-      s.label.toLowerCase().includes(q) || s.description.toLowerCase().includes(q),
+      s.label.toLowerCase().includes(q)
+      || s.description.toLowerCase().includes(q)
+      || s.actionHint.toLowerCase().includes(q),
     );
   }, [q]);
 
@@ -252,7 +262,7 @@ export function HelpCenter({
                 data-help-search="1"
                 value={query}
                 onChange={e => setQuery(e.target.value)}
-                placeholder="Rechercher un guide, joker, F9…"
+                placeholder="Rechercher un guide, miner, joker, F9…"
                 className="kjl-help-input w-full pl-8 pr-7 py-1.5 rounded-lg text-[12px] outline-none"
               />
               {query && (
@@ -681,11 +691,7 @@ export function HelpCenter({
                 <div className="divide-y divide-[var(--kjl-border)] border-t border-b border-[var(--kjl-border)]">
                   {HELP_TOURS.map(tour => {
                     const done = tourDoneSet.has(tour.id);
-                    const actionId: HelpActionId = tour.id === 'welcome'
-                      ? 'start-tour-welcome'
-                      : tour.id === 'live-bridge'
-                        ? 'start-tour-live'
-                        : 'start-tour-debug';
+                    const actionId: HelpActionId = tourActionId(tour.id);
                     return (
                       <div key={tour.id} className="py-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                         <div className="min-w-0">
