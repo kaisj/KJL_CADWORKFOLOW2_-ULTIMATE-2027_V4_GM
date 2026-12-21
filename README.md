@@ -49,14 +49,14 @@ npm run deploy:plugin -- --rollback                     # restaurer la dernière
 ```
 
 Le pipeline (prérequis : **.NET SDK 8.0** et **10.0** x64) compile `KJLAutomationStudioBridge`
-(net45 → net10.0), exécute les **13 tests TCP/HTTP C#** et les **10 gates** (dont le scan anti-conflit
+(net45 → net10.0), exécute les **19 tests TCP/HTTP C#** et les **10 gates** (dont le scan anti-conflit
 avec vos autres plugins), puis ne copie dans `%APPDATA%\Autodesk\ApplicationPlugins` que si tout est vert.
 Équivalent direct : `.\scripts\deploy-bridge.bat`. Redémarrez AutoCAD, tapez `KJLASTUDIO_STATUS`.
 
 ### C. Vérifications réelles depuis le terminal (toute plateforme)
 
 ```bash
-npm run deploy:plugin:tests        # 13 tests d'intégration C# (dotnet requis)
+npm run deploy:plugin:tests        # 19 tests d'intégration C# (dotnet requis)
 npm run plugin:verify-live         # 12 sondes HTTP réelles contre AutoCAD (port 5280)
 npm run plugin:inventory           # inventaire AutoCAD du poste + détection de conflits plugins
 npm test                           # suites frontend (design, NLP, bridge réel & briques)
@@ -166,13 +166,13 @@ AutoCAD 2027 n'est **pas** binairement compatible avec 2025/2026 : chaque famill
 - **Tests automatisés réels inclus** :
   - `npm run test:python` — 38 tests Python (parseur PE32+/CLR, vérification `.bundle`, inventaire, sondes TCP/HTTP, CORS/auth/proxy, exécution Python réelle et sécurité du worker, vrais classeurs XLSX et validation des modèles XML PowerShell 5.1).
   - `node tests/test_bridge_and_bricks.mjs` — tests Node (analyse statique C# 2015–2027, inspecteur binaire PE32+, 12 sondes HTTP réelles, exécution `executeNodeAsync` en mode Live sans fallback mock, 40 briques AutoCAD et pipelines).
-  - `dotnet run --project autocad_plugin/KJLAutomationStudioBridge.Tests -c Release` — 13 tests d'intégration C# sur le vrai `LoopbackHttpServer` (identité unique `appId`/`service`, rejet de l'ancien en-tête `X-KJL-Token`, sockets TCP `127.0.0.1`, 0 dépendance NuGet, lancé automatiquement par la gate `G09`).
+  - `dotnet run --project autocad_plugin/KJLAutomationStudioBridge.Tests -c Release` — 19 tests d'intégration C# sur le vrai `LoopbackHttpServer` (identité unique `appId`/`service`, rejet de l'ancien en-tête `X-KJL-Token`, sockets TCP `127.0.0.1`, 0 dépendance NuGet, lancé automatiquement par la gate `G09`).
   - `python backend/bridge_verifier.py --port 5280` et `.\scripts\Verify-Bridge-Live.ps1 -Port 5280 -RunCSharpTests` — sondes directes contre AutoCAD (anti-confusion `appId`/`service`, support `accoreconsole.exe` + `selftest.scr`).
   - `node tests/test_nlp_assistant.mjs` — 12 groupes : palette ACI, catalogue d'entités, extraction, corpus de 20 demandes **construites puis exécutées** nœud par nœud, pauses de sécurité, anglais, robustesse (charabia, injection, 5000 caractères), mémoire, nœuds `geo.divide` / `pipe.confirm`.
   - `node tests/test_design_system.mjs` — 6 groupes : `ThemeRegistry` / `ThemeEngine` (6 thèmes sombre + clair), `WorkspacePrefsManager` (bornes, aimantation, cycles grille/fils), `EdgeRouter` (Bézier, SmoothStep, Droit), `DialogService` (file FIFO), `ToastService` (empilement & déduplication).
 - **Mode Bridge Réel (Live)** : les nœuds AutoCAD, C# et `Pipeline.Chain` appellent réellement `http://127.0.0.1:5280` (ou via Flask `:5000`) sans jamais basculer sur un mock ; toute réponse `simulated: true` ou provenant d'un autre plugin (`service`/`appId` différent) est rejetée.
 - **Anti-conflit** : nom, dossier `.bundle`, GUIDs `ProductCode`/`UpgradeCode`, namespace C#, groupe de commandes (`KJLAUTOSTUDIO`), préfixe (`KJLASTUDIO_`), port (`5280`), en-tête HTTP (`X-KJL-Studio-Token`) et dossier de sauvegarde (`%LOCALAPPDATA%\KJLAutomationStudio\Backups`) sont dédiés à cette application et ne touchent aucun autre plugin (`KJLProToolsBridge`, `KJLCadBridge`, etc.).
-- **Validé avec les SDK locaux dans le sandbox** : compilation des cibles **2015, 2023, 2025, 2026 et 2027** (0 erreur) et suite C# **13/13** sous .NET 8 et .NET 10, dont le test HTTP 413. **Reste à valider sur Windows** : le chargement dans de vraies instances `acad.exe` et les autres cibles 2015–2027. Le détail est dans [docs/DEPLOIEMENT_BRIDGE.md](docs/DEPLOIEMENT_BRIDGE.md#état-de-validation).
+- **Validé avec les SDK locaux dans le sandbox** : compilation des cibles **2015, 2023, 2025, 2026 et 2027** (0 erreur) et suite C# **19/19** sous .NET 8 et .NET 10, dont le test HTTP 413. **Reste à valider sur Windows** : le chargement dans de vraies instances `acad.exe` et les autres cibles 2015–2027. Le détail est dans [docs/DEPLOIEMENT_BRIDGE.md](docs/DEPLOIEMENT_BRIDGE.md#état-de-validation).
 - **Détection AutoCAD** : logique testée hors Windows avec un registre simulé, de vrais fichiers temporaires et un runner simulé (`tests/test_autocad_inventory.py`, 9 tests). La lecture réelle du registre `HKLM` et des installations AutoCAD reste à exécuter sur le PC Windows cible : `python backend/autocad_inventory.py`.
 
 ---

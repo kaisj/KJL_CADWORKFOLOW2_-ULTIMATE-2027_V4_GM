@@ -216,9 +216,11 @@ namespace KJL.AutomationStudio.Bridge.Core
                         string cleanPath = rawPath.Split(new[] { '?' }, 2)[0].TrimEnd('/');
                         if (string.IsNullOrEmpty(cleanPath)) cleanPath = "/";
 
-                        // Verification optionnelle du jeton local en temps constant (sauf /health et /api/v1/ping).
-                        bool isPublicProbe = string.Equals(cleanPath, "/health", StringComparison.OrdinalIgnoreCase)
-                            || string.Equals(cleanPath, "/api/v1/ping", StringComparison.OrdinalIgnoreCase);
+                        // Verification du jeton local en temps constant : seules les sondes GET /health et GET /api/v1/ping sont publiques.
+                        // Les autres methodes (POST, etc.) exigent le jeton avant tout parsing de corps.
+                        bool isPublicProbe = string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
+                            && (string.Equals(cleanPath, "/health", StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(cleanPath, "/api/v1/ping", StringComparison.OrdinalIgnoreCase));
                         if (_config.RequireToken && !isPublicProbe)
                         {
                             string authHdr = !string.IsNullOrEmpty(_config.AuthHeader) ? _config.AuthHeader : BridgeRuntimeInfo.DefaultAuthHeader;

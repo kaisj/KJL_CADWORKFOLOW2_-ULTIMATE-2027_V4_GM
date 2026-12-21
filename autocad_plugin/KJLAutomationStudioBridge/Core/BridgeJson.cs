@@ -120,8 +120,11 @@ namespace KJL.AutomationStudio.Bridge.Core
 
         private sealed class Parser
         {
+            // Borne la recursion ParseObj/ParseArr : sans limite, un corps imbrique provoque un StackOverflowException non capturable (crash du processus hote).
+            private const int MaxDepth = 64;
             private readonly string _src;
             private int _pos;
+            private int _depth;
 
             public Parser(string src) { _src = src; }
 
@@ -139,44 +142,60 @@ namespace KJL.AutomationStudio.Bridge.Core
                 return ParseNum();
             }
 
+            private void EnterContainer()
+            {
+                if (_depth >= MaxDepth) throw new FormatException("JSON trop profond (maximum " + MaxDepth + " niveaux).");
+                _depth++;
+            }
+
             private Dictionary<string, object> ParseObj()
             {
-                var d = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-                _pos++; // '{'
-                SkipWs();
-                if (_pos < _src.Length && _src[_pos] == '}') { _pos++; return d; }
-                while (true)
+                EnterContainer();
+                try
                 {
+                    var d = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+                    _pos++; // '{'
                     SkipWs();
-                    string key = ParseStr();
-                    SkipWs();
-                    if (_pos >= _src.Length || _src[_pos++] != ':') throw new FormatException("':' attendu.");
-                    d[key] = ParseValue();
-                    SkipWs();
-                    if (_pos >= _src.Length) throw new FormatException("'}' attendu.");
-                    char sep = _src[_pos++];
-                    if (sep == '}') break;
-                    if (sep != ',') throw new FormatException("',' ou '}' attendu.");
+                    if (_pos < _src.Length && _src[_pos] == '}') { _pos++; return d; }
+                    while (true)
+                    {
+                        SkipWs();
+                        string key = ParseStr();
+                        SkipWs();
+                        if (_pos >= _src.Length || _src[_pos++] != ':') throw new FormatException("':' attendu.");
+                        d[key] = ParseValue();
+                        SkipWs();
+                        if (_pos >= _src.Length) throw new FormatException("'}' attendu.");
+                        char sep = _src[_pos++];
+                        if (sep == '}') break;
+                        if (sep != ',') throw new FormatException("',' ou '}' attendu.");
+                    }
+                    return d;
                 }
-                return d;
+                finally { _depth--; }
             }
 
             private List<object> ParseArr()
             {
-                var list = new List<object>();
-                _pos++; // '['
-                SkipWs();
-                if (_pos < _src.Length && _src[_pos] == ']') { _pos++; return list; }
-                while (true)
+                EnterContainer();
+                try
                 {
-                    list.Add(ParseValue());
+                    var list = new List<object>();
+                    _pos++; // '['
                     SkipWs();
-                    if (_pos >= _src.Length) throw new FormatException("']' attendu.");
-                    char sep = _src[_pos++];
-                    if (sep == ']') break;
-                    if (sep != ',') throw new FormatException("',' ou ']' attendu.");
+                    if (_pos < _src.Length && _src[_pos] == ']') { _pos++; return list; }
+                    while (true)
+                    {
+                        list.Add(ParseValue());
+                        SkipWs();
+                        if (_pos >= _src.Length) throw new FormatException("']' attendu.");
+                        char sep = _src[_pos++];
+                        if (sep == ']') break;
+                        if (sep != ',') throw new FormatException("',' ou ']' attendu.");
+                    }
+                    return list;
                 }
-                return list;
+                finally { _depth--; }
             }
 
             private string ParseStr()

@@ -123,6 +123,16 @@ namespace KJL.AutomationStudio.Bridge.Tests
                 Assert(threw, "FormatException attendue");
             });
 
+            run("JSON_Rejects_Deep_Nesting_And_Keeps_Legit_Depth", () =>
+            {
+                string deep = "{\"a\":" + new string('[', 80) + new string(']', 80) + "}";
+                bool threw = false;
+                try { BridgeJson.ParseObject(deep); } catch (FormatException) { threw = true; }
+                Assert(threw, "FormatException attendue au-dela de la profondeur maximale");
+                var ok = BridgeJson.ParseObject("{\"steps\":[{\"id\":\"s1\",\"params\":{\"handles\":[\"1A\",\"2B\"]}}]}");
+                Assert(ok.ContainsKey("steps"), "JSON legitime de profondeur raisonnable doit rester accepte");
+            });
+
             var disp = new InlineDispatcher();
             var cfg = new BridgeConfig { Port = 0, RequireToken = true, AuthToken = "secret_kjl_12345", MaxPayloadBytes = 4096, RequestTimeoutMs = 2000 };
             var server = new LoopbackHttpServer(cfg, disp, new ProbeCadService());
@@ -194,6 +204,29 @@ namespace KJL.AutomationStudio.Bridge.Tests
                     Assert(r400.Item1 == 400, "Attendu 400, recu " + r400.Item1);
                     var r404 = RawHttp(port, "GET", "/api/v1/does-not-exist", null, auth);
                     Assert(r404.Item1 == 404, "Attendu 404, recu " + r404.Item1);
+                });
+
+                run("TCP_Public_Probes_Get_Only", () =>
+                {
+                    var postHealth = RawHttp(port, "POST", "/health", "{}", null);
+                    Assert(postHealth.Item1 == 401, "POST /health sans jeton doit etre 401, recu " + postHealth.Item1);
+                    var postPing = RawHttp(port, "POST", "/api/v1/ping?nonce=x", "{}", null);
+                    Assert(postPing.Item1 == 401, "POST /api/v1/ping sans jeton doit etre 401, recu " + postPing.Item1);
+                    var getHealth = RawHttp(port, "GET", "/health", null, null);
+                    Assert(getHealth.Item1 == 200, "GET /health public doit rester 200, recu " + getHealth.Item1);
+                    var getPing = RawHttp(port, "GET", "/api/v1/ping?nonce=ok", null, null);
+                    Assert(getPing.Item1 == 200, "GET /api/v1/ping public doit rester 200, recu " + getPing.Item1);
+                });
+
+                run("TCP_Deep_Json_Rejected_Without_Crash", () =>
+                {
+                    string deep = "{\"a\":" + new string('[', 200) + new string(']', 200) + "}";
+                    var unauth = RawHttp(port, "POST", "/health", deep, null);
+                    Assert(unauth.Item1 == 401, "POST /health imbrique sans jeton doit etre 401 avant tout parsing, recu " + unauth.Item1);
+                    var authDeep = RawHttp(port, "POST", "/api/v1/selection/query", deep, auth);
+                    Assert(authDeep.Item1 == 400, "JSON trop profond authentifie doit etre 400, recu " + authDeep.Item1);
+                    var alive = RawHttp(port, "GET", "/health", null, null);
+                    Assert(alive.Item1 == 200, "Le bridge doit rester vivant apres un JSON trop profond, recu " + alive.Item1);
                 });
 
                 run("TCP_PayloadTooLarge_413", () =>

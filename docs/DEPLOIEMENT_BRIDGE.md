@@ -44,7 +44,7 @@ npm run deploy:plugin -- --targets 2026 --verify-only
 npm run deploy:plugin -- --targets 2025,2026 --strategy PerYear
 
 # Tests et vérifications réels (utilisables hors Windows)
-npm run deploy:plugin:tests       # 13 tests TCP/HTTP C# (dotnet requis)
+npm run deploy:plugin:tests       # 19 tests TCP/HTTP C# (dotnet requis)
 npm run plugin:verify-live        # 12 sondes HTTP réelles contre AutoCAD (:5280)
 npm run plugin:inventory          # inventaire AutoCAD + conflits plugins
 ```
@@ -256,7 +256,7 @@ Après modification, tapez `KJLASTUDIO_RESTART` dans AutoCAD.
 | `dotnet build` 2015, 2023, 2025, 2026 et 2027 | **Validé** avec les SDK locaux : 0 erreur et aucun attribut en double ; les autres cibles restent à compiler sur Windows |
 | Chargement dans AutoCAD 2015–2027 | **Non exécuté** |
 | Inventaire AutoCAD (registre, dossiers, SDK, processus, bundle) | Logique testée hors Windows (9 tests) ; **lecture réelle à confirmer** sur le PC cible |
-| Endpoints HTTP du bridge | Suite d'intégration C# **13/13** sous .NET 8 et .NET 10 ; reste à tester contre le plugin chargé dans AutoCAD |
+| Endpoints HTTP du bridge | Suite d'intégration C# **19/19** sous .NET 8 et .NET 10 ; reste à tester contre le plugin chargé dans AutoCAD |
 
 Avant mise en production, exécutez sur un poste Windows de référence :
 
