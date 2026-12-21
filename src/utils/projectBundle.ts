@@ -152,12 +152,15 @@ function sanitizeEdges(raw: unknown, validNodeIds: Set<string>): WEdge[] {
   return out;
 }
 
-function hasUnsafeKeyDeep(val: unknown, depth = 0): boolean {
-  if (depth > 8 || !val || typeof val !== 'object') return false;
-  if (Array.isArray(val)) return val.some(v => hasUnsafeKeyDeep(v, depth + 1));
+function hasUnsafeKeyDeep(val: unknown, depth = 0, seen = new WeakSet<object>()): boolean {
+  if (!val || typeof val !== 'object') return false;
+  if (depth > 20) return true;
+  if (seen.has(val as object)) return false;
+  seen.add(val as object);
+  if (Array.isArray(val)) return val.some(v => hasUnsafeKeyDeep(v, depth + 1, seen));
   for (const k of Object.keys(val as Record<string, unknown>)) {
     if (UNSAFE_KEYS.has(k)) return true;
-    if (hasUnsafeKeyDeep((val as Record<string, unknown>)[k], depth + 1)) return true;
+    if (hasUnsafeKeyDeep((val as Record<string, unknown>)[k], depth + 1, seen)) return true;
   }
   return false;
 }

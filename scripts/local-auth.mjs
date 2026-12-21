@@ -78,7 +78,11 @@ function readDeployedBridgeToken() {
   }
   for (const cfgPath of candidates) {
     try {
-      const isProgramData = Boolean(process.env.PROGRAMDATA) && path.resolve(cfgPath).startsWith(path.resolve(process.env.PROGRAMDATA));
+      let isProgramData = false;
+      if (process.env.PROGRAMDATA) {
+        const relToProgramData = path.relative(path.resolve(process.env.PROGRAMDATA), path.resolve(cfgPath));
+        isProgramData = Boolean(relToProgramData) && !relToProgramData.startsWith('..') && !path.isAbsolute(relToProgramData);
+      }
       const st = fs.lstatSync(cfgPath);
       if (!st.isFile() || st.isSymbolicLink()) continue;
       const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8').replace(/^\uFEFF/, ''));
