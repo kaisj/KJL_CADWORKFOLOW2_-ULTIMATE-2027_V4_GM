@@ -36,6 +36,10 @@ import { HelpTip } from './components/HelpTip';
 import { NodeStatusButton, type NodeStatusKey } from './components/NodeStatusButton';
 import { WorkflowVariablesPanel } from './components/WorkflowVariablesPanel';
 import { IssuesPanel } from './components/IssuesPanel';
+import { DigitalTwinPanel } from './components/DigitalTwinPanel';
+import {
+  captureDigitalTwin, fingerprintTwinData, simulateWorkflowOnTwin, type TwinPreflightReport,
+} from './utils/digitalTwin';
 import { SubWorkflowNameModal } from './components/SubWorkflowNameModal';
 import {
   loadWorkflowVariables, resolveNodeParams, saveWorkflowVariables, type WorkflowVariable,
@@ -528,7 +532,9 @@ export default function App() {
   const activeRelease = ACAD_RELEASES.find(r => r.year === bridgeSettings.activeAcadYear) || ACAD_RELEASES[11];
   const [showCad, setShowCad] = useState(true);
   const [running, setRunning] = useState(false);
-  const [bottomTab, setBottomTab] = useState<'console' | 'history' | 'results' | 'issues' | 'stats'>('console');
+  const [bottomTab, setBottomTab] = useState<'console' | 'history' | 'results' | 'issues' | 'twin' | 'stats'>('console');
+  const [twinReport, setTwinReport] = useState<TwinPreflightReport | null>(null);
+  const [twinBusy, setTwinBusy] = useState(false);
   const [workflowVars, setWorkflowVars] = useState<WorkflowVariable[]>(() => loadWorkflowVariables());
   const [subWorkflows, setSubWorkflows] = useState<SubWorkflowDef[]>(() => loadSubWorkflows());
   useEffect(() => { saveWorkflowVariables(workflowVars); }, [workflowVars]);
@@ -554,6 +560,15 @@ export default function App() {
   const [entities, setEntities] = useState<CadEnt[]>(INITIAL_ENTITIES);
   const [layers, setLayers] = useState<LayerRow[]>(INITIAL_LAYERS);
   const [blocks, setBlocks] = useState<LiveBlockRow[]>([]);
+  const twinDocument = useMemo(() => ({
+    ...activeDoc,
+    extentsMin: activeDoc.isLive ? undefined : DOCUMENT.extentsMin,
+    extentsMax: activeDoc.isLive ? undefined : DOCUMENT.extentsMax,
+  }), [activeDoc]);
+  const twinStale = useMemo(() => {
+    if (!twinReport) return false;
+    return fingerprintTwinData({ entities, layers, blocks, document: twinDocument }) !== twinReport.snapshotFingerprint;
+  }, [twinReport, entities, layers, blocks, twinDocument]);
   const [highlighted, setHighlighted] = useState<Set<string>>(new Set());
   const [excelRows, setExcelRows] = useState<Record<string, string | number>[]>([]);
   const [executions, setExecutions] = useState<ExecRecord[]>([]);
@@ -1657,6 +1672,31 @@ export default function App() {
     const xl = working.find(n => n.defId.startsWith('xl.') && n.outputs.table && Array.isArray((n.outputs.table as { rows?: unknown }).rows));
     if (xl) setExcelRows(((xl.outputs.table as { rows: Record<string, string | number>[] }).rows));
   };
+  const runTwinPreflight = async () => {
+    if (twinBusy) return;
+    setTwinBusy(true);
+    setBottomTab('twin');
+    setIsBottomOpen(true);
+    try {
+      const snapshot = captureDigitalTwin({
+        entities,
+        layers,
+        blocks,
+        document: twinDocument,
+        source: bridgeSettings.runMode === 'live' && activeDoc.isLive ? 'live' : 'demo',
+      });
+      const rep = await simulateWorkflowOnTwin({ nodes, edges, snapshot, subWorkflows, workflowVars });
+      setTwinReport(rep);
+      log(
+        `Jumeau numérique : risque ${rep.riskScore}/100 (${rep.riskLevel}) · ${rep.changes.added.length} ajout(s), ${rep.changes.modified.length} modif., ${rep.changes.removed.length} suppr. · ${rep.counts.errors} erreur(s), ${rep.counts.warnings} avert. (${rep.durationMs} ms)`,
+        rep.ok ? 'success' : 'warn',
+      );
+    } catch (err) {
+      log(`Jumeau numérique : échec de l’analyse — ${err instanceof Error ? err.message : 'erreur inconnue'}`, 'error');
+    } finally {
+      setTwinBusy(false);
+    }
+  };
   const executeGraph = async (kind: 'all' | 'step' | 'selected', onlyId?: string) => {
     if (running) return;
     const isLive = bridgeSettings.runMode === 'live';
@@ -2158,6 +2198,19 @@ export default function App() {
           <Sparkles size={13} className="text-cyan-300" />
           <span className="hidden md:inline">Assistant</span>
           <kbd className="kjl-kbd hidden lg:inline-flex">Ctrl K</kbd>
+        </button>
+        <button
+          data-tour="header-twin"
+          onClick={() => void runTwinPreflight()}
+          disabled={running || mode !== 'workflow' || twinBusy}
+          title="Jumeau numérique : simuler le workflow hors-ligne et prédire les modifications, conflits et risques"
+          className="kjl-btn kjl-btn-ghost hidden sm:inline-flex !py-1.5 !px-2.5"
+        >
+          <ShieldCheck size={13} className="text-cyan-300" />
+          <span>{twinBusy ? 'Analyse…' : 'Pré-vol'}</span>
+          {twinReport && !twinBusy && (
+            <span className={`text-[9px] px-1 py-0.5 rounded font-black tabular-nums ${twinReport.ok ? 'bg-emerald-500/15 text-emerald-300' : 'bg-rose-500/20 text-rose-300'}`}>{twinReport.riskScore}</span>
+          )}
         </button>
         <button data-tour="header-debug" onClick={() => void executeGraph('step')} disabled={running || mode !== 'workflow'} title="Debug pas à pas" className="kjl-btn kjl-btn-ghost hidden sm:inline-flex !py-1.5 !px-2.5">
           <Bug size={13} />Debug
@@ -3244,6 +3297,7 @@ export default function App() {
                   ['history', History, 'Historique'],
                   ['results', CheckCircle2, 'Résultats'],
                   ['issues', AlertTriangle, 'Anomalies'],
+                  ['twin', Eye, 'Jumeau / Pré-vol'],
                   ['stats', BarChart3, 'Statistiques'],
                 ] as const).map(([k, Icon, l]) => (
                   <button key={k} onClick={() => { setBottomTab(k); setIsBottomOpen(true); }} className={`shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-colors ${bottomTab === k && isBottomOpen ? 'bg-cyan-500/15 text-cyan-200 border border-cyan-500/30' : 'text-slate-400 hover:bg-slate-800/80 border border-transparent'}`}>
@@ -3253,6 +3307,11 @@ export default function App() {
                     {k === 'issues' && (errCount + warnCount) > 0 ? (
                       <span className={`text-[9px] rounded-full px-1.5 font-black tabular-nums ${errCount > 0 ? 'bg-rose-500 text-white' : 'bg-amber-500 text-slate-950'}`}>
                         {errCount + warnCount}
+                      </span>
+                    ) : null}
+                    {k === 'twin' && twinReport ? (
+                      <span className={`text-[9px] rounded-full px-1.5 font-black tabular-nums ${twinReport.ok ? 'bg-emerald-500/20 text-emerald-300' : 'bg-rose-500 text-white'}`}>
+                        {twinReport.riskScore}
                       </span>
                     ) : null}
                   </button>
@@ -3334,6 +3393,26 @@ export default function App() {
                       }}
                     />
                   </div>)}
+                {bottomTab === 'twin' && (
+                  <DigitalTwinPanel
+                    report={twinReport}
+                    busy={twinBusy}
+                    stale={twinStale}
+                    onAnalyze={() => void runTwinPreflight()}
+                    onJumpToNode={nodeId => {
+                      const target = nodes.find(x => x.id === nodeId);
+                      if (!target) return;
+                      setMode('workflow');
+                      setSelectedId(nodeId);
+                      workspacePrefs.update({ rightCollapsed: false });
+                      smoothEnsureNodeVisible(target);
+                    }}
+                    onHighlight={handles => {
+                      setHighlighted(new Set(handles));
+                      if (handles.length) log(`${handles.length} entité(s) prédite(s) par le jumeau mises en évidence`, 'info');
+                    }}
+                  />
+                )}
                 {bottomTab === 'stats' && (
                   <div className="h-full overflow-y-auto px-3 pb-2 grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-2 content-start">
                     {([

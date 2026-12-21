@@ -24,6 +24,7 @@ await esbuild.build({
     'src/bridge/realBridgeVerifier.ts',
     'src/bridge/verifier.ts',
     'src/bridge/zipBuilder.ts',
+    'src/utils/digitalTwin.ts',
   ],
   outdir,
   bundle: true,
@@ -35,6 +36,7 @@ const imp = (f) => import(pathToFileURL(path.join(outdir, f)).href);
 const { NODE_CATALOG, INITIAL_ENTITIES, INITIAL_LAYERS } = await imp('catalog.js');
 const { BRICK_CATALOG, makeBrick, applyBricksToEntities, compileBricksToBridgeOptions, compileBricksToPipelinePayload, formatAcadPrompt, getRecommendedBricks } = await imp('bricks.js');
 const { executeNodeAsync, topoSort } = await imp('engine.js');
+const { captureDigitalTwin, simulateWorkflowOnTwin, fingerprintTwinData } = await imp('utils/digitalTwin.js');
 const { ACAD_RELEASES, DEFAULT_BRIDGE_SETTINGS, DEFAULT_APP_ID, DEFAULT_BUNDLE_NAME, DEFAULT_AUTH_HEADER, migrateLegacyBridgeSettings, sanitizeAllowedOrigins, resolveBuildUnits, generatePackageContentsXml, generateBridgeConfigJson, generatePowerShellCommand, DEFAULT_COMMANDS } = await imp('bridge/acadMatrix.js');
 const { discoverLiveSessions, switchLiveSessionDocument, syncDocumentFromLiveBridge, callStudioBridge, downloadXlsxFromBackend, sanitizeXlsxFilename } = await imp('bridge/bridgeClient.js');
 const { inspectPeBinary } = await imp('bridge/peInspector.js');
@@ -849,6 +851,148 @@ try {
       }
       fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
+  });
+
+  // ---------- Jumeau numérique + dry-run prédictif ----------
+  const twinBaseEntities = () => [
+    { handle: 'A1', type: 'LINE', layer: 'STRUCTURE', x: 0, y: 0, z: 0, length: 10, area: 0, color: '#fff', lt: 'Continuous', rot: 0 },
+    { handle: 'B2', type: 'INSERT', layer: 'ARCHI', block: 'PT-A1', x: 50, y: 50, z: 0, length: 0, area: 0, color: '#fff', lt: 'Continuous', mark: 'PT-1', rot: 0 },
+    { handle: 'C3', type: 'LINE', layer: 'ELECTRICITE', x: 20, y: 20, z: 0, length: 5, area: 0, color: '#fff', lt: 'Continuous', rot: 0 },
+  ];
+  const twinBaseLayers = () => [
+    { name: 'STRUCTURE', color: '#f00', on: true, locked: false, frozen: false, count: 1 },
+    { name: 'ARCHI', color: '#0f0', on: true, locked: false, frozen: false, count: 1 },
+    { name: 'ELECTRICITE', color: '#00f', on: true, locked: true, frozen: false, count: 1 },
+  ];
+  const twinDoc = () => ({
+    name: 'TEST_JUMEAU.dwg', path: 'C:\\Plans\\TEST_JUMEAU.dwg', identity: 'ID-TWIN-1',
+    units: 'Millimètres', layout: 'Model', isLive: false,
+    extentsMin: { x: 0, y: 0, z: 0 }, extentsMax: { x: 200, y: 200, z: 0 },
+  });
+  const twinNode = (id, defId, params = {}) => ({ id, defId, x: 0, y: 0, params, state: 'idle', outputs: {}, inputs: {} });
+  const twinEdge = (from, fromPort, to, toPort) => ({ id: `e_${from}_${to}`, from, fromPort, to, toPort });
+
+  await test('jumeau numérique : capture immuable, clonage et empreinte stable', async () => {
+    const source = twinBaseEntities();
+    const snap = captureDigitalTwin({ entities: source, layers: twinBaseLayers(), blocks: [], document: twinDoc(), source: 'live' });
+    const fp = snap.fingerprint;
+    source[0].x = 999;
+    assert.equal(snap.entities[0].x, 0, 'le snapshot ne doit pas partager les références');
+    assert.equal(snap.fingerprint, fp);
+    assert.equal(snap.source, 'live');
+    const changed = twinBaseEntities();
+    changed[0].x = 42;
+    assert.notEqual(
+      fingerprintTwinData({ entities: changed, layers: twinBaseLayers(), blocks: [], document: twinDoc() }),
+      fingerprintTwinData({ entities: twinBaseEntities(), layers: twinBaseLayers(), blocks: [], document: twinDoc() }),
+    );
+    const demo = captureDigitalTwin({ entities: twinBaseEntities(), layers: twinBaseLayers(), blocks: [], document: twinDoc() });
+    assert.equal(demo.source, 'demo');
+  });
+
+  await test('jumeau numérique : simulation locale prédit déplacement + changement de calque sans muter le snapshot', async () => {
+    const snap = captureDigitalTwin({ entities: twinBaseEntities(), layers: twinBaseLayers(), blocks: [], document: twinDoc(), source: 'live' });
+    const nodes = [
+      twinNode('s', 'sel.byLayer', { layer: 'STRUCTURE' }),
+      twinNode('m', 'mod.move', { 'in:dx': 100, 'in:dy': 0 }),
+      twinNode('c', 'mod.changeLayer', { layer: 'ARCHI' }),
+    ];
+    const edges = [twinEdge('s', 'selection', 'm', 'entities'), twinEdge('m', 'entities', 'c', 'entities')];
+    const rep = await simulateWorkflowOnTwin({ nodes, edges, snapshot: snap, workflowVars: [], subWorkflows: [] });
+    assert.equal(rep.ok, true, JSON.stringify(rep.conflicts));
+    assert.equal(rep.source, 'live');
+    assert.equal(rep.changes.added.length, 0);
+    assert.equal(rep.changes.removed.length, 0);
+    assert.equal(rep.changes.modified.length, 1);
+    const mod = rep.changes.modified[0];
+    assert.equal(mod.handle, 'A1');
+    assert.ok(mod.fields.includes('x') && mod.fields.includes('layer'));
+    assert.equal(mod.before.x, 0);
+    assert.equal(mod.after.x, 100);
+    assert.equal(mod.after.layer, 'ARCHI');
+    assert.equal(rep.finalEntities.find(e => e.handle === 'A1').x, 100);
+    assert.equal(snap.entities.find(e => e.handle === 'A1').x, 0, 'snapshot immuable');
+    assert.equal(rep.steps.length, 3);
+    assert.ok(rep.steps.every(s => s.status === 'ok'));
+    assert.equal(rep.riskScore, 0);
+    assert.equal(rep.riskLevel, 'faible');
+  });
+
+  await test('jumeau numérique : suppression destructive prédite et retirée du résultat final', async () => {
+    const snap = captureDigitalTwin({ entities: twinBaseEntities(), layers: twinBaseLayers(), blocks: [], document: twinDoc(), source: 'live' });
+    const nodes = [twinNode('s', 'sel.byLayer', { layer: 'STRUCTURE' }), twinNode('e', 'mod.erase')];
+    const edges = [twinEdge('s', 'selection', 'e', 'entities')];
+    const rep = await simulateWorkflowOnTwin({ nodes, edges, snapshot: snap });
+    assert.equal(rep.ok, true);
+    assert.equal(rep.changes.removed.length, 1);
+    assert.equal(rep.changes.removed[0].handle, 'A1');
+    assert.equal(rep.finalEntities.some(e => e.handle === 'A1'), false);
+    const c = rep.conflicts.find(x => x.code === 'TWIN-DESTRUCTIVE');
+    assert.ok(c, 'conflit destructif attendu');
+    assert.equal(c.severity, 'warning');
+    assert.deepEqual(c.handles, ['A1']);
+  });
+
+  await test('jumeau numérique : calque verrouillé et hors limites signalés', async () => {
+    const snap = captureDigitalTwin({ entities: twinBaseEntities(), layers: twinBaseLayers(), blocks: [], document: twinDoc(), source: 'live' });
+    const lockedRep = await simulateWorkflowOnTwin({
+      nodes: [twinNode('s', 'sel.byLayer', { layer: 'ELECTRICITE' }), twinNode('m', 'mod.move', { 'in:dx': 10, 'in:dy': 0 })],
+      edges: [twinEdge('s', 'selection', 'm', 'entities')],
+      snapshot: snap,
+    });
+    const locked = lockedRep.conflicts.find(c => c.code === 'TWIN-LAYER-LOCKED');
+    assert.ok(locked);
+    assert.deepEqual(locked.handles, ['C3']);
+
+    const boundsRep = await simulateWorkflowOnTwin({
+      nodes: [twinNode('s', 'sel.byLayer', { layer: 'STRUCTURE' }), twinNode('m', 'mod.move', { 'in:dx': 500, 'in:dy': 0 })],
+      edges: [twinEdge('s', 'selection', 'm', 'entities')],
+      snapshot: snap,
+    });
+    const oob = boundsRep.conflicts.find(c => c.code === 'TWIN-OUT-OF-BOUNDS');
+    assert.ok(oob);
+    assert.deepEqual(oob.handles, ['A1']);
+  });
+
+  await test('jumeau numérique : calque cible inexistant = erreur bloquante', async () => {
+    const snap = captureDigitalTwin({ entities: twinBaseEntities(), layers: twinBaseLayers(), blocks: [], document: twinDoc(), source: 'live' });
+    const rep = await simulateWorkflowOnTwin({
+      nodes: [twinNode('s', 'sel.byLayer', { layer: 'STRUCTURE' }), twinNode('c', 'mod.changeLayer', { layer: 'GHOST' })],
+      edges: [twinEdge('s', 'selection', 'c', 'entities')],
+      snapshot: snap,
+    });
+    assert.equal(rep.ok, false);
+    assert.ok(rep.counts.errors >= 1);
+    assert.ok(rep.conflicts.some(c => c.code === 'TWIN-LAYER-MISSING' && c.severity === 'error'));
+    assert.ok(rep.riskScore >= 25);
+  });
+
+  await test('jumeau numérique : cycle, variable manquante, sélection vide et source démo', async () => {
+    const snap = captureDigitalTwin({ entities: twinBaseEntities(), layers: twinBaseLayers(), blocks: [], document: twinDoc(), source: 'live' });
+    const cycleRep = await simulateWorkflowOnTwin({
+      nodes: [twinNode('a', 'sel.all'), twinNode('b', 'mod.move')],
+      edges: [twinEdge('a', 'selection', 'b', 'entities'), twinEdge('b', 'entities', 'a', 'document')],
+      snapshot: snap,
+    });
+    assert.equal(cycleRep.ok, false);
+    assert.ok(cycleRep.conflicts.some(c => c.code === 'TWIN-CYCLE' && c.severity === 'error'));
+    assert.equal(cycleRep.riskScore, 70);
+
+    const warnRep = await simulateWorkflowOnTwin({
+      nodes: [twinNode('s', 'sel.byLayer', { layer: 'INCONNU' }), twinNode('m', 'mod.move', { 'in:dx': '${MISSING_VAR}' })],
+      edges: [twinEdge('s', 'selection', 'm', 'entities')],
+      snapshot: snap,
+      workflowVars: [{ id: 'v1', name: 'AUTRE', type: 'String', value: 'x' }],
+    });
+    assert.ok(warnRep.conflicts.some(c => c.code === 'TWIN-EMPTY-SELECTION'));
+    assert.ok(warnRep.conflicts.some(c => c.code === 'TWIN-EMPTY-INPUT'));
+    assert.ok(warnRep.conflicts.some(c => c.code === 'TWIN-VAR'));
+
+    const demoSnap = captureDigitalTwin({ entities: twinBaseEntities(), layers: twinBaseLayers(), blocks: [], document: twinDoc() });
+    const demoRep = await simulateWorkflowOnTwin({ nodes: [], edges: [], snapshot: demoSnap });
+    assert.equal(demoRep.ok, true);
+    assert.ok(demoRep.conflicts.some(c => c.code === 'TWIN-DEMO' && c.severity === 'warning'));
+    assert.equal(demoRep.riskLevel, 'faible');
   });
 
   console.log(`\nTOUS LES TESTS PASSENT : ${passed}/${passed}`);
