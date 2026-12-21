@@ -2558,6 +2558,7 @@ namespace KJL.AutomationStudio.Bridge.Services
             double length = 0.0;
             double area = 0.0;
             double rot = 0.0;
+            double scale = 1.0;
             double hText = 0.0;
 
             var br = ent as BlockReference;
@@ -2565,6 +2566,7 @@ namespace KJL.AutomationStudio.Bridge.Services
             {
                 pos = br.Position;
                 rot = br.Rotation * 180.0 / Math.PI;
+                try { scale = br.ScaleFactors.X; } catch { scale = 1.0; }
                 var defId = br.IsDynamicBlock ? br.DynamicBlockTableRecord : br.BlockTableRecord;
                 var def = (BlockTableRecord)tr.GetObject(defId, OpenMode.ForRead);
                 blockName = def.Name;
@@ -2604,7 +2606,27 @@ namespace KJL.AutomationStudio.Bridge.Services
                 }
             }
 
-            return new Dictionary<string, object>
+            var polyPoints = new List<object>();
+            var lwPoly = ent as Polyline;
+            if (lwPoly != null)
+            {
+                try
+                {
+                    for (int i = 0; i < lwPoly.NumberOfVertices; i++)
+                    {
+                        Point2d vp = lwPoly.GetPoint2dAt(i);
+                        polyPoints.Add(new Dictionary<string, object>
+                        {
+                            { "x", Math.Round(vp.X, 3) },
+                            { "y", Math.Round(vp.Y, 3) },
+                            { "z", Math.Round(lwPoly.Elevation, 3) }
+                        });
+                    }
+                }
+                catch { polyPoints.Clear(); }
+            }
+
+            var dto = new Dictionary<string, object>
             {
                 { "handle", ent.Handle.Value.ToString("X", CultureInfo.InvariantCulture) },
                 { "type", dxfType },
@@ -2618,10 +2640,13 @@ namespace KJL.AutomationStudio.Bridge.Services
                 { "y", Math.Round(pos.Y, 3) },
                 { "z", Math.Round(pos.Z, 3) },
                 { "rot", Math.Round(rot, 2) },
+                { "scale", Math.Round(scale, 4) },
                 { "hText", Math.Round(hText, 2) },
                 { "length", Math.Round(length, 3) },
                 { "area", Math.Round(area, 3) }
             };
+            if (polyPoints.Count > 0) dto["points"] = polyPoints;
+            return dto;
         }
 
         private static void SortDtos(List<Dictionary<string, object>> list, string by, bool desc)

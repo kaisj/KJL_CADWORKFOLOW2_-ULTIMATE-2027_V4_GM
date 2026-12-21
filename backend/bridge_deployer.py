@@ -1190,8 +1190,10 @@ def proxy_to_autocad(subpath: str):
     headers = _bridge_outbound_headers()
     body = request.get_data() if request.method == "POST" else None
     req = urllib.request.Request(url, data=body, headers=headers, method=request.method)
+    # La sélection interactive attend le clic de l'utilisateur dans AutoCAD : délai large dédié.
+    proxy_timeout = 300 if path.strip("/").lower() == "api/v1/selection/interactive" else 15
     try:
-        with _urlopen_local(req, timeout=15) as resp:
+        with _urlopen_local(req, timeout=proxy_timeout) as resp:
             return _read_proxy_json(resp, path), resp.status, {"Content-Type": "application/json; charset=utf-8"}
     except urllib.error.HTTPError as err:
         try:

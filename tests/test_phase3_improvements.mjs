@@ -39,7 +39,7 @@ await esbuild.build({
 const imp = (f) => import(pathToFileURL(path.join(outdir, f)).href);
 const cat = await imp('catalog.js');
 const { makeBrick, applyBricksToEntities } = await imp('bricks.js');
-const { executeNode, topoSort } = await imp('engine.js');
+const { executeNode, executeNodeAsync, topoSort } = await imp('engine.js');
 const blockOpts = await imp('utils/blockOptions.js');
 const cadPat = await imp('utils/cadPattern.js');
 const seqChain = await imp('utils/sequenceChain.js');
@@ -509,6 +509,70 @@ try {
     const feRes = executeNode(nFe, [{ id: 'e1', from: 'ls', fromPort: 'list', to: 'fe1', toPort: 'list' }], new Map([['ls', nListSrc], ['fe1', nFe]]), { entities: ents, layers: sampleLayers, blocks: sampleBlocks, simulation: true });
     assert.equal(feRes.ok, true);
     assert.equal(feRes.summary.rows.length, 2);
+  });
+
+  await test('Template polyligne : sélection interactive d’une polyligne → bloc choisi à chaque sommet (démo + dry-run live)', async () => {
+    assert.equal(cat.nodeDef('geo.polylineVertices').code, 'Geometry.PolylineVertices');
+    assert.equal(cat.nodeDef('create.blocksAtPoints').code, 'Entity.InsertBlockAtPoints');
+    const mockPolys = cat.INITIAL_ENTITIES.filter(e => e.type === 'LWPOLYLINE');
+    assert.equal(mockPolys.length, 5);
+    assert.ok(mockPolys.every(e => Array.isArray(e.points) && e.points.length === 4));
+
+    const baseCtx = { entities: cat.INITIAL_ENTITIES, layers: cat.INITIAL_LAYERS, simulation: true };
+    const mkNode = (id, defId, params = {}, bricks = []) => ({ id, defId, x: 0, y: 0, params, bricks, state: 'idle', outputs: {}, inputs: {} });
+    assert.equal(cat.nodeDef('sel.interactive').params?.[0]?.key, 'message');
+    const doc = mkNode('doc', 'doc.active');
+    const sel = mkNode('sel', 'sel.interactive', { message: 'Sélectionnez une ou plusieurs polylignes dans AutoCAD :' });
+    const guard = mkNode('guard', 'pipe.guard', { min: 1, max: 0, onFail: 'Bloquer' });
+    const verts = mkNode('verts', 'geo.polylineVertices');
+    assert.deepEqual(cat.nodeDef('create.blocksAtPoints').params.map(p => p.key), ['scale', 'rotation']);
+    const blocks = mkNode('blocks', 'create.blocksAtPoints', { 'in:block': 'COL-300', 'in:layer': 'STRUCTURE', scale: 1.5, rotation: 45 });
+    const edges = [
+      { id: 'e1', from: 'doc', fromPort: 'document', to: 'sel', toPort: 'document' },
+      { id: 'e2', from: 'sel', fromPort: 'selection', to: 'guard', toPort: 'entities' },
+      { id: 'e3', from: 'guard', fromPort: 'entities', to: 'verts', toPort: 'entities' },
+      { id: 'e4', from: 'verts', fromPort: 'points', to: 'blocks', toPort: 'points' },
+    ];
+    const byId = new Map([doc, sel, guard, verts, blocks].map(n => [n.id, n]));
+    doc.outputs = executeNode(doc, edges, byId, baseCtx);
+    sel.outputs = executeNode(sel, edges, byId, baseCtx);
+    const selectedPolys = sel.outputs.selection.entities;
+    assert.equal(selectedPolys.length, 1, 'la sélection interactive démo doit simuler une seule polyligne, pas tout le dessin');
+    assert.ok(String(sel.outputs.status).includes('Sélection interactive (démo)'));
+    guard.outputs = executeNode(guard, edges, byId, baseCtx);
+    verts.outputs = executeNode(verts, edges, byId, baseCtx);
+    assert.equal(verts.outputs.count, 4);
+    assert.equal(verts.outputs.polylines, 1);
+    assert.equal(verts.outputs.skipped, 0);
+    assert.deepEqual(verts.outputs.points, selectedPolys[0].points);
+
+    blocks.outputs = executeNode(blocks, edges, byId, baseCtx);
+    assert.equal(blocks.outputs.count, 4);
+    assert.equal(blocks.outputs.entities.entities.length, 4);
+    assert.ok(blocks.outputs.entities.entities.every(e => e.type === 'INSERT' && e.block === 'COL-300' && e.layer === 'STRUCTURE'));
+    assert.ok(blocks.outputs.entities.entities.every(e => e.rot === 45 && e.scale === 1.5));
+    assert.deepEqual(blocks.outputs.entities.entities.map(e => ({ x: e.x, y: e.y, z: e.z })), verts.outputs.points);
+
+    const liveCfg = { ...DEFAULT_BRIDGE_SETTINGS, runMode: 'live' };
+    const src = { ...mkNode('src', 'geo.point'), outputs: { points: verts.outputs.points } };
+    const liveBlocks = mkNode('liveBlocks', 'create.blocksAtPoints', { 'in:block': 'PT-A1', 'in:layer': 'STRUCTURE', scale: 2, rotation: 90 });
+    const liveRes = await executeNodeAsync(
+      liveBlocks,
+      [{ id: 'le1', from: 'src', fromPort: 'points', to: 'liveBlocks', toPort: 'points' }],
+      new Map([['src', src], ['liveBlocks', liveBlocks]]),
+      { ...baseCtx, bridgeSettings: liveCfg },
+    );
+    assert.equal(liveRes.outputs.simulation, true, 'dry-run live ne doit rien écrire');
+    assert.equal(liveRes.outputs.count, 4);
+    assert.equal(liveRes.outputs.entities.entities[0].handle, 'DRY-1');
+    assert.ok(liveRes.outputs.entities.entities.every(e => e.rot === 90 && e.scale === 2));
+    assert.deepEqual(liveRes.outputs.entities.entities.map(e => ({ x: e.x, y: e.y, z: e.z })), verts.outputs.points);
+
+    const invalidScale = mkNode('invalidScale', 'create.blocksAtPoints', { 'in:block': 'PT-A1', 'in:layer': 'STRUCTURE', scale: 0, rotation: 0 });
+    assert.throws(
+      () => executeNode(invalidScale, [{ id: 'ie1', from: 'src', fromPort: 'points', to: 'invalidScale', toPort: 'points' }], new Map([['src', src], ['invalidScale', invalidScale]]), baseCtx),
+      /Échelle/,
+    );
   });
 
   console.log(`\n✓ Tous les tests Phase 3 ont réussi (${passed}/${passed}).\n`);

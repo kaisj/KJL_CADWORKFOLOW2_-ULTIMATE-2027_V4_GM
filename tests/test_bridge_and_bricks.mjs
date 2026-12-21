@@ -292,7 +292,7 @@ try {
         ['doc.list', {}, r => Array.isArray(r.outputs.documents) && r.outputs.documents.includes('REAL_SITE.dwg')],
         ['doc.switch', { 'in:document': 'XREF_SITE.dwg' }, r => r.outputs.document.name === 'XREF_SITE.dwg'],
         ['doc.open', { 'in:path': 'C:\\Plans\\PLAN_R+2.dwg' }, r => r.outputs.document.path === 'C:\\Plans\\PLAN_R+2.dwg'],
-        ['sel.interactive', {}, r => r.outputs.selection.entities[0].handle === '5B1'],
+        ['sel.interactive', { message: 'Cliquez une polyligne :' }, r => r.outputs.selection.entities[0].handle === '5B1'],
         ['sel.previous', {}, r => r.outputs.selection.entities[0].handle === '5B2'],
         ['layer.audit', {}, r => r.outputs.issues[0].rule === 'LAY-01'],
         ['block.replace', {}, r => r.outputs.count === 1],
@@ -309,6 +309,9 @@ try {
         assert.equal(res.execSource, 'live-direct', `${defId} doit exécuter en live-direct`);
         assert.ok(check(res), `${defId} sortie inattendue : ${JSON.stringify(res.outputs)}`);
       }
+      const interactiveReqs = real.received.filter(r => r.path === '/api/v1/selection/interactive');
+      const lastInteractiveBody = JSON.parse(interactiveReqs[interactiveReqs.length - 1].body);
+      assert.equal(lastInteractiveBody.message, 'Cliquez une polyligne :');
 
       // Gate G09 en mode Live : PASS avec liveReport réel, FAIL sans liveReport
       const years = [2026];

@@ -329,6 +329,47 @@ function tplCalepinage(): Template {
   return { name: 'Calepinage tous les 5 unités', nodes: [a, b, c, d, e], edges: [
     E(a.id, 'point', c.id, 'start'), E(b.id, 'point', c.id, 'end'), E(c.id, 'points', d.id, 'value'), E(c.id, 'count', e.id, 'value')] };
 }
+function tplBlockAtPolylineVertices(): Template {
+  const a = makeNode('doc.active', 40, 140);
+  const b = makeNode('sel.interactive', 320, 110, { message: 'Sélectionnez une ou plusieurs polylignes dans AutoCAD :' });
+  const g = makeNode('pipe.guard', 600, 110, { min: 1, max: 0, onFail: 'Bloquer' });
+  const c = makeNode('geo.polylineVertices', 880, 110);
+  const d = makeNode('create.blocksAtPoints', 1160, 110, { 'in:block': 'PT-A1', 'in:layer': 'STRUCTURE', scale: 1, rotation: 0 });
+  const e = makeNode('core.watch', 1440, 50);
+  const f = makeNode('core.watch', 1440, 220);
+  return {
+    name: 'Bloc à chaque sommet de polyligne',
+    nodes: [a, b, g, c, d, e, f],
+    edges: [
+      E(a.id, 'document', b.id, 'document'),
+      E(b.id, 'selection', g.id, 'entities'),
+      E(g.id, 'entities', c.id, 'entities'),
+      E(c.id, 'points', d.id, 'points'),
+      E(d.id, 'entities', e.id, 'value'),
+      E(d.id, 'count', f.id, 'value'),
+    ],
+  };
+}
+function tplRenumberPt(): Template {
+  const a = makeNode('doc.active', 40, 140);
+  const b = makeNode('sel.byBlock', 320, 100, { prefix: 'PT-' }, [
+    makeBrick('sel.skipLocked', { skipLocked: true, skipFrozen: true }),
+    makeBrick('aux.sort', { by: 'X', dir: 'ASC' }),
+  ]);
+  const c = makeNode('anno.numbering', 620, 100, { 'in:prefix': 'PT-' });
+  const d = makeNode('xl.export', 920, 100, { 'in:path': 'C:\\Rapports\\reperes_PT.xlsx' }, [makeBrick('io.noOverwrite', { suffix: 'horodatage' })]);
+  const e = makeNode('core.watch', 1220, 100);
+  return {
+    name: 'Renuméroter les repères PT',
+    nodes: [a, b, c, d, e],
+    edges: [
+      E(a.id, 'document', b.id, 'document'),
+      E(b.id, 'selection', c.id, 'entities'),
+      E(c.id, 'table', d.id, 'entities'),
+      E(d.id, 'workbook', e.id, 'value'),
+    ],
+  };
+}
 const catIcon = (cat: string) => ({
   document: File, selection: Crosshair, reader: Eye, geometry: Shapes, creation: Plus, modification: Wrench,
   layer: Layers, block: Box, annotation: Type, pipeline: Blocks, core: Braces, python: Code, csharp: Cpu,
@@ -477,6 +518,7 @@ export default function App() {
     if (action === 'open-diagnostic') { setMode('workflow'); setBottomTab('diagnostic'); setIsBottomOpen(true); return; }
     if (action === 'open-qa-studio') { setMode('qaqc'); return; }
     if (action === 'open-blocks-studio') { setMode('blocks'); return; }
+    if (action === 'open-templates') { setMode('workflow'); setShowTheme(false); setShowSimSpeed(false); setShowTemplates(true); return; }
     if (action === 'fit-view') { setMode('workflow'); fitView(); return; }
     if (action === 'start-tour-welcome' || action === 'start-tour-live' || action === 'start-tour-debug' || action === 'start-tour-smart') {
       setMode('workflow');
@@ -2039,6 +2081,10 @@ export default function App() {
         if (!simulation && !isLive && def.cat === 'creation' && outs.entity && typeof outs.entity === 'object' && 'handle' in (outs.entity as object)) {
           setEntities(es => [...es, outs.entity as CadEnt]);
         }
+        if (!simulation && !isLive && def.cat === 'creation' && outs.entities) {
+          const created = asEnts(outs.entities);
+          if (created.length) setEntities(es => [...es, ...created]);
+        }
       } catch (err) {
         await pacePromise;
         if (cancelRef.current) {
@@ -2357,6 +2403,8 @@ export default function App() {
     { id: 'auditfix', label: 'Audit + correction confirmée', group: 'Qualité & Sécurité', desc: 'Audit complet QA/QC puis déplacement DEFPOINTS → STRUCTURE après accord.', accent: '#fb7185', onSelect: () => loadTemplate(tplAuditFix()) },
     { id: 'cleanup', label: 'Nettoyage QA/QC', group: 'Qualité & Sécurité', desc: 'Détecte anomalies, doublons géométriques et éléments purgeables vers Excel.', accent: '#f43f5e', onSelect: () => loadTemplate(tplCleanup()) },
     { id: 'calepinage', label: 'Calepinage 5 m', group: 'Géométrie & BIM', desc: 'Divise un segment au pas de 5 unités avec numérotation automatique PT-1…', accent: '#c084fc', pinned: true, onSelect: () => loadTemplate(tplCalepinage()) },
+    { id: 'polyline-vertices', label: 'Bloc aux sommets polyligne', group: 'Géométrie & BIM', desc: 'Lance une sélection interactive dans AutoCAD : cliquez la polyligne, extrait ses sommets et insère le bloc choisi avec l’échelle et la rotation définies (PT-A1 par défaut).', accent: '#f472b6', pinned: true, onSelect: () => loadTemplate(tplBlockAtPolylineVertices()) },
+    { id: 'renumber-pt', label: 'Renuméroter repères PT', group: 'Géométrie & BIM', desc: 'Trie les blocs PT- par X, renumérote MARK en PT-201… et exporte le tableau avec horodatage.', accent: '#fbbf24', onSelect: () => loadTemplate(tplRenumberPt()) },
     { id: 'quantity', label: 'Métré / Quantités BIM', group: 'Géométrie & BIM', desc: 'Calcule linéiques, surfaces et quantités par calque puis exporte vers Excel.', accent: '#38bdf8', onSelect: () => loadTemplate(tplQuantity()) },
   ];
   const gridStep = Math.max(10, Math.min(64, 24 * view.k));

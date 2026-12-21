@@ -17,6 +17,7 @@ export type HelpActionId =
   | 'open-diagnostic'
   | 'open-qa-studio'
   | 'open-blocks-studio'
+  | 'open-templates'
   | 'fit-view'
   | 'start-tour-welcome'
   | 'start-tour-live'
@@ -466,6 +467,38 @@ export const HELP_GUIDES: HelpGuide[] = [
     ],
     tip: 'Avant un gros lot en LIVE, vérifiez toujours l’aperçu et les collisions, puis faites un Dry-Run. Les blocs système/anonymes et les XREF protégés sont volontairement exclus par sécurité.',
     action: { label: 'Ouvrir Block Manager (Studio Blocs)', id: 'open-blocks-studio' },
+  },
+  {
+    id: 'polyline-vertices',
+    title: 'Bloc à chaque sommet de polyligne (template)',
+    category: 'Sélection',
+    summary: 'Lancez une sélection interactive dans AutoCAD : cliquez une ou plusieurs polylignes, extrayez leurs sommets (X/Y/Z) et insérez le bloc choisi à chaque sommet, en Dry-run ou en Live.',
+    readTime: '3 min',
+    keywords: ['template', 'modele', 'polyligne', 'polyline', 'lwpolyline', 'sommet', 'sommets', 'vertex', 'noeud', 'bloc', 'block', 'inserer', 'insert', 'pt-a1', 'calque', 'structure', 'dry-run', 'live', 'bridge', 'verrouille', 'gele', 'selection interactive', 'cliquer', 'annuler'],
+    steps: [
+      {
+        title: 'Ouvrir le template prêt à l’emploi',
+        body: 'Cliquez sur « Bloc aux sommets polyligne » dans le menu Templates (groupe Géométrie & BIM) ou sur le bouton épinglé dans la barre supérieure. Le graphe contient : Document actif → Sélection interactive → Garde (min 1) → Sommets de polyligne → Insérer un bloc aux sommets → deux nœuds Observation (entités et nombre).',
+      },
+      {
+        title: 'Cliquer la polyligne dans AutoCAD et choisir le bloc',
+        body: 'En Live, le nœud Sélection interactive lance une invite dans AutoCAD (« Sélectionnez une ou plusieurs polylignes dans AutoCAD : ») : cliquez uniquement la ou les polylignes à traiter, puis validez. Aucune polyligne du dessin n’est prise automatiquement. Dans « Insérer un bloc aux sommets », choisissez le bloc cible (PT-A1 par défaut, ou tout autre bloc défini dans le DWG), le calque, la rotation et l’échelle.',
+      },
+      {
+        title: 'Contrôler l’extraction des sommets',
+        body: 'Le nœud « Sommets de polyligne » lit les sommets LWPOLYLINE dans l’ordre du tracé et produit points, count, polylines et skipped. Si vous annulez la sélection ou ne cliquez aucune entité, la garde bloque l’exécution. Les entités non-polyligne ou les polylignes sans sommets sont comptées dans skipped avec un avertissement.',
+      },
+      {
+        title: 'Tester en Dry-run puis passer en Live',
+        body: 'Laissez DRY-RUN actif et exécutez : la sélection interactive est demandée dans AutoCAD, mais aucun INSERT réel n’est envoyé ; l’aperçu montre les blocs prévus (handles DRY-1, DRY-2…). En mode Live avec Dry-run désactivé, le moteur vérifie d’abord que le bloc existe dans le DWG puis envoie un INSERT réel par sommet (jusqu’à 5 000 points).',
+      },
+      {
+        title: 'Après l’insertion',
+        body: 'En Démo locale, une seule polyligne non verrouillée est simulée pour l’aperçu et les blocs créés sont ajoutés à l’aperçu CAD. En Live, contrôlez le nombre de blocs insérés et les coordonnées dans le journal ou via les nœuds Observation. Les insertions multiples sont séquentielles : vérifiez toujours l’aperçu Dry-run avant une écriture réelle.',
+      },
+    ],
+    tip: 'Seules les polylignes optimisées LWPOLYLINE exposent actuellement leurs sommets dans le Bridge C#. Si le compteur skipped est élevé ou si aucun sommet n’est trouvé en Live, vérifiez que le plugin Bridge déployé est à jour et que la polyligne cliquée n’est pas sur un calque verrouillé ou gelé.',
+    action: { label: 'Ouvrir le menu Templates', id: 'open-templates' },
   },
   {
     id: 'canvas-selection',

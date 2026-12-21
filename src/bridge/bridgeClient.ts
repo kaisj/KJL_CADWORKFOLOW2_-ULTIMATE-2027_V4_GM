@@ -456,6 +456,12 @@ export function mapDtoToCadEnt(raw: Record<string, unknown>): CadEnt {
   const ci = Math.trunc(toFiniteNumber(raw.colorIndex, 7));
   const type = String(raw.type || 'LINE').toUpperCase();
   const hText = toFiniteNumber(raw.hText, Number.NaN);
+  const points = Array.isArray(raw.points)
+    ? raw.points
+      .filter((p): p is Record<string, unknown> => isRecord(p))
+      .slice(0, 10000)
+      .map(p => ({ x: toFiniteNumber(p.x, 0), y: toFiniteNumber(p.y, 0), z: toFiniteNumber(p.z, 0) }))
+    : undefined;
   return {
     handle: typeof raw.handle === 'string' && raw.handle.trim() ? raw.handle.trim() : '0',
     type,
@@ -469,9 +475,11 @@ export function mapDtoToCadEnt(raw: Record<string, unknown>): CadEnt {
     length: toFiniteNumber(raw.length, 0),
     area: toFiniteNumber(raw.area, 0),
     rot: toFiniteNumber(raw.rot, 0),
+    ...(raw.scale !== undefined ? { scale: toFiniteNumber(raw.scale, 1) } : {}),
     hText: Number.isFinite(hText) ? hText : undefined,
     color: typeof raw.color === 'string' && raw.color.startsWith('#') ? raw.color : (ci === 256 || ci === 0 ? '#38bdf8' : aciToHex(ci)),
     lt: typeof raw.lt === 'string' && raw.lt ? raw.lt : 'Continuous',
+    ...(points && points.length ? { points } : {}),
   };
 }
 

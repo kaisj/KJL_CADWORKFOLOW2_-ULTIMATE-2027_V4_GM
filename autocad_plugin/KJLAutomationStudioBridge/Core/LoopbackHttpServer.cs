@@ -465,7 +465,7 @@ namespace KJL.AutomationStudio.Bridge.Core
             if (m == "POST" && path == "/api/v1/selection/query")
                 return await _dispatcher.InvokeAsync(() => _cad.QuerySelection(req), timeout).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/selection/interactive")
-                return await _dispatcher.InvokeAsync(() => _cad.InteractiveSelection(req), Math.Max(timeout, 60000)).ConfigureAwait(false);
+                return await _dispatcher.InvokeAsync(() => _cad.InteractiveSelection(req), Math.Max(timeout, 300000)).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/selection/previous")
                 return await _dispatcher.InvokeAsync(() => _cad.PreviousSelection(req), timeout).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/entities/create")

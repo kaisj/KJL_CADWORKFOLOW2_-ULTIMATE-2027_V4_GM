@@ -147,8 +147,12 @@ async function callWithRetryImpl(
   payload: Record<string, unknown> | undefined,
   bricks: NodeBrick[],
   signal?: AbortSignal,
+  override?: Partial<{ attempts: number; delayMs: number; timeoutMs: number }>,
 ): Promise<BridgeCallResult> {
-  const { attempts, delayMs, timeoutMs } = getRetryConfig(bricks);
+  const base = getRetryConfig(bricks);
+  const attempts = override?.attempts ?? base.attempts;
+  const delayMs = override?.delayMs ?? base.delayMs;
+  const timeoutMs = override?.timeoutMs ?? base.timeoutMs;
   const viaFlask = Boolean(settings.viaFlask);
   const body = method === 'POST' ? JSON.stringify(payload ?? {}) : undefined;
   let last: BridgeCallResult | null = null;
@@ -192,7 +196,8 @@ async function tryExecuteLive(
   if (!settings || settings.runMode !== 'live') return null;
   const callWithRetry = (
     s: BridgeSettings, m: 'GET' | 'POST', p: string, payload: Record<string, unknown> | undefined, b: NodeBrick[],
-  ) => callWithRetryImpl(s, m, p, payload, b, ctx.signal);
+    override?: Partial<{ attempts: number; delayMs: number; timeoutMs: number }>,
+  ) => callWithRetryImpl(s, m, p, payload, b, ctx.signal, override);
   const id = node.defId;
   const prm = node.params;
   const bOpts = compileBricksToBridgeOptions(bricks);
@@ -308,9 +313,10 @@ async function tryExecuteLive(
     return { outputs: { status: ctx.simulation ? 'REGEN (dry-run live)' : 'REGEN envoyé à AutoCAD' }, source: src };
   }
   if (id === 'sel.interactive') {
+    // Une seule tentative et un délai large : l'utilisateur doit cliquer dans AutoCAD sans être relancé ni coupé.
     const r = await callWithRetry(settings, 'POST', '/api/v1/selection/interactive', {
       message: String(prm.message || 'Sélectionnez les entités dans AutoCAD :'),
-    }, bricks);
+    }, bricks, { attempts: 1, timeoutMs: 300000 });
     const d = isObj(r.data) ? r.data : {};
     const list = (Array.isArray(d.entities) ? d.entities : []).map(x => mapDtoToCadEnt(x as Record<string, unknown>));
     return {
@@ -426,6 +432,54 @@ async function tryExecuteLive(
     }, bricks);
     const d = isObj(r.data) ? r.data : {};
     return { outputs: { issues: Array.isArray(d.issues) ? d.issues : [] }, source: src };
+  }
+  if (id === 'create.blocksAtPoints') {
+    const points = asList(inp.points);
+    if (!points.length) throw new Error('Aucun point fourni : impossible d’insérer les blocs.');
+    if (points.length > 5000) throw new Error(`Trop de points (${points.length} > 5000).`);
+    const block = String(inp.block || 'PT-A1');
+    const layer = String(bOpts.layer || inp.layer || 'STRUCTURE');
+    const rot = num(bOpts.rotation !== undefined ? bOpts.rotation : prm.rotation, 0);
+    const scale = num(bOpts.scale !== undefined ? bOpts.scale : prm.scale, 1);
+    if (!Number.isFinite(scale) || Math.abs(scale) < 1e-6) {
+      throw new Error('Échelle du bloc invalide : saisissez un facteur non nul (ex. 1, 0.5, 2).');
+    }
+    if (ctx.simulation) {
+      const preview = points.map((raw, i) => {
+        const c = pt(raw, { x: 0, y: 0, z: 0 });
+        return mapDtoToCadEnt({
+          handle: `DRY-${i + 1}`, type: 'INSERT', layer, block,
+          x: c.x, y: c.y, z: c.z, rot, scale, mark: bOpts.mark ? String(bOpts.mark) : '',
+        });
+      });
+      return { outputs: { entities: sel(preview), count: preview.length, simulation: true }, source: src };
+    }
+    const blkRes = await callWithRetry(settings, 'GET', '/api/v1/blocks', undefined, bricks);
+    const defs = (isObj(blkRes.data) && Array.isArray(blkRes.data.blocks) ? blkRes.data.blocks : []) as Record<string, unknown>[];
+    if (defs.length > 0 && !defs.some(b => String(b.name || '').trim().toLowerCase() === block.trim().toLowerCase())) {
+      throw new Error(`Bloc « ${block} » introuvable dans le DWG (définitions : ${defs.slice(0, 8).map(b => String(b.name || '?')).join(', ')}).`);
+    }
+    const created: CadEnt[] = [];
+    for (const raw of points) {
+      const c = pt(raw, { x: 0, y: 0, z: 0 });
+      const payload: Record<string, unknown> = {
+        kind: 'INSERT', block, layer,
+        x: c.x, y: c.y, z: c.z, x1: c.x, y1: c.y, z1: c.z,
+        rotation: rot, scale,
+        ...bOpts,
+        simulation: false,
+      };
+      payload.kind = 'INSERT'; payload.block = block; payload.layer = layer;
+      payload.x = c.x; payload.y = c.y; payload.z = c.z;
+      const r = await callWithRetry(settings, 'POST', '/api/v1/entities/create', payload, bricks);
+      const d = isObj(r.data) ? r.data : {};
+      created.push(mapDtoToCadEnt({
+        handle: d.handle ? String(d.handle) : `NEW${created.length + 1}`,
+        type: 'INSERT', layer: d.layer ? String(d.layer) : layer, block,
+        x: c.x, y: c.y, z: c.z, rot, scale, mark: bOpts.mark ? String(bOpts.mark) : '',
+      }));
+    }
+    return { outputs: { entities: sel(created), count: created.length }, source: src };
   }
   if (id.startsWith('create.')) {
     const kindMap: Record<string, string> = {
@@ -698,8 +752,12 @@ function executeCoreLocal(
     case 'doc.regen': out.status = 'REGEN OK (démo locale)'; break;
     case 'sel.all': out.selection = sel(applyRegexOpt(ents)); break;
     case 'sel.interactive': {
-      const l = ents.filter(e => e.layer === 'STRUCTURE');
-      out.selection = sel(l); out.status = `Sélection interactive (démo) : ${l.length} entités`; break;
+      const blocked = new Set(layers.filter(l => l.locked || l.frozen).map(l => l.name.toUpperCase()));
+      const pickedPoly = ents.find(e => /POLYLINE/i.test(e.type) && Array.isArray(e.points) && e.points.length > 0 && !blocked.has(e.layer.toUpperCase()));
+      const picked = pickedPoly ? [pickedPoly] : ents.filter(e => e.layer === 'STRUCTURE').slice(0, 1);
+      out.selection = sel(picked);
+      out.status = `Sélection interactive (démo) : ${picked.length} entité(s) simulée(s) — en Live, cliquez dans AutoCAD`;
+      break;
     }
     case 'sel.byLayer': {
       const pat = String(prm.layer || inp.layer || 'STRUCTURE');
@@ -793,6 +851,28 @@ function executeCoreLocal(
       out.points = pts; out.count = pts.length; out.labels = pts.map((_, i) => `${pfx}${first + i}`);
       break;
     }
+    case 'geo.polylineVertices': {
+      const list = firstEntInput();
+      const polys = list.filter(e => /POLYLINE/i.test(e.type));
+      const pts: { x: number; y: number; z: number }[] = [];
+      let missing = 0;
+      for (const e of polys) {
+        if (!Array.isArray(e.points) || !e.points.length) { missing++; continue; }
+        for (const raw of e.points) {
+          const p = pt(raw, { x: e.x, y: e.y, z: e.z });
+          pts.push({ x: p.x, y: p.y, z: p.z });
+        }
+      }
+      if (list.length > 0 && pts.length === 0) {
+        throw new Error('Aucun sommet extrait : sélectionnez une LWPOLYLINE (ou mettez à jour le Bridge C# pour lire les sommets).');
+      }
+      out.points = pts;
+      out.count = pts.length;
+      out.polylines = polys.length;
+      out.skipped = Math.max(0, list.length - polys.length) + missing;
+      if (out.skipped) hasWarning = true;
+      break;
+    }
     case 'pipe.confirm': out.entities = sel(firstEntInput()); out.confirmed = true; break;
     case 'geo.closest': { const p = pt(inp.point); const l = firstEntInput(); let best = p, bd = 1e18; l.forEach(e => { const d = Math.hypot(e.x - p.x, e.y - p.y); if (d < bd) { bd = d; best = { x: e.x, y: e.y, z: e.z }; } }); out.point = best; break; }
     case 'create.line': case 'create.rectangle': case 'create.polyline': case 'create.circle': case 'create.text': case 'create.blockref': {
@@ -816,6 +896,35 @@ function executeCoreLocal(
         rot: num(bOpts.rotation, 0),
       };
       out.entity = created; break;
+    }
+    case 'create.blocksAtPoints': {
+      const pts = asList(inp.points);
+      if (!pts.length) throw new Error('Aucun point fourni : impossible d’insérer les blocs.');
+      if (pts.length > 5000) throw new Error(`Trop de points (${pts.length} > 5000).`);
+      const block = String(inp.block || 'PT-A1');
+      const layer = String(bOpts.layer || inp.layer || 'STRUCTURE');
+      const g = num(bOpts.osnapGrid, 0);
+      const sn = (v: number) => g > 0 ? Math.round(v / g) * g : v;
+      const ci = num(bOpts.colorIndex, 256);
+      const rot = num(bOpts.rotation !== undefined ? bOpts.rotation : prm.rotation, 0);
+      const scale = num(bOpts.scale !== undefined ? bOpts.scale : prm.scale, 1);
+      if (!Number.isFinite(scale) || Math.abs(scale) < 1e-6) {
+        throw new Error('Échelle du bloc invalide : saisissez un facteur non nul (ex. 1, 0.5, 2).');
+      }
+      const created: CadEnt[] = pts.map((raw, i) => {
+        const c = pt(raw, { x: 300, y: 220, z: 0 });
+        return {
+          handle: `NEW${Math.floor(Math.random() * 0xFFFF).toString(16).toUpperCase()}-${i + 1}`,
+          type: 'INSERT', layer, block,
+          x: sn(c.x), y: sn(c.y), z: bOpts.elevation !== undefined ? num(bOpts.elevation) : c.z,
+          length: 0, area: 0,
+          color: ci !== 256 ? (ACI_HEX[ci] || '#34d399') : '#34d399',
+          lt: String(bOpts.linetype || 'Continuous'),
+          mark: bOpts.mark ? String(bOpts.mark) : undefined,
+          rot, scale,
+        };
+      });
+      out.entities = sel(created); out.count = created.length; break;
     }
     case 'mod.move': case 'mod.copy': {
       const dx = bOpts.dx !== undefined ? num(bOpts.dx) : num(inp.dx, id === 'mod.copy' ? 0 : 100);
