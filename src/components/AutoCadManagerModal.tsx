@@ -139,6 +139,11 @@ export function AutoCadManagerModal({
               </h2>
               <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-slate-400">
                 <span className="tabular-nums font-mono text-cyan-300">{installedVersions.length} version(s) installée(s)</span>
+                {showOfflineBanner && installedVersions.length > 0 && (
+                  <span className="text-[9.5px] px-1.5 py-0.5 rounded bg-amber-500/15 border border-amber-500/30 text-amber-300 font-semibold">
+                    dernier inventaire connu
+                  </span>
+                )}
                 <span>·</span>
                 <span className="tabular-nums font-mono text-emerald-300">{totalRunning} session(s) ouverte(s)</span>
                 <span>·</span>

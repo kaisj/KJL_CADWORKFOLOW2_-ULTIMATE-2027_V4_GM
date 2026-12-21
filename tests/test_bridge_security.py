@@ -507,6 +507,40 @@ class TestBridgeApiSecurity(unittest.TestCase):
             non_cad = self.client.post("/api/bridge/sessions/focus-pid", json={"pid": 9999}, headers=self.auth_headers())
             self.assertEqual(non_cad.status_code, 404)
 
+    def test_inventaire_conserve_le_cache_si_le_scan_echoue(self):
+        original_cache = dict(bd._INSTALL_CACHE)
+        fake_inst = {
+            "year": 2026, "series": "R25.1", "name": "AutoCAD 2026",
+            "exePath": r"C:\Program Files\Autodesk\AutoCAD 2026\acad.exe", "exeExists": True,
+            "supported": True, "isLt": False, "pluginForThisVersion": False,
+            "reason": None, "runningInstances": 0,
+        }
+        try:
+            bd._INSTALL_CACHE.clear()
+            bd._INSTALL_CACHE.update({"ts": 0.0, "bundle": "", "rows": []})
+            with mock.patch.object(bd.os, "name", "nt"), \
+                 mock.patch.object(bd, "scan_autocad", return_value={"ok": True, "installations": [
+                     {"year": 2026, "series": "R25.1", "name": "AutoCAD 2026", "exePath": fake_inst["exePath"],
+                      "exeExists": True, "supported": True, "isLt": False, "pluginForThisVersion": False,
+                      "reason": None},
+                 ]}) as scan_mock:
+                rows = bd._get_cached_installed_versions("KJLAutomationStudioBridge", force=True)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["year"], 2026)
+            self.assertFalse(scan_mock.call_args.kwargs.get("include_runtime", True))
+
+            with mock.patch.object(bd.os, "name", "nt"), \
+                 mock.patch.object(bd, "scan_autocad", side_effect=RuntimeError("scan en échec")):
+                rows_after = bd._get_cached_installed_versions("KJLAutomationStudioBridge", force=True)
+            self.assertEqual(rows_after, rows)
+            with mock.patch.object(bd.os, "name", "nt"), \
+                 mock.patch.object(bd, "scan_autocad", return_value={"ok": False, "installations": []}):
+                rows_failed = bd._get_cached_installed_versions("KJLAutomationStudioBridge", force=True)
+            self.assertEqual(rows_failed, rows)
+        finally:
+            bd._INSTALL_CACHE.clear()
+            bd._INSTALL_CACHE.update(original_cache)
+
     def test_launch_autocad_valide_auth_inventaire_et_dwg(self):
         unauth = self.client.post("/api/bridge/sessions/launch", json={"year": 2026}, headers={"Origin": GOOD_ORIGIN})
         self.assertEqual(unauth.status_code, 401)

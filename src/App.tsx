@@ -761,7 +761,6 @@ export default function App() {
       if (bridgeSettings.runMode !== 'live') {
         setLiveSessions([]);
         setUnbridgedProcesses([]);
-        setInstalledVersions([]);
       }
       refreshSessionsFnRef.current = null;
       return;
@@ -799,9 +798,10 @@ export default function App() {
 
         const sessions = disc.sessions;
         knownPorts = sessions.map(s => s.port);
-        setLiveSessions(sessions);
-        setUnbridgedProcesses(disc.unbridgedProcesses);
-        setInstalledVersions(disc.installedVersions);
+        const flaskUnavailable = disc.flaskReachable === false;
+        if (!(flaskUnavailable && viaFlask)) setLiveSessions(sessions);
+        if (!flaskUnavailable) setUnbridgedProcesses(disc.unbridgedProcesses);
+        if (disc.inventoryAvailable) setInstalledVersions(disc.installedVersions);
         if (typeof disc.windows === 'boolean') setCadHostWindows(disc.windows);
         if (typeof disc.flaskReachable === 'boolean') setCadFlaskReachable(disc.flaskReachable);
 
@@ -1388,9 +1388,11 @@ export default function App() {
         force,
         skipDirectRangeScan: true,
       });
-      setLiveSessions(disc.sessions);
-      setUnbridgedProcesses(disc.unbridgedProcesses);
-      setInstalledVersions(disc.installedVersions);
+      if (disc.flaskReachable !== false) {
+        setLiveSessions(disc.sessions);
+        setUnbridgedProcesses(disc.unbridgedProcesses);
+      }
+      if (disc.inventoryAvailable) setInstalledVersions(disc.installedVersions);
       if (typeof disc.windows === 'boolean') setCadHostWindows(disc.windows);
       if (typeof disc.flaskReachable === 'boolean') setCadFlaskReachable(disc.flaskReachable);
       if (disc.flaskReachable && disc.installedVersions.length > 0) {

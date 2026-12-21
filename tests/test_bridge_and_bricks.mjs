@@ -670,6 +670,9 @@ try {
       assert.equal(disc.sessions[0].year, 2027);
       assert.equal(disc.sessions[1].year, 2025);
       assert.equal(disc.sessions[1].documents.length, 2);
+      assert.equal(disc.inventoryAvailable, false);
+      assert.equal(disc.installedVersions.length, 0);
+      assert.equal(disc.flaskReachable, undefined, 'Flask non interrogé : ne pas prétendre hors-ligne');
 
       const swDoc = await switchLiveSessionDocument(cfg, s2025.port, { name: 'COUPES_2025.dwg', identity: '{2025-B}' }, false);
       assert.equal(swDoc.ok, true);
@@ -740,9 +743,52 @@ try {
       assert.equal(res.unbridgedProcesses.length, 1);
       assert.equal(res.unbridgedProcesses[0].inferredDocument, 'MEP.dwg');
       assert.equal(res.installedVersions.length, 1);
+      assert.equal(res.inventoryAvailable, true);
     } finally {
       await flaskMock.close();
     }
+  });
+
+  await test('discoverLiveSessions signale un inventaire indisponible quand Flask répond sans installedVersions', async () => {
+    const flaskMock = await new Promise((resolve, reject) => {
+      const srv = http.createServer((req, res) => {
+        const u = new URL(req.url, 'http://127.0.0.1');
+        if (u.pathname === '/api/bridge/sessions') {
+          const body = JSON.stringify({ ok: true, simulated: false, sessions: [], conflicts: [], unbridgedProcesses: [] });
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+          res.end(body);
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+      srv.on('error', reject);
+      srv.listen(0, '127.0.0.1', () => resolve({
+        port: srv.address().port,
+        close: () => new Promise(r => srv.close(r)),
+      }));
+    });
+    try {
+      const cfg = { ...DEFAULT_BRIDGE_SETTINGS, runMode: 'live', viaFlask: false, flaskPort: flaskMock.port, authToken: 'kjl_flask_secret_456' };
+      const res = await discoverLiveSessions(cfg, false, { timeoutMs: 1200, force: false });
+      assert.equal(res.flaskReachable, true);
+      assert.equal(res.inventoryAvailable, false);
+      assert.equal(res.installedVersions.length, 0);
+    } finally {
+      await flaskMock.close();
+    }
+  });
+
+  await test('discoverLiveSessions en repli direct ne prétend pas un inventaire vide disponible', async () => {
+    const res = await discoverLiveSessions(
+      { ...DEFAULT_BRIDGE_SETTINGS, runMode: 'live', viaFlask: true, flaskPort: 1, authToken: 'kjl_flask_secret_456' },
+      true,
+      { timeoutMs: 300, skipDirectRangeScan: true },
+    );
+    assert.equal(res.flaskReachable, false);
+    assert.equal(res.inventoryAvailable, false);
+    assert.deepEqual(res.installedVersions, []);
+    assert.deepEqual(res.sessions, []);
   });
 
   await test('Sécurité frontend : origines locales strictes, regex utilisateur bornées, validation sync DTO', async () => {

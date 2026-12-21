@@ -297,6 +297,128 @@ class TestInventoryScan(unittest.TestCase):
         self.assertIn("productCode", kinds)
         self.assertIn("command", kinds)
 
+    def test_annee_deduite_de_la_cle_serie_et_du_champ_release(self):
+        custom = self.root / "Installations" / "Poste_AutoCAD"
+        custom.mkdir(parents=True, exist_ok=True)
+        (custom / "acad.exe").write_bytes(b"MZ")
+        base = r"SOFTWARE\Autodesk\AutoCAD"
+        tree = {
+            base: {"subkeys": ["R25.1"]},
+            f"{base}\\R25.1": {"subkeys": ["ACAD-8501:40C"]},
+            f"{base}\\R25.1\\ACAD-8501:40C": {
+                "values": {"AcadLocation": str(custom), "ProductName": "AutoCAD", "Release": "25.1"},
+            },
+        }
+        empty_pf = self.root / "Program Files Vide"
+        empty_pf.mkdir(exist_ok=True)
+        rep = self._scan(
+            registry=FakeRegistry(tree),
+            program_files=[empty_pf],
+            env={**self.env, "PROGRAMFILES": str(empty_pf)},
+        )
+        by_year = {i["year"]: i for i in rep["installations"] if i["supported"]}
+        self.assertIn(2026, by_year)
+        self.assertEqual(by_year[2026]["series"], "R25.1")
+        self.assertEqual(by_year[2026]["source"], "registry-autodesk")
+        self.assertEqual(by_year[2026]["exePath"], str(custom / "acad.exe"))
+        self.assertTrue(by_year[2026]["exeExists"])
+        matrix = inv.load_year_matrix()
+        self.assertEqual(inv._year_from_release(["R25.1"], matrix), 2026)
+        self.assertEqual(inv._year_from_release(["25.1"], matrix), 2026)
+        self.assertEqual(inv._year_from_release(["R24.3"], matrix), 2024)
+        self.assertIsNone(inv._year_from_release(["R99.9"], matrix))
+
+    def test_detection_filesystem_lt_et_dossier_sans_espace(self):
+        pf2 = self.root / "Program Files 2"
+        lt_dir = pf2 / "Autodesk" / "AutoCAD LT 2026"
+        lt_dir.mkdir(parents=True, exist_ok=True)
+        (lt_dir / "acadlt.exe").write_bytes(b"MZ")
+        compact = pf2 / "Autodesk" / "AutoCAD2024"
+        compact.mkdir(parents=True, exist_ok=True)
+        (compact / "acad.exe").write_bytes(b"MZ")
+        rep = self._scan(
+            registry=FakeRegistry({}),
+            program_files=[pf2],
+            env={**self.env, "PROGRAMFILES": str(pf2)},
+        )
+        lts = [i for i in rep["installations"] if i["isLt"]]
+        self.assertEqual(len(lts), 1)
+        self.assertEqual(lts[0]["year"], 2026)
+        self.assertFalse(lts[0]["supported"])
+        self.assertIn("LT", lts[0]["reason"])
+        self.assertTrue(lts[0]["exePath"].endswith("acadlt.exe"))
+        self.assertTrue(lts[0]["exeExists"])
+        supported = {i["year"]: i for i in rep["installations"] if i["supported"]}
+        self.assertIn(2024, supported)
+        self.assertEqual(supported[2024]["exePath"], str(compact / "acad.exe"))
+
+    def test_dedup_enrichit_une_entree_registre_sans_annee(self):
+        base = r"SOFTWARE\Autodesk\AutoCAD"
+        tree = {
+            base: {"subkeys": ["RXX"]},
+            f"{base}\\RXX": {"subkeys": ["ACAD-9901:409"]},
+            f"{base}\\RXX\\ACAD-9901:409": {
+                "values": {"AcadLocation": str(self.d26), "ProductName": "AutoCAD"},
+            },
+        }
+        rep = self._scan(registry=FakeRegistry(tree))
+        matches = [i for i in rep["installations"] if i["installDir"] == str(self.d26)]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["year"], 2026)
+        self.assertTrue(matches[0]["supported"])
+        self.assertEqual(matches[0]["exePath"], str(self.d26 / "acad.exe"))
+
+    def test_include_runtime_false_evite_les_sous_processus(self):
+        runner = make_runner(self.d26 / "acad.exe")
+        rep = self._scan(runner=runner, include_runtime=False)
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(rep["running"], [])
+        self.assertEqual(rep["dotnetSdks"], [])
+        self.assertEqual(rep["prerequisites"], [])
+        self.assertEqual(rep["detectedYears"], [2022, 2024, 2026, 2027])
+        self.assertTrue(rep["ok"])
+
+    def test_filtre_aides_addons_et_priorite_nom_autocad(self):
+        base = r"SOFTWARE\Autodesk\AutoCAD"
+        uninstall = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+        generic_root = self.root / "Generic" / "Autodesk"
+        generic_root.mkdir(parents=True, exist_ok=True)
+        addon_dir = self.root / "Addon VBA"
+        addon_dir.mkdir(parents=True, exist_ok=True)
+        tree = {
+            base: {"subkeys": ["R25.1"]},
+            rf"{base}\R25.1": {"subkeys": ["ACAD-8100:409", "ACAD-8101:409", "ACHELP-9134:409"]},
+            rf"{base}\R25.1\ACAD-8100:409": {
+                "values": {"AcadLocation": str(self.d26), "ProductName": "Autodesk Civil 3D 2026 - English"},
+            },
+            rf"{base}\R25.1\ACAD-8101:409": {
+                "values": {"AcadLocation": str(self.d26), "ProductName": "AutoCAD 2026 - English"},
+            },
+            rf"{base}\R25.1\ACHELP-9134:409": {
+                "values": {"ProductName": "Offline Help for AutoCAD 2026 - English"},
+            },
+            uninstall: {"subkeys": ["VbaAddon", "GenericRoot"]},
+            rf"{uninstall}\VbaAddon": {
+                "values": {"DisplayName": "Autodesk AutoCAD 2025 VBA Enabler", "InstallLocation": str(addon_dir)},
+            },
+            rf"{uninstall}\GenericRoot": {
+                "values": {"DisplayName": "Autodesk AutoCAD 2025 - Français (French)", "InstallLocation": str(generic_root)},
+            },
+        }
+        empty_pf = self.root / "Program Files Vide 2"
+        empty_pf.mkdir(exist_ok=True)
+        rep = self._scan(
+            registry=FakeRegistry(tree),
+            program_files=[empty_pf],
+            env={**self.env, "PROGRAMFILES": str(empty_pf)},
+        )
+        self.assertEqual(rep["detectedYears"], [2026])
+        self.assertEqual(len(rep["installations"]), 1)
+        inst = rep["installations"][0]
+        self.assertEqual(inst["name"], "AutoCAD 2026 - English")
+        self.assertEqual(inst["exePath"], str(self.d26 / "acad.exe"))
+        self.assertTrue(inst["supported"])
+
     def test_hote_non_windows_explicite(self):
         rep = inv.scan_autocad(is_windows=False)
         self.assertTrue(rep["ok"])

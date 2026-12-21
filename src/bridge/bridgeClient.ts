@@ -623,7 +623,7 @@ export async function callStudioBridge<T extends Record<string, unknown> = Recor
 }
 
 export function extractAcadYearFromTarget(target: string): number | null {
-  const m = /\b(201[5-9]|202[0-7])\b/.exec(target || '');
+  const m = /\b(20\d{2})\b/.exec(target || '');
   return m ? Number(m[1]) : null;
 }
 
@@ -703,6 +703,8 @@ export interface DiscoverLiveSessionsResult {
   conflicts: { port: number; service: string; appId: string }[];
   unbridgedProcesses: UnbridgedCadProcess[];
   installedVersions: InstalledCadVersion[];
+  /** true uniquement quand la liste provient d'un inventaire Flask valide (un tableau vide peut alors être un vrai « 0 installé »). */
+  inventoryAvailable?: boolean;
   windows?: boolean;
   flaskReachable?: boolean;
 }
@@ -728,11 +730,13 @@ export async function discoverLiveSessions(
 ): Promise<DiscoverLiveSessionsResult> {
   const timeoutMs = opts.timeoutMs ?? 1200;
   const shouldQueryFlask = viaFlask || (!opts.ports?.length && Boolean(settings.authToken) && Number(settings.flaskPort) > 0);
+  let flaskAttempted = false;
   if (shouldQueryFlask) {
+    flaskAttempted = true;
     const qs = `expectedAppId=${encodeURIComponent(settings.appId)}&expectedService=${encodeURIComponent(settings.bundleName)}${opts.force ? '&force=1' : ''}`;
     const url = `http://127.0.0.1:${settings.flaskPort}/api/bridge/sessions?${qs}`;
     const ctrl = new AbortController();
-    const timer = globalThis.setTimeout(() => ctrl.abort(), Math.max(timeoutMs, 2500));
+    const timer = globalThis.setTimeout(() => ctrl.abort(), Math.max(timeoutMs, opts.force ? 6000 : 2500));
     try {
       const headers: Record<string, string> = {};
       if (settings.authToken) {
@@ -750,12 +754,14 @@ export async function discoverLiveSessions(
           installedVersions?: InstalledCadVersion[];
         };
         if (payload.ok && payload.simulated !== true && Array.isArray(payload.sessions)) {
+          const hasInventory = Array.isArray(payload.installedVersions);
           return {
             ok: true,
             sessions: payload.sessions,
             conflicts: Array.isArray(payload.conflicts) ? payload.conflicts : [],
             unbridgedProcesses: Array.isArray(payload.unbridgedProcesses) ? payload.unbridgedProcesses : [],
-            installedVersions: Array.isArray(payload.installedVersions) ? payload.installedVersions : [],
+            installedVersions: hasInventory ? (payload.installedVersions as InstalledCadVersion[]) : [],
+            inventoryAvailable: hasInventory,
             windows: typeof payload.windows === 'boolean' ? payload.windows : undefined,
             flaskReachable: true,
           };
@@ -773,7 +779,10 @@ export async function discoverLiveSessions(
   if (opts.ports && opts.ports.length) {
     ports = Array.from(new Set(opts.ports.filter(p => Number.isInteger(p) && p >= 1024 && p <= 65535)));
   } else if (opts.skipDirectRangeScan) {
-    return { ok: true, sessions: [], conflicts: [], unbridgedProcesses: [], installedVersions: [], flaskReachable: false };
+    return {
+      ok: true, sessions: [], conflicts: [], unbridgedProcesses: [], installedVersions: [],
+      inventoryAvailable: false, flaskReachable: flaskAttempted ? false : undefined,
+    };
   } else if (opts.scanFullRange) {
     ports = Array.from({ length: BRIDGE_PORT_SPAN }, (_, i) => basePort + i).filter(p => p <= 65535);
   } else {
@@ -793,7 +802,10 @@ export async function discoverLiveSessions(
     if (b.lastActivityUtcMs !== a.lastActivityUtcMs) return b.lastActivityUtcMs - a.lastActivityUtcMs;
     return a.port - b.port;
   });
-  return { ok: true, sessions, conflicts, unbridgedProcesses: [], installedVersions: [], flaskReachable: false };
+  return {
+    ok: true, sessions, conflicts, unbridgedProcesses: [], installedVersions: [],
+    inventoryAvailable: false, flaskReachable: flaskAttempted ? false : undefined,
+  };
 }
 
 /** Met au premier plan une fenêtre AutoCAD ouverte qui n'a pas encore chargé le plugin Bridge. */

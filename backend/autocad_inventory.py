@@ -230,7 +230,7 @@ def list_autocad_processes(runner: Runner | None) -> tuple[list[dict[str, Any]],
         "Get-Process -Name acad,acadlt,accoreconsole -ErrorAction SilentlyContinue | "
         "Select-Object Id,ProcessName,Path,MainWindowTitle | ConvertTo-Json -Compress",
     ]
-    proc = _run_capture(ps_cmd, runner, timeout=20)
+    proc = _run_capture(ps_cmd, runner, timeout=8)
     if proc is not None and getattr(proc, "returncode", 1) == 0:
         text = (getattr(proc, "stdout", "") or "").strip()
         if not text:
@@ -257,7 +257,7 @@ def list_autocad_processes(runner: Runner | None) -> tuple[list[dict[str, Any]],
     rows: list[dict[str, Any]] = []
     any_ok = False
     for exe_name, proc_name in (("acad.exe", "acad"), ("acadlt.exe", "acadlt")):
-        proc = _run_capture(["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {exe_name}"], runner, timeout=15)
+        proc = _run_capture(["tasklist", "/FO", "CSV", "/NH", "/FI", f"IMAGENAME eq {exe_name}"], runner, timeout=4)
         if proc is not None and getattr(proc, "returncode", 1) == 0:
             any_ok = True
             for parts in csv.reader((getattr(proc, "stdout", "") or "").splitlines()):
@@ -427,34 +427,94 @@ def _plugin_matches(series_num: float | None, bundles: list[dict[str, Any]], bun
 # --------------------------------------------------------------------------- #
 def _year_from_texts(*texts: Any) -> int | None:
     for text in texts:
-        m = re.search(r"AutoCAD(?:\s+LT)?\s+(20\d{2})", str(text or ""), re.I)
+        m = re.search(r"AutoCAD(?:\u00ae|\u2122)?(?:\s+LT)?[\s\-_:]*(20\d{2})\b", str(text or ""), re.I)
         if m:
             return int(m.group(1))
     return None
 
 
+def _auto_cad_name_year(text: Any) -> int | None:
+    m = re.match(r"^(?:Autodesk\s+)?AutoCAD(?:\u00ae|\u2122)?(?:\s+LT)?[\s\-_:]*(20\d{2})\b", str(text or "").strip(), re.I)
+    return int(m.group(1)) if m else None
+
+
+def _year_from_release(release_values: Iterable[Any], matrix: Mapping[int, dict[str, Any]]) -> int | None:
+    """Déduit l'année depuis une clé de série (R25.1) ou une valeur Release (25.1)."""
+    lookup: dict[str, int] = {}
+    for year, info in matrix.items():
+        series = str(info.get("series") or "").strip().upper()
+        if series:
+            lookup[series] = year
+    for raw in release_values:
+        token = str(raw or "").strip().upper().replace(" ", "")
+        if not token:
+            continue
+        m = re.match(r"^R?(\d+)(?:\.(\d+))?", token)
+        if not m:
+            continue
+        token = f"R{int(m.group(1))}.{m.group(2) or '0'}"
+        if token in lookup:
+            return lookup[token]
+    return None
+
+
 def _is_lt(*texts: Any) -> bool:
-    return any(re.search(r"\bAutoCAD\s+LT\b|\bLT\s+20\d{2}\b", str(t or ""), re.I) for t in texts)
+    return any(
+        re.search(r"\bAutoCAD[\s\-_]*(?:LT|\u00ae|\u2122)?[\s\-_]*LT\b|\bLT[\s\-_]*20\d{2}\b", str(t or ""), re.I)
+        for t in texts
+    )
 
 
-def _registry_candidates(registry: Any) -> list[dict[str, Any]]:
+_AUX_PRODUCT_RE = re.compile(
+    r"\b(vba enabler|offline help|language pack|help|updates?|service pack|sp\d|object enabler|"
+    r"country kit|add-?ins?|plugins?|content|shared|private pack|performance feedback|dynamo|"
+    r"project explorer|open in desktop|feedback tool|language)\b",
+    re.I,
+)
+
+
+def _is_auxiliary_autocad_product(name: Any) -> bool:
+    return bool(_AUX_PRODUCT_RE.search(str(name or "")))
+
+
+def _is_generic_autodesk_root(location: Any) -> bool:
+    text = str(location or "").strip()
+    return bool(text) and Path(text).name.lower() == "autodesk"
+
+
+def _name_priority(name: Any) -> int:
+    text = str(name or "").strip()
+    if re.match(r"^AutoCAD(?:\s+LT)?[\s\-_:]*(20\d{2})\b", text, re.I):
+        return 0
+    if re.match(r"^(?:Autodesk\s+)?AutoCAD(?:\s+LT)?[\s\-_:]*(20\d{2})\b", text, re.I):
+        return 1
+    if text.lower().startswith("autocad ("):
+        return 3
+    return 2
+
+
+def _registry_candidates(registry: Any, matrix: Mapping[int, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
+    matrix = matrix or {}
     base = r"SOFTWARE\Autodesk\AutoCAD"
     for release_key in _safe_subkeys(registry, base):
         for product_key in _safe_subkeys(registry, f"{base}\\{release_key}"):
             vals = _safe_values_lower(registry, f"{base}\\{release_key}\\{product_key}")
-            location = vals.get("acadlocation") or vals.get("location") or vals.get("installdir") or ""
-            product_name = vals.get("productname") or ""
-            if not str(location).strip() and not str(product_name).strip():
-                continue
+            location = str(vals.get("acadlocation") or vals.get("location") or vals.get("installdir") or "").strip()
+            product_name = str(vals.get("productname") or "").strip()
+            if not location:
+                continue  # ex. Offline Help / VBA Enabler : pas de dossier donc pas d'installation lançable
+            release_value = vals.get("release") or vals.get("productversion") or ""
+            year = _year_from_texts(product_name, location) or _year_from_release((release_key, release_value), matrix)
             out.append({
                 "source": "registry-autodesk",
-                "install_dir": str(location or "").strip(),
-                "name": str(product_name or f"AutoCAD ({release_key})").strip(),
+                "install_dir": location,
+                "name": product_name or f"AutoCAD ({release_key})",
                 "release_key": release_key,
+                "release_value": str(release_value or "").strip(),
                 "product_key": product_key,
-                "year": _year_from_texts(product_name, location),
-                "is_lt": _is_lt(product_name),
+                "year": year,
+                "is_lt": _is_lt(product_name, location, release_key),
             })
 
     uninstall_roots = (
@@ -465,19 +525,20 @@ def _registry_candidates(registry: Any) -> list[dict[str, Any]]:
         for sub in _safe_subkeys(registry, root):
             vals = _safe_values_lower(registry, f"{root}\\{sub}")
             display = str(vals.get("displayname") or "").strip()
-            if not re.match(r"^AutoCAD(\s+LT)?\s+20\d{2}", display, re.I):
+            if _auto_cad_name_year(display) is None or _is_auxiliary_autocad_product(display):
                 continue
             location = str(vals.get("installlocation") or "").strip()
-            if not location:
+            if not location or _is_generic_autodesk_root(location):
                 continue  # entree sans dossier exploitable : ignoree (pas de faux positif)
             out.append({
                 "source": "registry-uninstall",
                 "install_dir": location,
                 "name": display,
                 "release_key": "",
+                "release_value": "",
                 "product_key": sub,
                 "year": _year_from_texts(display, location),
-                "is_lt": _is_lt(display),
+                "is_lt": _is_lt(display, location),
             })
     return out
 
@@ -499,16 +560,23 @@ def _filesystem_candidates(program_files: Iterable[Path | str]) -> list[dict[str
             continue
         for folder in dirs:
             exe = folder / "acad.exe"
+            is_lt = False
             if not exe.is_file():
-                continue
+                exe = folder / "acadlt.exe"
+                if not exe.is_file():
+                    continue
+                is_lt = True
             out.append({
                 "source": "filesystem",
                 "install_dir": str(folder),
                 "name": folder.name,
                 "release_key": "",
+                "release_value": "",
                 "product_key": "",
                 "year": _year_from_texts(folder.name),
-                "is_lt": _is_lt(folder.name),
+                "is_lt": is_lt or _is_lt(folder.name),
+                "exe_name": exe.name,
+                "exe_path": str(exe),
             })
     return out
 
@@ -543,6 +611,7 @@ def scan_autocad(
     upgrade_code: str = DEFAULT_UPGRADE_CODE,
     commands: Iterable[str] = DEFAULT_COMMANDS,
     is_windows: bool | None = None,
+    include_runtime: bool = True,
 ) -> dict[str, Any]:
     """Inventaire reel, en lecture seule. Ne leve jamais pour un environnement absent : renvoie un rapport explicite."""
     if not BUNDLE_NAME_RE.match(bundle_name):
@@ -587,7 +656,10 @@ def scan_autocad(
 
     env_map: Mapping[str, str] = env if env is not None else (dict(os.environ) if windows else {})
     pf_list = [Path(p) for p in program_files] if program_files is not None else (_default_program_files(env_map) if windows else [])
-    run_cmd: Runner | None = runner if runner is not None else (subprocess.run if windows else None)
+    run_cmd: Runner | None = (
+        (runner if runner is not None else (subprocess.run if windows else None))
+        if include_runtime else None
+    )
 
     reg = registry
     if reg is None and windows:
@@ -599,27 +671,63 @@ def scan_autocad(
 
     candidates: list[dict[str, Any]] = []
     if reg is not None:
-        candidates.extend(_registry_candidates(reg))
+        candidates.extend(_registry_candidates(reg, matrix))
     candidates.extend(_filesystem_candidates(pf_list))
     # priorite : registre Autodesk > programmes desinstalles > systeme de fichiers
     priority = {"registry-autodesk": 0, "registry-uninstall": 1, "filesystem": 2}
     candidates.sort(key=lambda c: priority.get(c["source"], 9))
 
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    staged: list[dict[str, Any]] = []
+    by_key: dict[str, dict[str, Any]] = {}
     for cand in candidates:
-        install_dir = cand.get("install_dir") or ""
+        install_dir = str(cand.get("install_dir") or "")
         year = cand.get("year")
-        series = ""
-        if year in matrix:
-            series = matrix[year]["series"]
-        elif cand.get("release_key"):
-            series = cand["release_key"]
+        release_key = str(cand.get("release_key") or "")
+        release_value = str(cand.get("release_value") or "")
+        if year is None:
+            year = _year_from_release((release_key, release_value), matrix)
+        series = matrix[year]["series"] if year in matrix else release_key
         key = _norm_dir(install_dir) or f"{series}|{year}|{cand.get('name', '')}"
-        if key in seen:
+        existing = by_key.get(key)
+        if existing is not None:
+            if existing.get("year") is None and year is not None:
+                existing["year"] = year
+                existing["_series"] = series
+                existing["reason"] = None
+            if _name_priority(cand.get("name")) < _name_priority(existing.get("name")):
+                existing["name"] = cand.get("name")
+                existing["is_lt"] = bool(existing.get("is_lt") or cand.get("is_lt"))
+            if not existing.get("release_key") and release_key:
+                existing["release_key"] = release_key
+            if not existing.get("exe_path") and cand.get("exe_path"):
+                existing["exe_path"] = cand.get("exe_path")
+                existing["exe_name"] = cand.get("exe_name")
+                existing["is_lt"] = bool(existing.get("is_lt") or cand.get("is_lt"))
+            if existing.get("source") != "registry-autodesk" and not existing.get("install_dir") and install_dir:
+                existing["install_dir"] = install_dir
             continue
-        seen.add(key)
+        entry = dict(cand)
+        entry["year"] = year
+        entry["_series"] = series
+        by_key[key] = entry
+        staged.append(entry)
+
+    merged: list[dict[str, Any]] = []
+    for cand in staged:
+        install_dir = str(cand.get("install_dir") or "")
+        year = cand.get("year")
+        series = str(cand.get("_series") or "")
         is_lt = bool(cand.get("is_lt"))
+        exe_path = str(cand.get("exe_path") or "")
+        if not exe_path and install_dir:
+            exe_path = str(Path(install_dir) / ("acadlt.exe" if is_lt else "acad.exe"))
+        if install_dir and exe_path:
+            exe_candidate = Path(exe_path)
+            if not exe_candidate.is_file():
+                alt = Path(install_dir) / ("acad.exe" if is_lt else "acadlt.exe")
+                if alt.is_file():
+                    exe_path = str(alt)
+                    is_lt = alt.name.lower() == "acadlt.exe"
         supported = bool(year in matrix and series and not is_lt)
         reason = None
         if is_lt:
@@ -642,7 +750,7 @@ def scan_autocad(
             "releaseKey": cand.get("release_key") or "",
             "productKey": cand.get("product_key") or "",
             "installDir": install_dir,
-            "exePath": str(Path(install_dir) / "acad.exe") if install_dir else "",
+            "exePath": exe_path,
         })
 
     # SDK .NET et processus
@@ -655,7 +763,8 @@ def scan_autocad(
             report["warnings"].append(running_message)
     else:
         running = []
-        report["warnings"].append("Verification des SDK .NET et des processus ignoree (hote non Windows).")
+        if include_runtime:
+            report["warnings"].append("Verification des SDK .NET et des processus ignoree (hote non Windows).")
     report["dotnetSdks"] = sdks
     report["dotnetMessage"] = dotnet_message
     report["running"] = running
@@ -727,7 +836,7 @@ def scan_autocad(
     report["supportedInstallations"] = sum(1 for i in merged if i["supported"])
     report["detectedYears"] = detected_years
 
-    if run_cmd is not None or windows:
+    if include_runtime and (run_cmd is not None or windows):
         prereqs: list[dict[str, Any]] = []
         for major, label, why in (
             (8, "SDK .NET 8.0", "Compilation SDK-style des cibles net45 a net48 et net8.0-windows (AutoCAD 2015-2026)."),

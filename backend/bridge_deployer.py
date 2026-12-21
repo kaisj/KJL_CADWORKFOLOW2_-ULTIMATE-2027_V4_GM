@@ -206,7 +206,7 @@ def _is_allowed_bridge_port(
 
 
 def _extract_acad_year(target: str) -> int | None:
-    match = re.search(r"\b(201[5-9]|202[0-7])\b", target or "")
+    match = re.search(r"\b(20\d{2})\b", target or "")
     return int(match.group(1)) if match else None
 
 
@@ -699,34 +699,46 @@ def _infer_doc_from_window_title(title: str) -> str | None:
 
 def _get_running_acad_processes(force: bool = False) -> list[dict]:
     now = time.monotonic()
+    cached_rows: list[dict] = []
     with _PROCESS_CACHE_LOCK:
         cached_ts = float(_PROCESS_CACHE.get("ts") or 0.0)
-        cached_rows = _PROCESS_CACHE.get("rows")
-        if not force and (now - cached_ts) < 2.0 and isinstance(cached_rows, list):
-            return list(cached_rows)
+        cached_rows = [dict(r) for r in (_PROCESS_CACHE.get("rows") or []) if isinstance(r, dict)]
+        if not force and (now - cached_ts) < 4.0 and isinstance(_PROCESS_CACHE.get("rows"), list):
+            return cached_rows
     if os.name != "nt":
         return []
-    rows, _err = list_autocad_processes(subprocess.run)
+    try:
+        rows, err = list_autocad_processes(subprocess.run)
+    except Exception:  # noqa: BLE001
+        rows, err = [], "Erreur lors de la lecture des processus AutoCAD."
     with _PROCESS_CACHE_LOCK:
         _PROCESS_CACHE["ts"] = time.monotonic()
-        _PROCESS_CACHE["rows"] = list(rows)
-    return list(rows)
+        if err and cached_rows:
+            _PROCESS_CACHE["rows"] = [dict(r) for r in cached_rows]
+            return [dict(r) for r in cached_rows]
+        _PROCESS_CACHE["rows"] = [dict(r) for r in rows]
+    return [dict(r) for r in rows]
 
 
 def _get_cached_installed_versions(bundle_name: str, force: bool = False) -> list[dict]:
     if os.name != "nt":
         return []
     now = time.monotonic()
+    stale_rows: list[dict] = []
     with _INSTALL_CACHE_LOCK:
         cached_ts = float(_INSTALL_CACHE.get("ts") or 0.0)
         cached_bundle = str(_INSTALL_CACHE.get("bundle") or "")
         cached_rows = _INSTALL_CACHE.get("rows")
-        if not force and cached_bundle == bundle_name and (now - cached_ts) < 30.0 and isinstance(cached_rows, list):
-            return [dict(r) for r in cached_rows]
+        if cached_bundle == bundle_name and isinstance(cached_rows, list):
+            stale_rows = [dict(r) for r in cached_rows]
+            if not force and (now - cached_ts) < 30.0:
+                return stale_rows
     try:
-        report = scan_autocad(bundle_name=bundle_name, runner=None, is_windows=True)
+        report = scan_autocad(bundle_name=bundle_name, runner=None, is_windows=True, include_runtime=False)
     except Exception:  # noqa: BLE001
-        return []
+        return stale_rows
+    if not report.get("ok"):
+        return stale_rows
     out: list[dict] = []
     for inst in report.get("installations") or []:
         if not isinstance(inst, dict):
