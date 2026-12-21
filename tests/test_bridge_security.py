@@ -147,6 +147,71 @@ class TestBridgeApiSecurity(unittest.TestCase):
                 self.assertEqual(opt_3000.status_code, 200)
                 self.assertEqual(opt_3000.headers.get("Access-Control-Allow-Origin"), default_origin)
 
+    def test_origines_strictes_et_absence_private_network(self):
+        for origin in (
+            "https://localhost:5173",
+            "http://localhost:8080",
+            "http://localhost:5173/path",
+            "http://localhost:5173?x=1",
+            "http://localhost:5173#frag",
+            "http://user:pass@localhost:5173",
+        ):
+            with self.subTest(origin=origin):
+                os.environ["KJL_ALLOWED_ORIGINS"] = origin
+                response = self.client.get("/api/bridge/ping", headers={"Origin": origin})
+                self.assertEqual(response.status_code, 403)
+                self.assertIsNone(response.headers.get("Access-Control-Allow-Origin"))
+
+        os.environ["KJL_ALLOWED_ORIGINS"] = GOOD_ORIGIN
+        preflight = self.client.options("/api/bridge/environment", headers={
+            "Origin": GOOD_ORIGIN,
+            "Access-Control-Request-Headers": "content-type",
+        })
+        self.assertEqual(preflight.status_code, 200)
+        self.assertNotIn("Access-Control-Allow-Private-Network", preflight.headers)
+
+    def test_requete_trop_volumineuse_refusee_en_json(self):
+        with mock.patch.object(bd, "MAX_REQUEST_BYTES", 32):
+            response = self.client.post(
+                "/api/bridge/python/execute",
+                data=json.dumps({"code": "result = 1" + " " * 64}),
+                headers={**self.auth_headers(), "Content-Type": "application/json"},
+            )
+        self.assertEqual(response.status_code, 413)
+        body = response.get_json()
+        self.assertFalse(body["ok"])
+        self.assertEqual(body["code"], "PAYLOAD_TOO_LARGE")
+
+    def test_verify_live_borne_aux_ports_bridge_et_identite_attendue(self):
+        with mock.patch.object(bd, "verify_live_bridge", return_value={"ok": True}) as verify:
+            forbidden = self.client.post(
+                "/api/bridge/verify-live",
+                json={"port": 6000},
+                headers=self.auth_headers(),
+            )
+            self.assertEqual(forbidden.status_code, 403)
+            self.assertEqual(forbidden.get_json()["code"], "BRIDGE_PORT_FORBIDDEN")
+            verify.assert_not_called()
+
+            bad_header = self.client.post(
+                "/api/bridge/verify-live",
+                json={"port": 5280, "authHeader": "Bad Header"},
+                headers=self.auth_headers(),
+            )
+            self.assertEqual(bad_header.status_code, 400)
+            verify.assert_not_called()
+
+            ok = self.client.post(
+                "/api/bridge/verify-live",
+                json={"port": 5280, "appId": "", "bundleName": ""},
+                headers=self.auth_headers(),
+            )
+        self.assertEqual(ok.status_code, 200)
+        verify.assert_called_once()
+        kwargs = verify.call_args.kwargs
+        self.assertEqual(kwargs["expected_app_id"], "")
+        self.assertEqual(kwargs["expected_service"], "")
+
     def test_proxy_refuse_autres_ports_et_routes(self):
         with mock.patch.object(bd.urllib.request, "urlopen") as urlopen:
             other_port = self.client.get("/api/bridge/proxy/health?port=5173", headers=self.auth_headers())

@@ -10,6 +10,7 @@ from pathlib import Path
 MAX_SHEETS = 20
 MAX_ROWS = 20_000
 MAX_COLUMNS = 100
+MAX_TOTAL_CELLS = 250_000
 MAX_CELL_CHARS = 32_767
 
 
@@ -49,6 +50,7 @@ def build_xlsx(sheets: list[dict], filename: str) -> tuple[bytes, str, int]:
     workbook = Workbook()
     workbook.remove(workbook.active)
     used_names: set[str] = set()
+    total_cells = 0
     for index, sheet in enumerate(sheets):
         if not isinstance(sheet, dict) or not isinstance(sheet.get("rows"), list):
             raise ValueError("Format de feuille invalide.")
@@ -75,6 +77,9 @@ def build_xlsx(sheets: list[dict], filename: str) -> tuple[bytes, str, int]:
                     columns.append(label)
         if len(columns) > MAX_COLUMNS:
             raise ValueError(f"Trop de colonnes dans {clean_name} ({len(columns)} > {MAX_COLUMNS}).")
+        total_cells += len(rows) * len(columns)
+        if total_cells > MAX_TOTAL_CELLS:
+            raise ValueError(f"Trop de cellules dans le classeur ({total_cells} > {MAX_TOTAL_CELLS}).")
         for col_index, label in enumerate(columns, 1):
             cell = ws.cell(row=1, column=col_index, value=_cell_value(label))
             cell.font = Font(bold=True)

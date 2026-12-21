@@ -246,13 +246,16 @@ export const DEFAULT_BRIDGE_SETTINGS: BridgeSettings = {
   activeAcadYear: 2026,
 };
 
+const ALLOWED_LOCAL_ORIGIN_PORTS = new Set(['3000', '4173', '5173']);
+
 export function sanitizeAllowedOrigins(raw: unknown): string[] {
   const values = Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [];
   const valid = values.filter((value): value is string => typeof value === 'string').map(value => value.trim()).filter(value => {
     try {
       const url = new URL(value);
-      return (url.protocol === 'http:' || url.protocol === 'https:')
+      return url.protocol === 'http:'
         && (url.hostname === 'localhost' || url.hostname === '127.0.0.1')
+        && ALLOWED_LOCAL_ORIGIN_PORTS.has(url.port)
         && !url.username && !url.password && !url.search && !url.hash
         && url.origin === value;
     } catch {

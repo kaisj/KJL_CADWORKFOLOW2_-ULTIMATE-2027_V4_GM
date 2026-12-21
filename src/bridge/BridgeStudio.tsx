@@ -376,16 +376,16 @@ export function BridgeStudio({
           unitId: u.id, status: 'success', sdkUsed, dllSizeKb: sizeKb, sha256: hash,
           durationMs: ms, warnings: 0, builtAt: new Date().toLocaleTimeString('fr-FR', { hour12: false }),
         };
-        pushLine(`  ✓ ${u.folder}\\${settings.bundleName}.dll (${sizeKb} Ko, ${sdkUsed === 'Local' ? 'SDK local' : `NuGet AutoCAD.NET ${u.nugetVersion}`}, SHA256 ${hash.slice(0, 12)}…)`, 'ok');
+        pushLine(`  ✓ [SIMULATION] ${u.id} — pré-contrôle local OK (empreinte ${hash.slice(0, 12)}…, taille estimée ${sizeKb} Ko, ${sdkUsed === 'Local' ? 'SDK local' : `NuGet AutoCAD.NET ${u.nugetVersion}`}) · aucune DLL compilée`, 'warn');
       }
       setArtifacts({ ...next });
     }
 
     pushLine(
       allOk
-        ? `[BUILD OK] ${units.length}/${units.length} DLL générée(s) dans .staging\\${settings.bundleName}.bundle (0 erreur).`
-        : `[BUILD ÉCHEC] Compilation incomplète — le déploiement restera verrouillé.`,
-      allOk ? 'ok' : 'err',
+        ? `[BUILD SIMULATION] ${units.length}/${units.length} pré-contrôle(s) local(aux) OK — aucune DLL générée (mode démo hors-ligne, aucun fichier écrit).`
+        : `[BUILD SIMULATION ÉCHEC] Pré-contrôle incomplet — le déploiement restera verrouillé.`,
+      allOk ? 'warn' : 'err',
     );
     return { ok: allOk, map: next };
   };
@@ -490,8 +490,8 @@ export function BridgeStudio({
       },
       ...prev.map(s => s.status === 'active' ? { ...s, status: 'backup' as const } : s),
     ].slice(0, 12));
-    pushLine(`[DEPLOYÉ (démo) ✓] ${settings.bundleName} v${settings.appVersion} prêt pour ${bundlePath} — redémarrez AutoCAD puis lancez les 12 tests réels.`, 'ok');
-    log(`${settings.bundleName} v${settings.appVersion} vérifié (10/10) et déployé dans ${envPluginsRoot}\\${settings.bundleName}.bundle`, 'success');
+    pushLine(`[DÉPLOIEMENT SIMULATION] ${settings.bundleName} v${settings.appVersion} — aucun fichier copié dans ${bundlePath} (mode démo). Passez en Bridge Réel (Live) pour déployer.`, 'warn');
+    log(`Simulation de déploiement terminée pour ${envPluginsRoot}\\${settings.bundleName}.bundle : aucun fichier écrit (mode démo hors-ligne).`, 'warn');
   };
 
   /* ---------------- ACTION HANDLERS ---------------- */
@@ -500,7 +500,7 @@ export function BridgeStudio({
     setBusy('build');
     const r = await executeBuild();
     setBusy(null);
-    log(r.ok ? `Compilation réussie : ${units.length} DLL(s). Lancez la vérification (10 gates) avant déploiement.` : 'Compilation échouée — consultez la console MSBuild.', r.ok ? 'success' : 'error');
+    log(r.ok ? `Pré-contrôle de build OK (SIMULATION : ${units.length} unité(s), aucune DLL compilée). Passez en Bridge Réel (Live) pour compiler.` : 'Pré-contrôle de build en échec (SIMULATION) — consultez la console.', r.ok ? 'warn' : 'error');
   };
 
   const handleVerifyOnly = async () => {
@@ -508,7 +508,7 @@ export function BridgeStudio({
     setBusy('verify');
     const res = await executeVerify(artifacts);
     setBusy(null);
-    log(res.passed ? 'Vérification réussie : déploiement déverrouillé !' : `Vérification bloquée : ${res.blockingFailures} gate(s) en échec.`, res.passed ? 'success' : 'error');
+    log(res.passed ? 'Vérification locale (SIMULATION) OK : déploiement déverrouillé dans l’interface uniquement.' : `Vérification (SIMULATION) bloquée : ${res.blockingFailures} gate(s) en échec.`, res.passed ? 'warn' : 'error');
   };
 
   const handleBuildAndVerify = async () => {
@@ -517,7 +517,7 @@ export function BridgeStudio({
     const b = await executeBuild();
     const res = await executeVerify(b.map);
     setBusy(null);
-    log(res.passed ? 'Compilation + 10 Gates OK — déploiement déverrouillé (cliquez sur « Déployer maintenant »).' : `Vérification bloquée : ${res.blockingFailures} gate(s) en échec. ApplicationPlugins intact.`, res.passed ? 'success' : 'error');
+    log(res.passed ? 'Pré-contrôle build + 10 Gates OK (SIMULATION) — cliquez sur « Déployer maintenant » (simulation sans écriture).' : `Vérification (SIMULATION) bloquée : ${res.blockingFailures} gate(s) en échec. ApplicationPlugins intact.`, res.passed ? 'warn' : 'error');
   };
 
   const handleDeployOnly = async () => {
@@ -545,7 +545,7 @@ export function BridgeStudio({
     if (settings.autoDeployAfterVerify) {
       await executeDeploy(v.manifestHash, v.manifest);
     } else {
-      log('Build + 10 Gates OK — cliquez sur « Déployer » pour installer dans ApplicationPlugins.', 'success');
+      log('Build + 10 Gates OK (SIMULATION) — cliquez sur « Déployer » pour simuler le déploiement (aucun fichier écrit).', 'warn');
     }
     setBusy(null);
   };
@@ -586,8 +586,8 @@ export function BridgeStudio({
     setDeployedVersion(snap.version);
     setDeployedYears([...snap.years]);
     setSnapshots(prev => prev.map(s => s.id === snap.id ? { ...s, status: 'active' } : s.status === 'active' ? { ...s, status: 'backup' } : s));
-    pushLine(`[ROLLBACK ✓] Restauré ${snap.backupName} (v${snap.version}) → ${bundlePath}`, 'warn');
-    log(`Rollback effectué vers ${settings.bundleName} v${snap.version} (${snap.years.join(', ')})`, 'success');
+    pushLine(`[ROLLBACK SIMULATION] Aucun fichier restauré dans ${bundlePath} (mode démo).`, 'warn');
+    log(`Rollback simulé vers ${settings.bundleName} v${snap.version} (mode démo : aucun fichier modifié).`, 'warn');
   };
 
   const handleUninstall = async () => {
@@ -604,8 +604,8 @@ export function BridgeStudio({
     setDeployedVersion(null);
     setDeployedYears([]);
     setSnapshots(prev => prev.map(s => s.status === 'active' ? { ...s, status: 'uninstalled' } : s));
-    pushLine(`[UNINSTALL] ${bundlePath} retiré et archivé dans %LOCALAPPDATA%\\KJLAutomationStudio\\Backups.`, 'warn');
-    log(`${settings.bundleName}.bundle désinstallé proprement (backup conservé).`, 'warn');
+    pushLine(`[UNINSTALL SIMULATION] Aucun fichier retiré de ${bundlePath} (mode démo).`, 'warn');
+    log('Désinstallation simulée (mode démo) : aucun fichier supprimé.', 'warn');
   };
 
   const exportZipKit = () => {

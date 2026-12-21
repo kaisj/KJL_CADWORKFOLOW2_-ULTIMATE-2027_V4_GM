@@ -35,7 +35,7 @@ const imp = (f) => import(pathToFileURL(path.join(outdir, f)).href);
 const { NODE_CATALOG, INITIAL_ENTITIES, INITIAL_LAYERS } = await imp('catalog.js');
 const { BRICK_CATALOG, makeBrick, applyBricksToEntities, compileBricksToBridgeOptions, compileBricksToPipelinePayload, formatAcadPrompt, getRecommendedBricks } = await imp('bricks.js');
 const { executeNodeAsync, topoSort } = await imp('engine.js');
-const { ACAD_RELEASES, DEFAULT_BRIDGE_SETTINGS, DEFAULT_APP_ID, DEFAULT_BUNDLE_NAME, DEFAULT_AUTH_HEADER, migrateLegacyBridgeSettings, resolveBuildUnits, generatePackageContentsXml, generateBridgeConfigJson, generatePowerShellCommand, DEFAULT_COMMANDS } = await imp('bridge/acadMatrix.js');
+const { ACAD_RELEASES, DEFAULT_BRIDGE_SETTINGS, DEFAULT_APP_ID, DEFAULT_BUNDLE_NAME, DEFAULT_AUTH_HEADER, migrateLegacyBridgeSettings, sanitizeAllowedOrigins, resolveBuildUnits, generatePackageContentsXml, generateBridgeConfigJson, generatePowerShellCommand, DEFAULT_COMMANDS } = await imp('bridge/acadMatrix.js');
 const { discoverLiveSessions, switchLiveSessionDocument, syncDocumentFromLiveBridge, callStudioBridge, downloadXlsxFromBackend, sanitizeXlsxFilename } = await imp('bridge/bridgeClient.js');
 const { inspectPeBinary } = await imp('bridge/peInspector.js');
 const { runRealBridgeTestSuite } = await imp('bridge/realBridgeVerifier.js');
@@ -734,6 +734,120 @@ try {
       assert.equal(res.installedVersions.length, 1);
     } finally {
       await flaskMock.close();
+    }
+  });
+
+  await test('Sécurité frontend : origines locales strictes, regex utilisateur bornées, validation sync DTO', async () => {
+    assert.deepEqual(
+      sanitizeAllowedOrigins([
+        'http://localhost:3000',
+        'http://127.0.0.1:5173',
+        'https://localhost:3000',
+        'http://localhost:9999',
+        'http://user:pass@localhost:3000',
+        'http://localhost:3000/path',
+      ]),
+      ['http://localhost:3000', 'http://127.0.0.1:5173'],
+    );
+    assert.deepEqual(migrateLegacyBridgeSettings({ allowedOrigins: ['https://localhost:3000', 'http://localhost:9999'] }).allowedOrigins,
+      ['http://localhost:3000', 'http://127.0.0.1:3000', 'http://localhost:5173', 'http://127.0.0.1:5173']);
+
+    const invalid = applyBricksToEntities(INITIAL_ENTITIES, [makeBrick('sel.filterSub', { field: 'layer', op: 'regex', value: '(' }, 'warn')], { layers: INITIAL_LAYERS });
+    assert.equal(invalid.hasWarning, true);
+    assert.equal(invalid.traces[0].status, 'warn');
+    assert.equal(invalid.entities.length, INITIAL_ENTITIES.length);
+    const redos = applyBricksToEntities(INITIAL_ENTITIES, [makeBrick('sel.filterSub', { field: 'layer', op: 'regex', value: '(a+)+$' }, 'warn')], { layers: INITIAL_LAYERS });
+    assert.equal(redos.hasWarning, true);
+    assert.ok(redos.traces[0].summary.includes('ReDoS'));
+
+    const optNode = {
+      id: 'rx1', defId: 'sel.all', x: 0, y: 0, params: {},
+      bricks: [makeBrick('sel.caseRegex', { regex: '(' })],
+      state: 'idle', outputs: {}, inputs: {},
+    };
+    const optRes = await executeNodeAsync(optNode, [], new Map(), { entities: INITIAL_ENTITIES, layers: INITIAL_LAYERS, simulation: true });
+    assert.equal(optRes.hasWarning, true);
+    assert.ok(optRes.brickTraces.some(t => t.status === 'warn' && t.brickId === 'sel.filterSub'));
+    assert.equal(optRes.outputs.selection.count, INITIAL_ENTITIES.length);
+
+    let malformed = true;
+    const badServer = await new Promise((resolve, reject) => {
+      const srv = http.createServer((req, res) => {
+        const p = new URL(req.url, 'http://127.0.0.1').pathname;
+        const send = (obj) => {
+          const b = JSON.stringify(obj);
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(b), Connection: 'close' });
+          res.end(b);
+        };
+        if (p === '/api/v1/document/active') return send({ ok: true, simulated: false, document: { name: 'BAD.dwg' } });
+        if (p === '/api/v1/layers') return send({ ok: true, simulated: false, layers: [{ name: '0', colorIndex: 7, on: true }] });
+        if (p === '/api/v1/blocks') return send({ ok: true, simulated: false, blocks: [] });
+        if (p === '/api/v1/selection/query') {
+          return send(malformed
+            ? { ok: true, simulated: false, entities: 'not-an-array' }
+            : { ok: true, simulated: false, entities: [
+              { handle: 42, layer: '0', x: 1 },
+              { handle: 'AB12', type: 'LINE', layer: '0', x: 'NaN', y: '12.5', length: null },
+            ] });
+        }
+        res.writeHead(404, { Connection: 'close' });
+        res.end();
+      });
+      srv.on('error', reject);
+      srv.listen(0, '127.0.0.1', () => resolve({ port: srv.address().port, close: () => new Promise(r => srv.close(r)) }));
+    });
+    try {
+      const cfg = { ...DEFAULT_BRIDGE_SETTINGS, runMode: 'live', port: badServer.port, requireToken: false, authToken: '' };
+      const bad = await syncDocumentFromLiveBridge(cfg, false);
+      assert.equal(bad.ok, false);
+      assert.ok(bad.error.includes('entities'));
+      malformed = false;
+      const ok = await syncDocumentFromLiveBridge(cfg, false);
+      assert.equal(ok.ok, true);
+      assert.equal(ok.snapshot.entities.length, 1);
+      assert.equal(ok.snapshot.entities[0].handle, 'AB12');
+      assert.equal(ok.snapshot.entities[0].x, 0);
+      assert.equal(ok.snapshot.entities[0].y, 12.5);
+      assert.equal(ok.snapshot.entities[0].length, 0);
+    } finally {
+      await badServer.close();
+    }
+  });
+
+  await test('local-auth durci : rejette jeton hérité/trop court via env et fichier explicite', async () => {
+    const { loadOrCreateLocalApiToken } = await import(pathToFileURL(path.resolve('scripts/local-auth.mjs')).href);
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kjl-auth-hard-'));
+    const oldEnv = {
+      KJL_API_TOKEN: process.env.KJL_API_TOKEN,
+      KJL_API_TOKEN_FILE: process.env.KJL_API_TOKEN_FILE,
+      APPDATA: process.env.APPDATA,
+      LOCALAPPDATA: process.env.LOCALAPPDATA,
+      XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+    };
+    try {
+      process.env.APPDATA = path.join(tmpRoot, 'appdata');
+      process.env.LOCALAPPDATA = path.join(tmpRoot, 'localappdata');
+      process.env.XDG_CONFIG_HOME = path.join(tmpRoot, 'localappdata');
+      delete process.env.KJL_API_TOKEN_FILE;
+      process.env.KJL_API_TOKEN = 'kjl_autostudio_4d7a9c2e8f1b';
+      assert.throws(() => loadOrCreateLocalApiToken(path.join(tmpRoot, 'repo')), /KJL_API_TOKEN invalide/);
+      process.env.KJL_API_TOKEN = 'kjl_trop_court';
+      assert.throws(() => loadOrCreateLocalApiToken(path.join(tmpRoot, 'repo')), /KJL_API_TOKEN invalide/);
+      delete process.env.KJL_API_TOKEN;
+      const explicit = path.join(tmpRoot, 'explicit-token');
+      fs.writeFileSync(explicit, 'kjl_autostudio_4d7a9c2e8f1b\n', 'utf8');
+      process.env.KJL_API_TOKEN_FILE = explicit;
+      assert.throws(() => loadOrCreateLocalApiToken(path.join(tmpRoot, 'repo')), /Jeton local invalide/);
+      fs.rmSync(explicit);
+      const fresh = loadOrCreateLocalApiToken(path.join(tmpRoot, 'repo'));
+      assert.ok(fresh.length >= 32 && fresh !== 'kjl_autostudio_4d7a9c2e8f1b');
+      assert.equal(loadOrCreateLocalApiToken(path.join(tmpRoot, 'repo')), fresh);
+    } finally {
+      for (const [k, v] of Object.entries(oldEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 

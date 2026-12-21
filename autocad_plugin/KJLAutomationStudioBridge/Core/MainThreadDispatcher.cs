@@ -13,7 +13,7 @@ namespace KJL.AutomationStudio.Bridge.Core
     /// la boucle de messages meme lorsqu'AutoCAD est en arriere-plan ou reduit.
     /// Compatible .NET Framework 4.5 (AutoCAD 2015) jusqu'a .NET 10.0 (AutoCAD 2027).
     /// </summary>
-    public sealed class MainThreadDispatcher : IBridgeDispatcher
+    public sealed class MainThreadDispatcher : IBridgeDispatcher, IBridgeOperationContext
     {
         private const uint WM_NULL = 0x0000;
 
@@ -34,6 +34,7 @@ namespace KJL.AutomationStudio.Bridge.Core
         private IntPtr _mainWindowHandle = IntPtr.Zero;
         private int _attached;
         private int _draining;
+        private volatile WorkItem _currentItem;
 
         public MainThreadDispatcher(SynchronizationContext syncContext)
         {
@@ -44,6 +45,14 @@ namespace KJL.AutomationStudio.Bridge.Core
         public int PendingCount { get { return _queue.Count; } }
         public int MainThreadId { get { return _mainThreadId; } }
         public bool IsOnMainThread { get { return Thread.CurrentThread.ManagedThreadId == _mainThreadId; } }
+        public bool IsCancellationRequested
+        {
+            get
+            {
+                WorkItem item = _currentItem;
+                return item != null && item.Token.IsCancellationRequested;
+            }
+        }
 
         public void Attach()
         {
@@ -155,6 +164,7 @@ namespace KJL.AutomationStudio.Bridge.Core
                 {
                     processed++;
                     if (item.Token.IsCancellationRequested) continue;
+                    _currentItem = item;
                     try
                     {
                         object result = item.Action();
@@ -163,6 +173,10 @@ namespace KJL.AutomationStudio.Bridge.Core
                     catch (Exception ex)
                     {
                         item.Tcs.TrySetException(ex);
+                    }
+                    finally
+                    {
+                        _currentItem = null;
                     }
                 }
             }

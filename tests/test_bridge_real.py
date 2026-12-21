@@ -214,6 +214,33 @@ class TestPeAndBundleVerification(unittest.TestCase):
             leak = bv.verify_bundle_dir(b)
             self.assertTrue(any("Fuite DLL Autodesk" in e for e in leak["errors"]))
 
+    def test_bundle_refuse_traversee_module_et_manifeste(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside.dll"
+            outside.write_bytes(make_pe_dll())
+            b = Path(tmp) / "Escape.bundle"
+            b.mkdir()
+            (b / "PackageContents.xml").write_text(
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<ApplicationPackage SchemaVersion="1.0" Name="Escape" '
+                'ProductCode="{11111111-1111-1111-1111-111111111111}" '
+                'UpgradeCode="{22222222-2222-2222-2222-222222222222}">'
+                '<Components><RuntimeRequirements OS="Win64" Platform="AutoCAD*" SeriesMin="R25.0" SeriesMax="R25.1" />'
+                '<ComponentEntry ModuleName="../outside.dll" /></Components>'
+                '</ApplicationPackage>',
+                encoding="utf-8",
+            )
+            (b / "bundle.manifest.json").write_text(
+                json.dumps({"files": {"../outside.dll": bv.sha256_file(outside)}}),
+                encoding="utf-8",
+            )
+            rep = bv.verify_bundle_dir(b)
+            self.assertFalse(rep["ok"])
+            joined = "\n".join(rep["errors"])
+            self.assertIn("ModuleName hors du bundle", joined)
+            self.assertIn("Chemin du manifeste hors du bundle", joined)
+            self.assertEqual(rep["manifestFilesChecked"], 0)
+
     def test_repo_xml_and_all_years(self):
         csproj = REPO_ROOT / "autocad_plugin" / "KJLAutomationStudioBridge" / "KJLAutomationStudioBridge.csproj"
         ET.parse(csproj)
@@ -319,6 +346,22 @@ class TestLiveBridgeTcpProbes(unittest.TestCase):
             self.assertIn("CONFLIT PLUGIN", t02["detail"])
         finally:
             srv.shutdown(); srv.server_close()
+
+    def test_rejects_missing_identity_fail_closed(self):
+        for service, app_id in (("", ""), (None, None), (bv.DEFAULT_SERVICE_NAME, ""), ("", bv.DEFAULT_APP_ID)):
+            with self.subTest(service=service, app_id=app_id):
+                srv, port = start_loopback_contract_server(service=service, app_id=app_id)
+                try:
+                    rep = bv.verify_live_bridge("127.0.0.1", port)
+                    self.assertFalse(rep["ok"])
+                    t02 = next(t for t in rep["tests"] if t["id"] == "T02")
+                    self.assertEqual(t02["status"], "fail")
+                    empty_expected = bv.verify_live_bridge(
+                        "127.0.0.1", port, expected_service="", expected_app_id="",
+                    )
+                    self.assertFalse(empty_expected["ok"])
+                finally:
+                    srv.shutdown(); srv.server_close()
 
     def test_rejects_non_loopback_host(self):
         with self.assertRaises(ValueError):

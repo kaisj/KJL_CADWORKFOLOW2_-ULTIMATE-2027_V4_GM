@@ -65,11 +65,14 @@ export function colLettersToIndex(letters: string): number {
 }
 
 export function downloadStudioFile(name: string, content: string, mime = 'application/json') {
+  const url = URL.createObjectURL(new Blob([content], { type: mime }));
   const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([content], { type: mime }));
+  a.href = url;
   a.download = name;
+  document.body.appendChild(a);
   a.click();
-  URL.revokeObjectURL(a.href);
+  a.remove();
+  globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 const csvSafeCell = (v: unknown): string => {

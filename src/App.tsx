@@ -493,7 +493,11 @@ export default function App() {
       const raw = localStorage.getItem('kjl-autostudio-bridge-settings-v2') || localStorage.getItem('kjl-bridge-settings-v1');
       if (raw) {
         const parsed = JSON.parse(raw) as Partial<BridgeSettings>;
-        if (parsed && typeof parsed === 'object') delete parsed.authToken;
+        if (parsed && typeof parsed === 'object') {
+          const storedToken = typeof parsed.authToken === 'string' ? parsed.authToken.trim() : '';
+          if (storedToken && storedToken.length >= 32 && storedToken !== 'kjl_autostudio_4d7a9c2e8f1b') parsed.authToken = storedToken;
+          else delete parsed.authToken;
+        }
         return migrateLegacyBridgeSettings(parsed);
       }
     } catch { /* fallback */ }
@@ -518,8 +522,7 @@ export default function App() {
   useEffect(() => { if (mode === 'bridge') setBridgeMounted(true); }, [mode]);
   useEffect(() => {
     try {
-      const { authToken: _omitToken, ...persistableSettings } = bridgeSettings;
-      localStorage.setItem('kjl-autostudio-bridge-settings-v2', JSON.stringify(persistableSettings));
+      localStorage.setItem('kjl-autostudio-bridge-settings-v2', JSON.stringify(bridgeSettings));
     } catch { /* ignore */ }
   }, [bridgeSettings]);
   const activeRelease = ACAD_RELEASES.find(r => r.year === bridgeSettings.activeAcadYear) || ACAD_RELEASES[11];
@@ -605,6 +608,7 @@ export default function App() {
   const logRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
   const cancelRef = useRef(false);
+  const abortRef = useRef<AbortController | null>(null);
   const viewRef = useRef(view);
   viewRef.current = view;
   const prefsRef = useRef(prefs);
@@ -1688,6 +1692,9 @@ export default function App() {
     const t0 = performance.now();
     let working = nodes.map(n => targets.includes(n.id) ? { ...n, state: 'ready' as const, error: undefined } : n);
     setNodes(working);
+    const runAbort = new AbortController();
+    abortRef.current = runAbort;
+    try {
     const transportLabel = isLive ? `BRIDGE RÉEL :${bridgeSettings.port}` : 'DÉMO LOCALE';
     log(kind === 'selected' ? `Exécution de ${targets.length} nœud(s) sélectionné(s) (${transportLabel})…` : `▶ Exécution ${stepMode ? 'pas à pas (Debug)' : 'complète'} — ${targets.length} nœuds · ${transportLabel} · ${simulation ? 'DRY-RUN' : 'ÉCRITURE'}`, 'node');
     let ok = 0, fail = 0, stepIdx = 0;
@@ -1792,6 +1799,7 @@ export default function App() {
             target: `${activeRelease.series} (${activeRelease.year} / ${activeRelease.tfm})`,
             verified: bridgeSummary.liveVerified,
           },
+          signal: runAbort.signal,
         });
         await pacePromise;
         const outs = res.outputs;
@@ -1828,13 +1836,19 @@ export default function App() {
         }
       } catch (err) {
         await pacePromise;
-        const msg = err instanceof Error ? err.message : 'Erreur';
-        const errTraces = (err as { brickTraces?: BrickTrace[] })?.brickTraces;
-        if (isLive && msg.includes('UNREACHABLE')) setConnected(false);
-        working = working.map(n => n.id === id ? { ...n, state: 'error', error: msg, brickTraces: errTraces ?? n.brickTraces, ms: 0 } : n);
-        setNodes([...working]); fail++;
-        triggerJustState(id, 'error');
-        log(`${def.code} ✗ ${msg}`, 'error');
+        if (cancelRef.current) {
+          working = working.map(n => n.id === id ? { ...n, state: 'skipped' as const, error: undefined } : n);
+          setNodes([...working]);
+          log('Exécution interrompue par l’utilisateur.', 'warn');
+        } else {
+          const msg = err instanceof Error ? err.message : 'Erreur';
+          const errTraces = (err as { brickTraces?: BrickTrace[] })?.brickTraces;
+          if (isLive && msg.includes('UNREACHABLE')) setConnected(false);
+          working = working.map(n => n.id === id ? { ...n, state: 'error', error: msg, brickTraces: errTraces ?? n.brickTraces, ms: 0 } : n);
+          setNodes([...working]); fail++;
+          triggerJustState(id, 'error');
+          log(`${def.code} ✗ ${msg}`, 'error');
+        }
       }
       setFlowingEdgeIds(new Set());
     }
@@ -1847,21 +1861,26 @@ export default function App() {
     setExecutions(ex => [{ id: uid(), time: new Date().toLocaleTimeString('fr-FR', { hour12: false }), mode: `${isLive ? 'LIVE' : 'Démo'} · ${simulation ? 'Dry-run' : 'Écriture'} · ${kind}`, ok, fail, ms: totalMs }, ...ex].slice(0, 20));
     setRunProgress(100);
     log(`Exécution terminée : ${ok} succès, ${fail} erreur(s) en ${(totalMs / 1000).toFixed(2)} s (${transportLabel})`, fail ? 'error' : 'success');
-    debugResumeRef.current = null;
-    setReceivingNodeId(null);
-    setFlowingEdgeIds(new Set());
-    setAutoFollowActive(false);
-    setDebugState('idle');
-    setPausedNodeId(null);
-    setPausedReason(null);
-    setDebugQueueIds([]);
-    setRunning(false);
-    window.setTimeout(() => setRunProgress(0), 320);
+    } finally {
+      debugResumeRef.current = null;
+      setReceivingNodeId(null);
+      setFlowingEdgeIds(new Set());
+      setAutoFollowActive(false);
+      setDebugState('idle');
+      setPausedNodeId(null);
+      setPausedReason(null);
+      setDebugQueueIds([]);
+      abortRef.current = null;
+      cancelRef.current = false;
+      setRunning(false);
+      window.setTimeout(() => setRunProgress(0), 320);
+    }
   };
   const stopRun = () => {
     cancelRef.current = true;
+    abortRef.current?.abort();
     if (debugResumeRef.current) debugResumeRef.current('stop');
-    log('Arrêt demandé — annulation au prochain nœud…', 'warn');
+    log('Arrêt demandé — requête réseau annulée et prochain nœud ignoré…', 'warn');
   };
 
   useEffect(() => {

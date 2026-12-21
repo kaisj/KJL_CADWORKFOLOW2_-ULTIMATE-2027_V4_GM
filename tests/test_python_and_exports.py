@@ -5,6 +5,7 @@ import io
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "backend"))
@@ -113,6 +114,22 @@ class TestRealPythonWorker(unittest.TestCase):
         self.assertFalse(report["ok"])
         self.assertEqual(report["error"]["code"], "INVALID_RESULT")
 
+    def test_unicode_accents_et_emoji_preserves(self):
+        report = run_python_script(
+            "result = {'texte': 'Été — métré 🏗️', 'n': len('🏗️')}\n"
+            "print('Résultat : Été 🏗️')",
+            ENTITIES,
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["result"]["texte"], "Été — métré 🏗️")
+        self.assertEqual(report["result"]["n"], 2)
+        self.assertIn("Résultat : Été 🏗️", report["stdout"])
+
+    def test_sortie_stdout_bornee(self):
+        report = run_python_script("print('a' * 1000001)", [])
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["error"]["code"], "SECURITY_VIOLATION")
+
     def test_boucle_infinie_interrompue(self):
         report = run_python_script("while True:\n    pass", [], timeout=1)
         self.assertFalse(report["ok"])
@@ -146,6 +163,10 @@ class TestRealXlsxExport(unittest.TestCase):
             build_xlsx([], "rapport.xlsx")
         with self.assertRaises(ValueError):
             build_xlsx([{"name": "X", "rows": []}], "../../rapport.xlsx")
+        import document_exporters as de
+        with mock.patch.object(de, "MAX_TOTAL_CELLS", 1):
+            with self.assertRaises(ValueError):
+                build_xlsx([{"name": "Cap", "rows": [{"A": 1, "B": 2}]}], "cap.xlsx")
 
     def test_entetes_neutralises_contre_injection_formules(self):
         header = '=HYPERLINK("https://evil.example")'

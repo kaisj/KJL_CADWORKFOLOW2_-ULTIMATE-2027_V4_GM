@@ -156,9 +156,29 @@ def inspect_pe_dll(path: str | Path, expected_clr: str | None = None) -> dict[st
     return res
 
 
+def _bundle_member(root_resolved: Path, rel_value: object) -> Path | None:
+    """Résout un chemin relatif strictement confiné dans le dossier .bundle."""
+    if not isinstance(rel_value, str):
+        return None
+    raw = rel_value.strip()
+    if not raw or "\x00" in raw:
+        return None
+    normalized = raw.replace("\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        return None
+    try:
+        candidate = (root_resolved / normalized).resolve()
+    except (OSError, ValueError):
+        return None
+    if not candidate.is_relative_to(root_resolved):
+        return None
+    return candidate
+
+
 def verify_bundle_dir(bundle_dir: str | Path) -> dict[str, Any]:
     """Verifie integralement un vrai dossier .bundle sur disque."""
     root = Path(bundle_dir)
+    root_resolved = root.resolve()
     errors: list[str] = []
     warnings: list[str] = []
     inspected: list[dict[str, Any]] = []
@@ -217,10 +237,16 @@ def verify_bundle_dir(bundle_dir: str | Path) -> dict[str, Any]:
                         errors.append(f"Chevauchement : {smin_s}..{smax_s} coupe {plabel}")
                 ranges.append((smin, smax, f"{smin_s}..{smax_s}"))
 
-                mod_rel = ce.attrib.get("ModuleName", "").lstrip("./").replace("\\", "/")
-                mod_path = root / mod_rel
-                components_info.append({"seriesMin": smin_s, "seriesMax": smax_s, "module": mod_rel, "exists": mod_path.is_file()})
-                if not mod_path.is_file():
+                raw_mod = ce.attrib.get("ModuleName", "")
+                mod_rel = raw_mod.replace("\\", "/")
+                mod_path = _bundle_member(root_resolved, raw_mod)
+                components_info.append({
+                    "seriesMin": smin_s, "seriesMax": smax_s, "module": mod_rel,
+                    "exists": bool(mod_path and mod_path.is_file()),
+                })
+                if mod_path is None:
+                    errors.append(f"ModuleName hors du bundle : {raw_mod or '(vide)'}")
+                elif not mod_path.is_file():
                     errors.append(f"ModuleName introuvable : {mod_rel}")
                 else:
                     pe = inspect_pe_dll(mod_path)
@@ -239,8 +265,13 @@ def verify_bundle_dir(bundle_dir: str | Path) -> dict[str, Any]:
         try:
             mf = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
             files = mf.get("files", {})
+            if not isinstance(files, dict):
+                raise ValueError("Champ files invalide.")
             for rel, expected_hash in files.items():
-                fp = root / rel.replace("\\", "/")
+                fp = _bundle_member(root_resolved, rel)
+                if fp is None:
+                    errors.append(f"Chemin du manifeste hors du bundle : {rel}")
+                    continue
                 if not fp.is_file():
                     errors.append(f"Fichier du manifeste absent : {rel}")
                     continue
@@ -315,6 +346,8 @@ def verify_live_bridge(
     """Execute 12 vraies sondes TCP/HTTP contre KJLAutomationStudioBridge (anti-mock + anti-confusion plugin)."""
     if host not in ("127.0.0.1", "localhost"):
         raise ValueError("Verification limitee au loopback (127.0.0.1 / localhost).")
+    expected_service = expected_service or DEFAULT_SERVICE_NAME
+    expected_app_id = expected_app_id or DEFAULT_APP_ID
 
     tests: list[dict[str, Any]] = []
     auth = {auth_header: token} if token else {}
@@ -346,8 +379,8 @@ def verify_live_bridge(
         return _finalize_live(host, port, tests, hd)
     got_service = str(hd.get("service") or "")
     got_app_id = str(hd.get("appId") or "")
-    if (expected_service and got_service and got_service != expected_service) or (expected_app_id and got_app_id and got_app_id != expected_app_id):
-        add("T02", "GET /health (identite unique)", "fail", f"CONFLIT PLUGIN : {got_service} (appId={got_app_id or 'absent'}) repond sur :{port} au lieu de {expected_service} ({expected_app_id}). Changez le port.", h["ms"], 200)
+    if not got_service or not got_app_id or got_service != expected_service or got_app_id != expected_app_id:
+        add("T02", "GET /health (identite unique)", "fail", f"CONFLIT PLUGIN : {got_service or 'service absent'} (appId={got_app_id or 'absent'}) repond sur :{port} au lieu de {expected_service} ({expected_app_id}). Changez le port.", h["ms"], 200)
         return _finalize_live(host, port, tests, hd)
     add("T02", "GET /health (anti-mock & identite)", "pass", f"{got_service} v{hd.get('version')} · id={got_app_id or '?'} · PID={hd.get('pid')} · {hd.get('target')} · simulated=false", h["ms"], 200)
 

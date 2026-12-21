@@ -8,6 +8,7 @@ import type { BridgeSettings } from './bridge/acadMatrix';
 import { BridgeCallResult, callFlaskDeployer, callLiveEndpoint, downloadXlsxFromBackend, mapDtoToCadEnt, sanitizeXlsxFilename } from './bridge/bridgeClient';
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import { hasWildcard, matchesAnyCadPattern } from './utils/cadPattern';
+import { compileUserRegex } from './utils/safeRegex';
 import type { LiveBlockRow } from './bridge/bridgeClient';
 import {
   type SequenceTargetKind, compileSequenceToBridgePayload, expandTargetList,
@@ -76,6 +77,7 @@ export interface ExecCtx {
   subWorkflows?: SubWorkflowDef[];
   bridge?: { version: string; port: number; target: string; verified: boolean };
   bridgeSettings?: BridgeSettings;
+  signal?: AbortSignal;
 }
 
 export interface NodeExecResult {
@@ -138,19 +140,22 @@ function withNoOverwrite(path: string, bricks: NodeBrick[]): string {
   return dot > 0 ? `${path.slice(0, dot)}${suf}${path.slice(dot)}` : `${path}${suf}`;
 }
 
-async function callWithRetry(
+async function callWithRetryImpl(
   settings: BridgeSettings,
   method: 'GET' | 'POST',
   path: string,
   payload: Record<string, unknown> | undefined,
   bricks: NodeBrick[],
+  signal?: AbortSignal,
 ): Promise<BridgeCallResult> {
   const { attempts, delayMs, timeoutMs } = getRetryConfig(bricks);
   const viaFlask = Boolean(settings.viaFlask);
   const body = method === 'POST' ? JSON.stringify(payload ?? {}) : undefined;
   let last: BridgeCallResult | null = null;
   for (let i = 0; i < attempts; i++) {
-    last = await callLiveEndpoint(settings, method, path, body, viaFlask, undefined, timeoutMs);
+    if (signal?.aborted) throw new Error('Exécution annulée par l’utilisateur.');
+    last = await callLiveEndpoint(settings, method, path, body, viaFlask, undefined, timeoutMs, signal);
+    if (signal?.aborted) throw new Error('Exécution annulée par l’utilisateur.');
     if (last.ok || (last.status >= 400 && last.status < 500)) break;
     if (i < attempts - 1 && delayMs > 0) await new Promise(r => globalThis.setTimeout(r, delayMs));
   }
@@ -185,6 +190,9 @@ async function tryExecuteLive(
 ): Promise<{ outputs: Record<string, unknown>; source: ExecSource; traces?: BrickTrace[]; hasWarning?: boolean } | null> {
   const settings = ctx.bridgeSettings;
   if (!settings || settings.runMode !== 'live') return null;
+  const callWithRetry = (
+    s: BridgeSettings, m: 'GET' | 'POST', p: string, payload: Record<string, unknown> | undefined, b: NodeBrick[],
+  ) => callWithRetryImpl(s, m, p, payload, b, ctx.signal);
   const id = node.defId;
   const prm = node.params;
   const bOpts = compileBricksToBridgeOptions(bricks);
@@ -193,7 +201,7 @@ async function tryExecuteLive(
   if (id === 'py.script') {
     const res = await callFlaskDeployer(settings, '/api/bridge/python/execute', 'POST', {
       code: String(prm.code || ''), entities: firstEnts,
-    }, 15000);
+    }, 15000, ctx.signal);
     if (!res.ok) {
       const error = res.data.error as { message?: string; code?: string } | string | undefined;
       const message = typeof error === 'string' ? error : error?.message || `HTTP ${res.status}`;
@@ -210,7 +218,7 @@ async function tryExecuteLive(
     if (ctx.simulation) {
       return { outputs: { table, rows: rows.length, workbook: `${finalName} (aperçu — aucun fichier téléchargé)`, simulation: true }, source: 'live-flask' };
     }
-    const result = await downloadXlsxFromBackend(settings, [{ name: 'Inventaire', rows }], finalName);
+    const result = await downloadXlsxFromBackend(settings, [{ name: 'Inventaire', rows }], finalName, ctx.signal);
     if (!result.ok) throw new Error(`[XLSX RÉEL] ${result.error || 'Export impossible'}`);
     return { outputs: { table, rows: result.rows ?? rows.length, workbook: result.filename || finalName, downloaded: true, simulated: false }, source: 'live-flask' };
   }
@@ -224,7 +232,7 @@ async function tryExecuteLive(
     } else {
       payload.rows = buildExcelRows(inp, firstEnts.length ? firstEnts : ctx.entities);
     }
-    const res = await callFlaskDeployer(settings, '/api/bridge/excel/read-cell', 'POST', payload, 15000);
+    const res = await callFlaskDeployer(settings, '/api/bridge/excel/read-cell', 'POST', payload, 15000, ctx.signal);
     if (!res.ok) {
       const error = res.data.error as { message?: string } | string | undefined;
       const message = typeof error === 'string' ? error : error?.message || `HTTP ${res.status}`;
@@ -618,6 +626,20 @@ function executeCoreLocal(
   let hasWarning = false;
   let highlightHandles: string[] | undefined;
   let zoomRequested = false;
+  let regexOpt: RegExp | null = null;
+  if (bOpts.regex) {
+    const compiled = compileUserRegex(String(bOpts.regex), bOpts.caseSensitive ? '' : 'i');
+    if (compiled.ok) {
+      regexOpt = compiled.regex;
+    } else {
+      hasWarning = true;
+      traces.push({
+        id: 'regex-option', brickId: 'sel.filterSub', key: 'Rx', name: 'Motif Regex',
+        phase: 'option', status: 'warn', inCount: 0, outCount: 0,
+        summary: compiled.error, ms: 0,
+      });
+    }
+  }
 
   // Pré-briques (sur les entités sources ou en entrée)
   const preBricks = isPipelineNode ? [] : bricks.filter(b => (b.phase || brickDef(b.brickId)?.phase) === 'pre');
@@ -649,8 +671,8 @@ function executeCoreLocal(
   const isPureCore = def.engine === 'Core' || def.cat === 'reader' || def.cat === 'geometry' || def.cat === 'excel' || id === 'file.quantity' || id === 'layer.groupBy' || id === 'block.groupBy' || id === 'block.attributes' || id === 'block.count' || id === 'aux.overkill' || id === 'aux.flatten';
 
   const applyRegexOpt = (list: CadEnt[]) => {
-    if (!bOpts.regex) return list;
-    const rx = new RegExp(String(bOpts.regex), bOpts.caseSensitive ? '' : 'i');
+    if (!bOpts.regex || !regexOpt) return list;
+    const rx = regexOpt;
     return list.filter(e => rx.test(e.block || '') || rx.test(e.mark || '') || rx.test(e.text || '') || rx.test(e.layer));
   };
 

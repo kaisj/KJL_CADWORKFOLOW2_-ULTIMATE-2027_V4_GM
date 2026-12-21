@@ -215,12 +215,27 @@ namespace KJL.AutomationStudio.Bridge.Tests
                 {
                     var ok = RawHttp(port, "OPTIONS", "/health", null, new Dictionary<string, string> { { "Origin", "http://localhost:5173" } });
                     Assert(ok.Item1 == 204 && ok.Item2.IndexOf("Access-Control-Allow-Origin: http://localhost:5173", StringComparison.OrdinalIgnoreCase) >= 0, "CORS local refuse");
+                    Assert(ok.Item2.IndexOf("Access-Control-Allow-Private-Network", StringComparison.OrdinalIgnoreCase) < 0, "En-tete Private-Network interdit");
                     var bad = RawHttp(port, "OPTIONS", "/health", null, new Dictionary<string, string> { { "Origin", "https://evil.example.com" } });
                     Assert(bad.Item1 == 403 && bad.Item2.IndexOf("Access-Control-Allow-Origin", StringComparison.OrdinalIgnoreCase) < 0, "CORS externe autorise a tort");
                     var subdomain = RawHttp(port, "OPTIONS", "/health", null, new Dictionary<string, string> { { "Origin", "http://localhost.evil.example" } });
                     Assert(subdomain.Item1 == 403 && subdomain.Item2.IndexOf("Access-Control-Allow-Origin", StringComparison.OrdinalIgnoreCase) < 0, "Contournement localhost.evil accepte");
                     var ipSubdomain = RawHttp(port, "OPTIONS", "/health", null, new Dictionary<string, string> { { "Origin", "http://127.0.0.1.evil.example" } });
                     Assert(ipSubdomain.Item1 == 403 && ipSubdomain.Item2.IndexOf("Access-Control-Allow-Origin", StringComparison.OrdinalIgnoreCase) < 0, "Contournement 127.0.0.1.evil accepte");
+                });
+
+                run("TCP_Host_Header_Loopback_Only", () =>
+                {
+                    var okLocalhost = RawHttpHost(port, "GET", "/health", null, null, "localhost:" + port);
+                    Assert(okLocalhost.Item1 == 200, "Host localhost valide refuse: " + okLocalhost.Item1);
+                    var okLoopback = RawHttpHost(port, "GET", "/health", null, null, "127.0.0.1:" + port);
+                    Assert(okLoopback.Item1 == 200, "Host 127.0.0.1 valide refuse: " + okLoopback.Item1);
+                    var evil = RawHttpHost(port, "GET", "/health", null, null, "evil.example:" + port);
+                    Assert(evil.Item1 == 403, "Host etranger doit etre 403, recu " + evil.Item1);
+                    var wrongPort = RawHttpHost(port, "GET", "/health", null, null, "127.0.0.1:" + (port + 1));
+                    Assert(wrongPort.Item1 == 403, "Host mauvais port doit etre 403, recu " + wrongPort.Item1);
+                    var missing = RawHttpHost(port, "GET", "/health", null, null, null);
+                    Assert(missing.Item1 == 403, "Host absent doit etre 403, recu " + missing.Item1);
                 });
 
                 run("TCP_InvalidJson_400_And_NotFound_404", () =>
@@ -466,10 +481,16 @@ namespace KJL.AutomationStudio.Bridge.Tests
 
         private static Tuple<int, string, string> RawHttp(int port, string method, string path, string body, Dictionary<string, string> headers)
         {
+            return RawHttpHost(port, method, path, body, headers, "127.0.0.1:" + port);
+        }
+
+        private static Tuple<int, string, string> RawHttpHost(int port, string method, string path, string body, Dictionary<string, string> headers, string hostHeader)
+        {
             byte[] bodyBytes = body != null ? Encoding.UTF8.GetBytes(body) : new byte[0];
             var sb = new StringBuilder();
             sb.Append(method).Append(' ').Append(path).Append(" HTTP/1.1\r\n");
-            sb.Append("Host: 127.0.0.1:").Append(port).Append("\r\n");
+            if (hostHeader != null)
+                sb.Append("Host: ").Append(hostHeader).Append("\r\n");
             sb.Append("Connection: close\r\n");
             if (body != null)
             {

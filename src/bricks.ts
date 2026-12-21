@@ -1,6 +1,7 @@
 import type { CadEnt, LayerRow, NodeDef, ParamDef } from './catalog';
 import { aciToHex } from './utils/cadColors';
 import { hasWildcard, matchesAnyCadPattern } from './utils/cadPattern';
+import { compileUserRegex } from './utils/safeRegex';
 
 export type BrickPhase = 'pre' | 'option' | 'post';
 export type BrickKind = 'option' | 'subtask' | 'aux' | 'pipeline';
@@ -807,7 +808,12 @@ export function applyBricksToEntities(
           const op = String(p.op || 'equals');
           const val = String(p.value || '');
           const remove = String(p.mode || 'Garder') === 'Retirer';
-          const rx = op === 'regex' && val ? new RegExp(val, 'i') : null;
+          let rx: RegExp | null = null;
+          if (op === 'regex' && val) {
+            const compiled = compileUserRegex(val, 'i');
+            if (!compiled.ok) throw new Error(compiled.error);
+            rx = compiled.regex;
+          }
           const match = (e: CadEnt) => {
             const raw = String(field === 'layer' ? e.layer : field === 'type' ? e.type : field === 'block' ? (e.block || '') : field === 'mark' ? (e.mark || '') : (e.text || ''));
             if (!val.trim()) return true;

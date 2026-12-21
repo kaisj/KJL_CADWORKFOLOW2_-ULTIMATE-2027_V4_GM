@@ -278,6 +278,7 @@ function startBackend(py) {
     KJL_FLASK_PORT: String(FLASK_PORT),
     KJL_API_TOKEN: API_TOKEN,
     KJL_ALLOWED_ORIGINS: ALLOWED_ORIGINS,
+    KJL_DEV_ORIGIN_PORTS: String(VITE_PORT),
     KJL_BRIDGE_PORT: String(BRIDGE_PORT),
   };
   const child = spawn(py.bin, [...py.pre, path.join('backend', 'bridge_deployer.py')], {

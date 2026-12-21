@@ -485,6 +485,15 @@ namespace KJL.AutomationStudio.Bridge.Core
     }
 
     /// <summary>
+    /// Expose l'etat d'annulation de l'operation en cours d'execution sur le thread principal,
+    /// afin d'empecher tout commit tardif apres un timeout HTTP.
+    /// </summary>
+    public interface IBridgeOperationContext
+    {
+        bool IsCancellationRequested { get; }
+    }
+
+    /// <summary>
     /// Contrat des operations CAD exposees par le serveur HTTP loopback (v1.3).
     /// </summary>
     public interface ICadBridgeService

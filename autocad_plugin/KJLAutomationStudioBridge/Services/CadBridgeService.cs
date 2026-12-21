@@ -25,6 +25,10 @@ namespace KJL.AutomationStudio.Bridge.Services
     {
         private readonly IBridgeDispatcher _dispatcher;
         private readonly BridgeConfig _config;
+        private const int MaxQueryScanEntities = 20000;
+        private const int MaxQueryMatches = 5000;
+        private const int BatchTimeBudgetMs = 45000;
+        private const int BatchYieldEveryEntities = 250;
 
         public CadBridgeService() : this(null, null) { }
 
@@ -34,6 +38,32 @@ namespace KJL.AutomationStudio.Bridge.Services
         {
             _dispatcher = dispatcher;
             _config = config;
+        }
+
+        private bool IsCancellationRequested()
+        {
+            var ctx = _dispatcher as IBridgeOperationContext;
+            return ctx != null && ctx.IsCancellationRequested;
+        }
+
+        private void EnsureOperationActive()
+        {
+            if (IsCancellationRequested())
+                throw new OperationCanceledException("Operation annulee avant validation (delai imparti depasse).");
+        }
+
+        private void SafeCommit(Transaction tr)
+        {
+            if (tr == null) return;
+            EnsureOperationActive();
+            tr.Commit();
+        }
+
+        private void EnsureBatchActive(Stopwatch batchSw)
+        {
+            if (batchSw != null && batchSw.ElapsedMilliseconds >= BatchTimeBudgetMs)
+                throw new OperationCanceledException("Budget de traitement batch depasse (" + BatchTimeBudgetMs + " ms).");
+            EnsureOperationActive();
         }
 
         public Dictionary<string, object> RunSelfTest()
@@ -207,7 +237,7 @@ namespace KJL.AutomationStudio.Bridge.Services
         {
             string name = GetString(req, "name", "").Trim();
             if (string.IsNullOrEmpty(name)) throw new ArgumentException("Parametre 'name' requis.");
-            bool simulation = GetBool(req, "simulation", false);
+            bool simulation = GetBool(req, "simulation", true);
             bool setCurrent = GetBool(req, "setCurrent", false);
             short colorIndex = (short)Math.Max(1, Math.Min(255, (int)GetDouble(req, "colorIndex", 4)));
 
@@ -218,23 +248,25 @@ namespace KJL.AutomationStudio.Bridge.Services
                 var lt = (LayerTable)tr.GetObject(doc.Database.LayerTableId, OpenMode.ForRead);
                 if (lt.Has(name))
                 {
+                    EnsureOperationActive();
                     if (setCurrent && !simulation) doc.Database.Clayer = lt[name];
-                    tr.Commit();
-                    return new Dictionary<string, object> { { "ok", true }, { "created", false }, { "name", name }, { "message", "Calque deja existant." } };
+                    SafeCommit(tr);
+                    return new Dictionary<string, object> { { "ok", true }, { "simulation", simulation }, { "created", false }, { "name", name }, { "message", "Calque deja existant." } };
                 }
                 if (simulation)
                 {
                     tr.Abort();
                     return new Dictionary<string, object> { { "ok", true }, { "simulation", true }, { "created", false }, { "name", name } };
                 }
+                EnsureOperationActive();
                 lt.UpgradeOpen();
                 var ltr = new LayerTableRecord { Name = name, Color = Color.FromColorIndex(ColorMethod.ByAci, colorIndex) };
                 ObjectId newId = lt.Add(ltr);
                 tr.AddNewlyCreatedDBObject(ltr, true);
                 if (setCurrent) doc.Database.Clayer = newId;
                 string handle = ltr.Handle.Value.ToString("X", CultureInfo.InvariantCulture);
-                tr.Commit();
-                return new Dictionary<string, object> { { "ok", true }, { "created", true }, { "name", name }, { "handle", handle } };
+                SafeCommit(tr);
+                return new Dictionary<string, object> { { "ok", true }, { "simulation", false }, { "created", true }, { "name", name }, { "handle", handle } };
             }
         }
 
@@ -263,7 +295,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                         ltr.Color = Color.FromColorIndex(ColorMethod.ByAci, ci);
                     }
                     if (GetBool(req, "setCurrent", false) && !ltr.IsFrozen) doc.Database.Clayer = lid;
-                    tr.Commit();
+                    SafeCommit(tr);
                 }
                 else tr.Abort();
 
@@ -361,6 +393,8 @@ namespace KJL.AutomationStudio.Bridge.Services
             var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             int skippedLockedCount = 0;
             int dedupRemoved = 0;
+            int scanned = 0;
+            bool truncated = false;
 
             using (doc.LockDocument())
             using (Transaction tr = doc.Database.TransactionManager.StartTransaction())
@@ -380,9 +414,17 @@ namespace KJL.AutomationStudio.Bridge.Services
 
                 foreach (ObjectId spId in spaces)
                 {
+                    if (truncated) break;
                     var btr = (BlockTableRecord)tr.GetObject(spId, OpenMode.ForRead);
                     foreach (ObjectId id in btr)
                     {
+                        if (scanned >= MaxQueryScanEntities || matched.Count >= MaxQueryMatches)
+                        {
+                            truncated = true;
+                            break;
+                        }
+                        if ((scanned % BatchYieldEveryEntities) == 0) EnsureOperationActive();
+                        scanned++;
                         if (id.IsErased) continue;
                         var ent = tr.GetObject(id, OpenMode.ForRead) as Entity;
                         if (ent == null) continue;
@@ -422,7 +464,14 @@ namespace KJL.AutomationStudio.Bridge.Services
                         if (!string.IsNullOrEmpty(etype)) checks.Add(MatchesAnyCadPattern(dxfType, etype, false, "exact"));
                         if (!string.IsNullOrEmpty(blockPrefix)) checks.Add(MatchesAnyCadPattern(blockName, blockPrefix, caseSensitive, "prefix"));
                         if (!string.IsNullOrEmpty(markContains)) checks.Add(MatchesAnyCadPattern(mark, markContains, caseSensitive, "contains"));
-                        if (rx != null) checks.Add(rx.IsMatch(blockName) || rx.IsMatch(mark) || rx.IsMatch(text) || rx.IsMatch(ent.Layer));
+                        if (rx != null)
+                        {
+                            try { checks.Add(rx.IsMatch(blockName) || rx.IsMatch(mark) || rx.IsMatch(text) || rx.IsMatch(ent.Layer)); }
+                            catch (RegexMatchTimeoutException)
+                            {
+                                throw new ArgumentException("Expression reguliere trop complexe ou lente (delai 250 ms depasse).");
+                            }
+                        }
                         if (hasXMin) checks.Add(px >= xMin);
                         if (hasXMax) checks.Add(px <= xMax);
                         if (hasYMin) checks.Add(py >= yMin);
@@ -448,7 +497,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                         matchedIds.Add(id);
                     }
                 }
-                tr.Commit();
+                SafeCommit(tr);
             }
 
             if (!string.IsNullOrEmpty(sortBy))
@@ -476,6 +525,8 @@ namespace KJL.AutomationStudio.Bridge.Services
                 { "documentIdentity", doc.Database.FingerprintGuid },
                 { "totalMatched", totalMatched },
                 { "returned", page.Count },
+                { "scanned", scanned },
+                { "truncated", truncated },
                 { "skippedLocked", skippedLockedCount },
                 { "dedupRemoved", dedupRemoved },
                 { "entities", page }
@@ -619,7 +670,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                 ms.AppendEntity(ent);
                 tr.AddNewlyCreatedDBObject(ent, true);
                 string handle = ent.Handle.Value.ToString("X", CultureInfo.InvariantCulture);
-                tr.Commit();
+                SafeCommit(tr);
 
                 return new Dictionary<string, object>
                 {
@@ -681,9 +732,12 @@ namespace KJL.AutomationStudio.Bridge.Services
                 }
                 bool validLayer = !string.IsNullOrEmpty(targetLayer) && lt.Has(targetLayer);
                 bool validLt = !string.IsNullOrEmpty(linetype) && ltt.Has(linetype);
+                int processedCount = 0;
 
                 foreach (object item in rawHandles)
                 {
+                    if ((processedCount % BatchYieldEveryEntities) == 0) EnsureOperationActive();
+                    processedCount++;
                     long hv;
                     if (!long.TryParse(Convert.ToString(item), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out hv)) continue;
                     ObjectId id;
@@ -715,7 +769,9 @@ namespace KJL.AutomationStudio.Bridge.Services
                             {
                                 var clone = ent.Clone() as Entity;
                                 if (clone == null) continue;
-                                ApplyTransform(clone, op, basePt, dx * c, dy * c, dz * c, angleDeg * c, factor, req);
+                                Matrix3d cloneMatrix = BuildTransform(op, basePt, dx * c, dy * c, dz * c, angleDeg * c, factor, req);
+                                clone.TransformBy(cloneMatrix);
+                                CopyBlockAttributes(ent, clone, tr, cloneMatrix);
                                 if (validLayer) clone.Layer = targetLayer;
                                 if (hasColor && colorIndex >= 0 && colorIndex <= 256) clone.ColorIndex = colorIndex;
                                 if (validLt) clone.Linetype = linetype;
@@ -748,7 +804,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                     modified++;
                 }
 
-                if (simulation) tr.Abort(); else tr.Commit();
+                if (simulation) tr.Abort(); else SafeCommit(tr);
             }
 
             return new Dictionary<string, object>
@@ -844,7 +900,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                         if (!seen.Add(key)) issues.Add(Issue("CL-01", h, "Majeure", "Doublon geometrique (OVERKILL tol=" + tol + ")"));
                     }
                 }
-                if (simulation && autoFix) tr.Abort(); else tr.Commit();
+                if (simulation && autoFix) tr.Abort(); else SafeCommit(tr);
             }
             int score = Math.Max(0, 100 - issues.Count * 9);
             return new Dictionary<string, object>
@@ -917,13 +973,14 @@ namespace KJL.AutomationStudio.Bridge.Services
                                 bool closedFlag;
                                 workingEntities.Add(ReadEntityDto(ent, htr, out closedFlag));
                             }
-                            htr.Commit();
+                            SafeCommit(htr);
                         }
                         workingHandles = ExtractHandles(workingEntities);
                     }
 
                     for (int i = 0; i < rawSteps.Count; i++)
                     {
+                        EnsureOperationActive();
                         var step = rawSteps[i] as Dictionary<string, object>;
                         if (step == null) continue;
                         string sid = GetString(step, "id", "step-" + (i + 1));
@@ -1089,6 +1146,8 @@ namespace KJL.AutomationStudio.Bridge.Services
                         }
                         catch (System.Exception ex)
                         {
+                            if (IsCancellationRequested())
+                                throw new OperationCanceledException("Pipeline annule (delai imparti depasse).", ex);
                             if (onError == "skip")
                             {
                                 traces.Add(StepTrace(sid, op, label, "skipped", inCount, inCount, sw.Elapsed.TotalMilliseconds, "Ignore: " + ex.Message, ex.Message));
@@ -1115,7 +1174,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                         }
                         else
                         {
-                            outerTx.Commit();
+                            SafeCommit(outerTx);
                             committed = true;
                         }
                     }
@@ -1537,7 +1596,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                         count++;
                     }
                 }
-                if (simulation) tr.Abort(); else tr.Commit();
+                if (simulation) tr.Abort(); else SafeCommit(tr);
             }
 
             return new Dictionary<string, object>
@@ -1684,7 +1743,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                     {
                         workItems[i].Name = pairs[i].Value;
                     }
-                    tr.Commit();
+                    SafeCommit(tr);
                     BridgeRuntimeInfo.TouchActivity();
                 }
                 else
@@ -1786,7 +1845,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                         }
                     }
                 }
-                if (simulation) tr.Abort(); else tr.Commit();
+                if (simulation) tr.Abort(); else SafeCommit(tr);
             }
 
             return new Dictionary<string, object>
@@ -1833,7 +1892,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                             issues.Add(Issue("ANN-02", h, "Mineure", "Hauteur MText hors standard (" + Math.Round(mt.TextHeight, 2) + " mm)"));
                     }
                 }
-                tr.Commit();
+                SafeCommit(tr);
             }
 
             return new Dictionary<string, object>
@@ -1860,8 +1919,11 @@ namespace KJL.AutomationStudio.Bridge.Services
 
                 if (rawHandles != null)
                 {
+                    int processed = 0;
                     foreach (object item in rawHandles)
                     {
+                        if ((processed % BatchYieldEveryEntities) == 0) EnsureOperationActive();
+                        processed++;
                         long hv; ObjectId oid;
                         if (!long.TryParse(Convert.ToString(item), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out hv)) continue;
                         if (!doc.Database.TryGetObjectId(new Handle(hv), out oid) || oid.IsErased) continue;
@@ -1875,7 +1937,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                         touched++;
                     }
                 }
-                if (simulation) tr.Abort(); else tr.Commit();
+                if (simulation) tr.Abort(); else SafeCommit(tr);
             }
 
             return new Dictionary<string, object>
@@ -1924,9 +1986,18 @@ namespace KJL.AutomationStudio.Bridge.Services
             Array.Sort(files, StringComparer.OrdinalIgnoreCase);
             var rows = new List<Dictionary<string, object>>();
             int max = Math.Min(files.Length, limit);
+            var batchSw = Stopwatch.StartNew();
+            bool truncated = false;
+            int remainingFiles = 0;
 
             for (int i = 0; i < max; i++)
             {
+                if (IsCancellationRequested() || batchSw.ElapsedMilliseconds >= BatchTimeBudgetMs)
+                {
+                    truncated = true;
+                    remainingFiles = max - i;
+                    break;
+                }
                 string fp = files[i];
                 string fname = Path.GetFileName(fp);
                 var sw = Stopwatch.StartNew();
@@ -1964,8 +2035,11 @@ namespace KJL.AutomationStudio.Bridge.Services
                             var msEntities = new List<Entity>();
                             var msDtos = new List<Dictionary<string, object>>();
                             var entityByHandle = new Dictionary<string, Entity>(StringComparer.OrdinalIgnoreCase);
+                            int scannedEntities = 0;
                             foreach (ObjectId oid in ms)
                             {
+                                if ((scannedEntities % BatchYieldEveryEntities) == 0) EnsureBatchActive(batchSw);
+                                scannedEntities++;
                                 if (oid.IsErased) continue;
                                 var ent = tr.GetObject(oid, OpenMode.ForRead) as Entity;
                                 if (ent == null) continue;
@@ -1985,6 +2059,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                             {
                                 for (int sIdx = 0; sIdx < rawSteps.Count; sIdx++)
                                 {
+                                    EnsureBatchActive(batchSw);
                                     var step = rawSteps[sIdx] as Dictionary<string, object>;
                                     if (step == null || !GetBool(step, "enabled", true)) continue;
                                     string op = GetString(step, "op", "").ToLowerInvariant();
@@ -2112,8 +2187,11 @@ namespace KJL.AutomationStudio.Bridge.Services
                                     didMutateDb = true;
                                 }
                                 var seenQa = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                                int qaChecked = 0;
                                 foreach (Entity ent in msEntities)
                                 {
+                                    if ((qaChecked % BatchYieldEveryEntities) == 0) EnsureBatchActive(batchSw);
+                                    qaChecked++;
                                     string h = ent.Handle.Value.ToString("X", CultureInfo.InvariantCulture);
                                     if (checkDefpoints && string.Equals(ent.Layer, "DEFPOINTS", StringComparison.OrdinalIgnoreCase))
                                     {
@@ -2164,12 +2242,17 @@ namespace KJL.AutomationStudio.Bridge.Services
                             }
 
                             if (simulation || !didMutateDb) tr.Abort();
-                            else tr.Commit();
+                            else
+                            {
+                                EnsureBatchActive(batchSw);
+                                SafeCommit(tr);
+                            }
                         }
 
                         string savedPath = "—";
                         if (!simulation && didMutateDb)
                         {
+                            EnsureBatchActive(batchSw);
                             if (!string.IsNullOrEmpty(outDir))
                             {
                                 savedPath = Path.Combine(outDir, fname);
@@ -2208,6 +2291,28 @@ namespace KJL.AutomationStudio.Bridge.Services
                         });
                     }
                 }
+                catch (OperationCanceledException)
+                {
+                    truncated = true;
+                    remainingFiles = max - i;
+                    rows.Add(new Dictionary<string, object>
+                    {
+                        { "Fichier", fname },
+                        { "Chemin", fp },
+                        { "Statut", "Interrompu (budget ou annulation)" },
+                        { "Entités", 0 },
+                        { "Version", "?" },
+                        { "Score", 0 },
+                        { "Anomalies", 0 },
+                        { "Corrigées", 0 },
+                        { "Modifiées", 0 },
+                        { "Sélectionnées", 0 },
+                        { "Sauvegardé", "—" },
+                        { "DuréeMs", Math.Round(sw.Elapsed.TotalMilliseconds, 1) },
+                        { "Issues", new object[0] }
+                    });
+                    break;
+                }
                 catch (System.Exception ex)
                 {
                     rows.Add(new Dictionary<string, object>
@@ -2233,7 +2338,8 @@ namespace KJL.AutomationStudio.Bridge.Services
             {
                 { "ok", true }, { "simulated", false }, { "simulation", simulation },
                 { "folder", folder }, { "outputFolder", outDir },
-                { "count", rows.Count }, { "rows", rows }
+                { "count", rows.Count }, { "processed", rows.Count }, { "remaining", remainingFiles },
+                { "truncated", truncated }, { "rows", rows }
             };
         }
 
@@ -2289,20 +2395,36 @@ namespace KJL.AutomationStudio.Bridge.Services
 
                     using (PlotEngine pe = PlotFactory.CreatePublishEngine())
                     {
-                        pe.BeginPlot(null, null);
-                        pe.BeginDocument(pi, doc.Name, null, 1, true, outPath);
-                        using (var ppi = new PlotPageInfo())
+                        bool plotBegun = false;
+                        bool documentBegun = false;
+                        try
                         {
-                            pe.BeginPage(ppi, pi, true, null);
-                            pe.BeginGenerateGraphics(null);
-                            pe.EndGenerateGraphics(null);
-                            pe.EndPage(null);
+                            EnsureOperationActive();
+                            pe.BeginPlot(null, null);
+                            plotBegun = true;
+                            pe.BeginDocument(pi, doc.Name, null, 1, true, outPath);
+                            documentBegun = true;
+                            using (var ppi = new PlotPageInfo())
+                            {
+                                pe.BeginPage(ppi, pi, true, null);
+                                pe.BeginGenerateGraphics(null);
+                                pe.EndGenerateGraphics(null);
+                                pe.EndPage(null);
+                            }
+                            pe.EndDocument(null);
+                            documentBegun = false;
+                            pe.EndPlot(null);
+                            plotBegun = false;
                         }
-                        pe.EndDocument(null);
-                        pe.EndPlot(null);
+                        catch
+                        {
+                            try { if (documentBegun) pe.EndDocument(null); } catch { }
+                            try { if (plotBegun) pe.EndPlot(null); } catch { }
+                            throw;
+                        }
                     }
                 }
-                tr.Commit();
+                SafeCommit(tr);
             }
 
             return new Dictionary<string, object>
@@ -2340,6 +2462,7 @@ namespace KJL.AutomationStudio.Bridge.Services
 
             using (doc.LockDocument())
             {
+                EnsureOperationActive();
                 doc.Database.DxfOut(outPath, 16, DwgVersion.Current);
             }
 
@@ -2372,8 +2495,10 @@ namespace KJL.AutomationStudio.Bridge.Services
 
         private static string ReplaceText(string input, string find, string replace, StringComparison cmp)
         {
-            if (cmp == StringComparison.Ordinal) return input.Replace(find, replace);
-            return Regex.Replace(input, Regex.Escape(find), replace ?? "", RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(250));
+            if (string.IsNullOrEmpty(find)) return input;
+            if (cmp == StringComparison.Ordinal) return input.Replace(find, replace ?? "");
+            string replacement = replace ?? "";
+            return Regex.Replace(input, Regex.Escape(find), m => replacement, RegexOptions.IgnoreCase, TimeSpan.FromMilliseconds(250));
         }
 
         private string ValidateSafePath(string rawPath, string expectedExt, bool isDirectory)
@@ -2381,25 +2506,44 @@ namespace KJL.AutomationStudio.Bridge.Services
             return BridgePathPolicy.ValidateSafePath(rawPath, expectedExt, isDirectory, _config != null ? _config.AllowedPathRoots : null);
         }
 
-        private static void ApplyTransform(Entity ent, string op, Point3d basePt, double dx, double dy, double dz, double angleDeg, double factor, Dictionary<string, object> req)
+        private static Matrix3d BuildTransform(string op, Point3d basePt, double dx, double dy, double dz, double angleDeg, double factor, Dictionary<string, object> req)
         {
             if (op == "ROTATE")
-            {
-                ent.TransformBy(Matrix3d.Rotation(angleDeg * Math.PI / 180.0, Vector3d.ZAxis, basePt));
-            }
-            else if (op == "SCALE")
-            {
-                ent.TransformBy(Matrix3d.Scaling(factor, basePt));
-            }
-            else if (op == "MIRROR")
+                return Matrix3d.Rotation(angleDeg * Math.PI / 180.0, Vector3d.ZAxis, basePt);
+            if (op == "SCALE")
+                return Matrix3d.Scaling(factor, basePt);
+            if (op == "MIRROR")
             {
                 var p2 = new Point3d(GetDouble(req, "mirrorX", basePt.X), GetDouble(req, "mirrorY", basePt.Y + 100), basePt.Z);
                 if (basePt.DistanceTo(p2) > 1e-6)
-                    ent.TransformBy(Matrix3d.Mirroring(new Line3d(basePt, p2)));
+                    return Matrix3d.Mirroring(new Line3d(basePt, p2));
+                return Matrix3d.Identity;
             }
-            else if (dx != 0 || dy != 0 || dz != 0)
+            if (dx != 0 || dy != 0 || dz != 0)
+                return Matrix3d.Displacement(new Vector3d(dx, dy, dz));
+            return Matrix3d.Identity;
+        }
+
+        private static void ApplyTransform(Entity ent, string op, Point3d basePt, double dx, double dy, double dz, double angleDeg, double factor, Dictionary<string, object> req)
+        {
+            ent.TransformBy(BuildTransform(op, basePt, dx, dy, dz, angleDeg, factor, req));
+        }
+
+        private static void CopyBlockAttributes(Entity source, Entity target, Transaction tr, Matrix3d transform)
+        {
+            var sourceBr = source as BlockReference;
+            var targetBr = target as BlockReference;
+            if (sourceBr == null || targetBr == null) return;
+            foreach (ObjectId attId in sourceBr.AttributeCollection)
             {
-                ent.TransformBy(Matrix3d.Displacement(new Vector3d(dx, dy, dz)));
+                if (attId.IsErased) continue;
+                var att = tr.GetObject(attId, OpenMode.ForRead) as AttributeReference;
+                if (att == null) continue;
+                var attClone = att.Clone() as AttributeReference;
+                if (attClone == null) continue;
+                attClone.TransformBy(transform);
+                targetBr.AttributeCollection.AppendAttribute(attClone);
+                tr.AddNewlyCreatedDBObject(attClone, true);
             }
         }
 

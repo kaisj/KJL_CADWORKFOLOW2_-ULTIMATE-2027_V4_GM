@@ -18,6 +18,7 @@ import sys
 MAX_CODE_CHARS = 20_000
 MAX_AST_NODES = 5_000
 MAX_OUTPUT_CHARS = 1_000_000
+MAX_MEMORY_BYTES = 512 * 1024 * 1024
 
 ALLOWED_IMPORTS = {
     "math", "statistics", "json", "re", "datetime", "collections", "itertools", "functools",
@@ -134,10 +135,16 @@ SAFE_MODULES = _build_safe_modules()
 
 
 class LimitedBuffer(io.StringIO):
+    def __init__(self) -> None:
+        super().__init__()
+        self._length = 0
+
     def write(self, value: str) -> int:
-        if len(self.getvalue()) + len(value) > MAX_OUTPUT_CHARS:
+        if self._length + len(value) > MAX_OUTPUT_CHARS:
             raise SecurityViolation("Sortie stdout trop volumineuse.")
-        return super().write(value)
+        written = super().write(value)
+        self._length += len(value)
+        return written
 
 
 def _identifier_forbidden(name: str | None) -> str | None:
@@ -278,9 +285,20 @@ def execute(code: str, entities: list[dict]) -> dict:
     return {"ok": True, "result": result, "stdout": stdout.getvalue(), "simulated": False}
 
 
+def _apply_memory_limit() -> None:
+    if sys.platform != "win32":
+        try:
+            import resource  # type: ignore[import-not-found]
+            resource.setrlimit(resource.RLIMIT_AS, (MAX_MEMORY_BYTES, MAX_MEMORY_BYTES))
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def main() -> None:
+    _apply_memory_limit()
     try:
-        raw = sys.stdin.read(MAX_OUTPUT_CHARS + 1)
+        payload_bytes = sys.stdin.buffer.read(MAX_OUTPUT_CHARS + 1)
+        raw = payload_bytes.decode("utf-8", errors="replace")
         if len(raw) > MAX_OUTPUT_CHARS:
             raise ValueError("Entrée trop volumineuse.")
         payload = json.loads(raw)
@@ -291,7 +309,9 @@ def main() -> None:
         report = execute(code, entities)
     except Exception as exc:
         report = {"ok": False, "error": {"code": "WORKER_INPUT_ERROR", "message": str(exc)}}
-    sys.stdout.write(json.dumps(report, ensure_ascii=False, allow_nan=False))
+    output = json.dumps(report, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="replace")
+    sys.stdout.buffer.write(output)
+    sys.stdout.buffer.flush()
 
 
 if __name__ == "__main__":

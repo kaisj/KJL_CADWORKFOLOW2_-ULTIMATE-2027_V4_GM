@@ -75,6 +75,8 @@ DEFAULT_ALLOWED_ORIGINS = (
     "http://127.0.0.1:5173",
 )
 MAX_PROXY_RESPONSE_BYTES = 10 * 1024 * 1024
+MAX_REQUEST_BYTES = 16 * 1024 * 1024
+DEFAULT_DEV_ORIGIN_PORTS = frozenset({3000, 4173, 5173})
 _RUNTIME_LOCK = threading.Lock()
 _RUNTIME_STATE: dict[str, str] = {}
 SYSTEM_DIR_NAMES = {"windows", "system32", "syswow64", "winsxs", "etc", "usr", "bin", "sbin", "system"}
@@ -208,15 +210,24 @@ def _extract_acad_year(target: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def _allowed_dev_origin_ports() -> set[int]:
+    ports = set(DEFAULT_DEV_ORIGIN_PORTS)
+    for raw in os.environ.get("KJL_DEV_ORIGIN_PORTS", "").split(","):
+        raw = raw.strip()
+        if raw.isdigit() and 1 <= int(raw) <= 65535:
+            ports.add(int(raw))
+    return ports
+
+
 def _is_local_origin(value: str) -> bool:
-    """Valide une origine complète, jamais par préfixe (localhost.evil.com est refusé)."""
+    """Valide une origine de développement locale explicite (HTTP loopback uniquement)."""
     try:
         parsed = urllib.parse.urlsplit(value)
-        if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"localhost", "127.0.0.1"}:
+        if parsed.scheme != "http" or parsed.hostname not in {"localhost", "127.0.0.1"}:
             return False
         if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.path not in {"", "/"}:
             return False
-        return parsed.port is None or 1 <= parsed.port <= 65535
+        return parsed.port in _allowed_dev_origin_ports()
     except (TypeError, ValueError):
         return False
 
@@ -252,11 +263,23 @@ def _api_auth_error():
     return None
 
 
+@bridge_bp.record_once
+def _configure_bridge_limits(state):
+    state.app.config.setdefault("MAX_CONTENT_LENGTH", MAX_REQUEST_BYTES)
+
+
+@bridge_bp.errorhandler(413)
+def _bridge_payload_too_large(_exc):
+    return jsonify({"ok": False, "error": "Requête trop volumineuse.", "code": "PAYLOAD_TOO_LARGE"}), 413
+
+
 @bridge_bp.before_request
 def _secure_bridge_api():
     origin = request.headers.get("Origin", "")
     if origin and origin not in _allowed_origins():
         return jsonify({"ok": False, "error": "Origine locale non autorisée.", "code": "ORIGIN_FORBIDDEN"}), 403
+    if request.content_length is not None and request.content_length > MAX_REQUEST_BYTES:
+        return jsonify({"ok": False, "error": "Requête trop volumineuse.", "code": "PAYLOAD_TOO_LARGE"}), 413
     if request.method == "OPTIONS" or request.endpoint == "kjl_bridge.api_ping":
         return None
     return _api_auth_error()
@@ -275,7 +298,6 @@ def _bridge_cors(resp):
         resp.headers["Access-Control-Allow-Origin"] = origin
         resp.headers["Access-Control-Allow-Headers"] = ", ".join(allow_hdrs)
         resp.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
-        resp.headers["Access-Control-Allow-Private-Network"] = "true"
         resp.headers["Access-Control-Expose-Headers"] = "Content-Disposition, X-KJL-Rows-Exported"
         resp.headers["Vary"] = "Origin"
     return resp
@@ -522,6 +544,19 @@ def api_verify_live():
     auth_header = str(data.get("authHeader", DEFAULT_AUTH_HEADER))
     expected_app_id = str(data.get("appId", DEFAULT_APP_ID))
     expected_service = str(data.get("bundleName", DEFAULT_BUNDLE_NAME))
+    if not SAFE_HEADER_RE.match(auth_header):
+        return jsonify({"ok": False, "error": "Nom d'en-tête HTTP authHeader invalide (attendu X-...)."}), 400
+    try:
+        bridge_port = int(_get_runtime_cfg("port", "KJL_BRIDGE_PORT", str(DEFAULT_BRIDGE_PORT)))
+    except ValueError:
+        bridge_port = DEFAULT_BRIDGE_PORT
+    if not _is_allowed_bridge_port(port, bridge_port, expected_app_id, expected_service):
+        end_port = min(65535, bridge_port + BRIDGE_PORT_SPAN - 1)
+        return jsonify({
+            "ok": False,
+            "error": f"Vérification limitée à la plage bridge configurée ({bridge_port}..{end_port}) et aux sessions enregistrées.",
+            "code": "BRIDGE_PORT_FORBIDDEN",
+        }), 403
     report = verify_live_bridge(
         "127.0.0.1", port, token=token, require_token=require_token,
         auth_header=auth_header, expected_app_id=expected_app_id, expected_service=expected_service,
@@ -542,8 +577,7 @@ def _validate_bundle_dir(raw_dir: str) -> Path:
         if base:
             allowed_roots.append((Path(base) / "Autodesk" / "ApplicationPlugins").resolve())
     is_confined = any(resolved.is_relative_to(root) for root in allowed_roots)
-    is_plugins_child = resolved.parent.name.lower() == "applicationplugins"
-    if not (is_confined or is_plugins_child):
+    if not is_confined:
         raise ValueError("bundleDir hors des répertoires ApplicationPlugins/.staging autorisés.")
     return resolved
 

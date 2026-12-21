@@ -220,6 +220,7 @@ export async function callLiveEndpoint(
   viaFlask: boolean,
   tokenOverride?: string,
   timeoutMs = 6000,
+  externalSignal?: AbortSignal,
 ): Promise<BridgeCallResult> {
   const url = buildBridgeUrl(settings, path, viaFlask);
   const headers: Record<string, string> = {};
@@ -232,6 +233,11 @@ export async function callLiveEndpoint(
 
   const ctrl = new AbortController();
   const timer = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
+  const onExternalAbort = () => ctrl.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) ctrl.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const t0 = performance.now();
   try {
     const resp = await fetch(url, {
@@ -256,6 +262,7 @@ export async function callLiveEndpoint(
     };
   } catch (err) {
     const isAbort = err instanceof Error && err.name === 'AbortError';
+    const userAborted = Boolean(externalSignal?.aborted);
     return {
       ok: false,
       status: 0,
@@ -265,8 +272,8 @@ export async function callLiveEndpoint(
       data: {
         ok: false,
         error: {
-          code: isAbort ? 'TIMEOUT' : 'UNREACHABLE',
-          message: isAbort ? `Délai dépassé (${timeoutMs} ms) sur ${url}` : (err instanceof Error ? err.message : 'Connexion refusée'),
+          code: userAborted ? 'ABORTED' : isAbort ? 'TIMEOUT' : 'UNREACHABLE',
+          message: userAborted ? 'Requête annulée par l’utilisateur.' : isAbort ? `Délai dépassé (${timeoutMs} ms) sur ${url}` : (err instanceof Error ? err.message : 'Connexion refusée'),
           hint: viaFlask
             ? `Démarrez le backend local : python backend/bridge_deployer.py (port ${settings.flaskPort}).`
             : `Vérifiez qu'AutoCAD est ouvert avec ${settings.bundleName}.bundle chargé et tapez ${settings.commandPrefix || 'KJLASTUDIO_'}START (port ${settings.port}). Depuis un aperçu HTTPS distant, le navigateur bloque http://127.0.0.1 : lancez l'app en local (npm run dev / Electron).`,
@@ -275,6 +282,7 @@ export async function callLiveEndpoint(
     };
   } finally {
     globalThis.clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -329,9 +337,15 @@ export async function callFlaskDeployer(
   method: 'GET' | 'POST',
   payload?: Record<string, unknown>,
   timeoutMs = 120000,
+  externalSignal?: AbortSignal,
 ): Promise<{ ok: boolean; status: number; data: Record<string, unknown> }> {
   const ctrl = new AbortController();
   const timer = globalThis.setTimeout(() => ctrl.abort(), timeoutMs);
+  const onExternalAbort = () => ctrl.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) ctrl.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   const url = `http://127.0.0.1:${settings.flaskPort}${endpoint}`;
   const headers: Record<string, string> = { [DEFAULT_AUTH_HEADER]: settings.authToken };
   if (method === 'POST') headers['Content-Type'] = 'application/json';
@@ -351,11 +365,14 @@ export async function callFlaskDeployer(
       status: 0,
       data: {
         ok: false,
-        error: `Backend Flask injoignable sur ${url} (${err instanceof Error ? err.message : 'réseau'}). Lancez « python backend\\bridge_deployer.py » sur Windows.`,
+        error: externalSignal?.aborted
+          ? 'Requête annulée par l’utilisateur.'
+          : `Backend Flask injoignable sur ${url} (${err instanceof Error ? err.message : 'réseau'}). Lancez « python backend\\bridge_deployer.py » sur Windows.`,
       },
     };
   } finally {
     globalThis.clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -381,10 +398,16 @@ export async function downloadXlsxFromBackend(
   settings: BridgeSettings,
   sheets: XlsxSheetPayload[],
   filename: string,
+  externalSignal?: AbortSignal,
 ): Promise<{ ok: boolean; error?: string; rows?: number; filename?: string }> {
   const safeFilename = sanitizeXlsxFilename(filename);
   const ctrl = new AbortController();
   const timer = globalThis.setTimeout(() => ctrl.abort(), 30000);
+  const onExternalAbort = () => ctrl.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) ctrl.abort();
+    else externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
   try {
     const resp = await fetch(`http://127.0.0.1:${settings.flaskPort}/api/bridge/export/xlsx`, {
       method: 'POST',
@@ -409,31 +432,46 @@ export async function downloadXlsxFromBackend(
     globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000);
     return { ok: true, rows: Number(resp.headers.get('X-KJL-Rows-Exported') || 0), filename: safeFilename };
   } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : 'Export XLSX impossible.' };
+    return { ok: false, error: externalSignal?.aborted ? 'Export annulé par l’utilisateur.' : (err instanceof Error ? err.message : 'Export XLSX impossible.') };
   } finally {
     globalThis.clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
   }
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function toFiniteNumber(value: unknown, fallback = 0): number {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : fallback;
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+  return fallback;
+}
+
 export function mapDtoToCadEnt(raw: Record<string, unknown>): CadEnt {
-  const ci = Number(raw.colorIndex ?? 7);
+  const ci = Math.trunc(toFiniteNumber(raw.colorIndex, 7));
   const type = String(raw.type || 'LINE').toUpperCase();
+  const hText = toFiniteNumber(raw.hText, Number.NaN);
   return {
-    handle: String(raw.handle || '0'),
+    handle: typeof raw.handle === 'string' && raw.handle.trim() ? raw.handle.trim() : '0',
     type,
-    layer: String(raw.layer || '0'),
-    block: raw.block ? String(raw.block) : undefined,
+    layer: typeof raw.layer === 'string' && raw.layer.trim() ? raw.layer.trim() : '0',
+    block: typeof raw.block === 'string' && raw.block ? raw.block : undefined,
     text: raw.text !== undefined && raw.text !== '' ? String(raw.text) : (type === 'TEXT' ? '' : undefined),
-    mark: raw.mark ? String(raw.mark) : undefined,
-    x: Number(raw.x ?? 0),
-    y: Number(raw.y ?? 0),
-    z: Number(raw.z ?? 0),
-    length: Number(raw.length ?? 0),
-    area: Number(raw.area ?? 0),
-    rot: Number(raw.rot ?? 0),
-    hText: raw.hText ? Number(raw.hText) : undefined,
+    mark: typeof raw.mark === 'string' && raw.mark ? raw.mark : undefined,
+    x: toFiniteNumber(raw.x, 0),
+    y: toFiniteNumber(raw.y, 0),
+    z: toFiniteNumber(raw.z, 0),
+    length: toFiniteNumber(raw.length, 0),
+    area: toFiniteNumber(raw.area, 0),
+    rot: toFiniteNumber(raw.rot, 0),
+    hText: Number.isFinite(hText) ? hText : undefined,
     color: typeof raw.color === 'string' && raw.color.startsWith('#') ? raw.color : (ci === 256 || ci === 0 ? '#38bdf8' : aciToHex(ci)),
-    lt: String(raw.lt || 'Continuous'),
+    lt: typeof raw.lt === 'string' && raw.lt ? raw.lt : 'Continuous',
   };
 }
 
@@ -458,61 +496,85 @@ export interface LiveDwgSnapshot {
 export async function syncDocumentFromLiveBridge(
   settings: BridgeSettings,
   viaFlask = false,
+  signal?: AbortSignal,
 ): Promise<{ ok: true; snapshot: LiveDwgSnapshot } | { ok: false; error: string }> {
   const [docRes, layRes, selRes, blkRes] = await Promise.all([
-    callLiveEndpoint(settings, 'GET', '/api/v1/document/active', undefined, viaFlask),
-    callLiveEndpoint(settings, 'GET', '/api/v1/layers', undefined, viaFlask),
-    callLiveEndpoint(settings, 'POST', '/api/v1/selection/query', JSON.stringify({ space: 'Model', limit: 1000 }), viaFlask),
-    callLiveEndpoint(settings, 'GET', '/api/v1/blocks', undefined, viaFlask),
+    callLiveEndpoint(settings, 'GET', '/api/v1/document/active', undefined, viaFlask, undefined, 6000, signal),
+    callLiveEndpoint(settings, 'GET', '/api/v1/layers', undefined, viaFlask, undefined, 6000, signal),
+    callLiveEndpoint(settings, 'POST', '/api/v1/selection/query', JSON.stringify({ space: 'Model', limit: 1000 }), viaFlask, undefined, 6000, signal),
+    callLiveEndpoint(settings, 'GET', '/api/v1/blocks', undefined, viaFlask, undefined, 6000, signal),
   ]);
   if (!docRes.ok || !layRes.ok || !selRes.ok) {
     const failed = [docRes, layRes, selRes].find(r => !r.ok)!;
-    const msg = (failed.data as { error?: { message?: string } })?.error?.message || `HTTP ${failed.status}`;
+    const msg = (isRecord(failed.data) && isRecord(failed.data.error) ? String(failed.data.error.message || '') : '') || `HTTP ${failed.status}`;
     return { ok: false, error: `Sync DWG impossible (${failed.url}) : ${msg}` };
   }
-  const dObj = (docRes.data as { simulated?: boolean; document?: Record<string, unknown> });
-  if (dObj.simulated === true) return { ok: false, error: 'Réponse simulée rejetée (simulated=true).' };
-  const doc = dObj.document || {};
-  const rawEnts = ((selRes.data as { entities?: Record<string, unknown>[] }).entities || []);
-  const entities = rawEnts.map(mapDtoToCadEnt);
-  const rawLayers = ((layRes.data as { layers?: Record<string, unknown>[] }).layers || []);
-  const layers: LayerRow[] = rawLayers.map(l => {
-    const name = String(l.name || '0');
-    return {
-      name,
-      color: aciToHex(Number(l.colorIndex ?? 7)),
-      on: l.on !== false,
-      locked: Boolean(l.locked),
-      frozen: Boolean(l.frozen),
-      count: entities.filter(e => e.layer === name).length,
-    };
-  });
-  const rawBlocks = blkRes.ok && (blkRes.data as { simulated?: boolean })?.simulated !== true
-    ? ((blkRes.data as { blocks?: Record<string, unknown>[] }).blocks || [])
-    : [];
-  const blocks: LiveBlockRow[] = rawBlocks.map(b => {
-    const name = String(b.name || '');
-    const count = Number(b.count ?? entities.filter(e => e.block === name).length);
-    return {
-      handle: b.handle ? String(b.handle) : undefined,
-      name,
-      count,
-      attrs: entities.some(e => e.block === name && e.mark) ? 'MARK' : '—',
-      dyn: Boolean(b.isDynamic),
-      isXref: Boolean(b.isXref),
-      unused: b.unused !== undefined ? Boolean(b.unused) : count === 0,
-    };
-  });
+  for (const [label, res] of [['document', docRes], ['calques', layRes], ['sélection', selRes], ['blocs', blkRes]] as const) {
+    if (isRecord(res.data) && res.data.simulated === true) {
+      return { ok: false, error: `Réponse simulée rejetée (simulated=true) pour ${label}.` };
+    }
+  }
+  if (!isRecord(docRes.data) || !isRecord(docRes.data.document)) {
+    return { ok: false, error: 'Réponse invalide du bridge : document actif manquant.' };
+  }
+  const dObj = docRes.data;
+  const doc = dObj.document as Record<string, unknown>;
+  if (!Array.isArray((selRes.data as Record<string, unknown>).entities)) {
+    return { ok: false, error: 'Réponse invalide du bridge : liste entities manquante.' };
+  }
+  if (!Array.isArray((layRes.data as Record<string, unknown>).layers)) {
+    return { ok: false, error: 'Réponse invalide du bridge : liste layers manquante.' };
+  }
+  const rawEnts = (selRes.data as { entities: unknown[] }).entities;
+  const entities = rawEnts
+    .filter((e): e is Record<string, unknown> => isRecord(e) && typeof e.handle === 'string' && e.handle.trim().length > 0)
+    .map(mapDtoToCadEnt);
+  const rawLayers = (layRes.data as { layers: unknown[] }).layers;
+  const layers: LayerRow[] = rawLayers
+    .filter((l): l is Record<string, unknown> => isRecord(l) && typeof l.name === 'string' && l.name.trim().length > 0)
+    .map(l => {
+      const name = String(l.name).trim();
+      return {
+        name,
+        color: aciToHex(Math.trunc(toFiniteNumber(l.colorIndex, 7))),
+        on: l.on !== false,
+        locked: Boolean(l.locked),
+        frozen: Boolean(l.frozen),
+        count: entities.filter(e => e.layer === name).length,
+      };
+    });
+  let rawBlocks: unknown[] = [];
+  if (blkRes.ok) {
+    if (!isRecord(blkRes.data) || !Array.isArray(blkRes.data.blocks)) {
+      return { ok: false, error: 'Réponse invalide du bridge : liste blocks manquante.' };
+    }
+    rawBlocks = blkRes.data.blocks;
+  }
+  const blocks: LiveBlockRow[] = rawBlocks
+    .filter((b): b is Record<string, unknown> => isRecord(b))
+    .map(b => {
+      const name = typeof b.name === 'string' ? b.name : '';
+      const count = Math.max(0, Math.trunc(toFiniteNumber(b.count, entities.filter(e => e.block === name).length)));
+      return {
+        handle: typeof b.handle === 'string' && b.handle ? b.handle : undefined,
+        name,
+        count,
+        attrs: entities.some(e => e.block === name && e.mark) ? 'MARK' : '—',
+        dyn: Boolean(b.isDynamic),
+        isXref: Boolean(b.isXref),
+        unused: b.unused !== undefined ? Boolean(b.unused) : count === 0,
+      };
+    });
   return {
     ok: true,
     snapshot: {
       document: {
-        name: String(doc.name || 'Drawing.dwg'),
-        path: String(doc.path || ''),
-        identity: String(doc.identity || ''),
-        units: String(doc.units || 'Millimeters'),
-        layout: String(doc.layout || 'Model'),
-        modelSpaceCount: Number(doc.modelSpaceCount ?? entities.length),
+        name: typeof doc.name === 'string' && doc.name ? doc.name : 'Drawing.dwg',
+        path: typeof doc.path === 'string' ? doc.path : '',
+        identity: typeof doc.identity === 'string' ? doc.identity : '',
+        units: typeof doc.units === 'string' && doc.units ? doc.units : 'Millimeters',
+        layout: typeof doc.layout === 'string' && doc.layout ? doc.layout : 'Model',
+        modelSpaceCount: Math.max(0, Math.trunc(toFiniteNumber(doc.modelSpaceCount, entities.length))),
       },
       layers,
       entities,

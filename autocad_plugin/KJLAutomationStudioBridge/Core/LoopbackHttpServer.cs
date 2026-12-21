@@ -208,6 +208,12 @@ namespace KJL.AutomationStudio.Bridge.Core
                             return;
                         }
 
+                        if (!IsAllowedHostHeader(headers))
+                        {
+                            await SafeWriteAsync(stream, 403, "Forbidden", Error("HOST_FORBIDDEN", "En-tete Host non autorise (loopback uniquement)."), null).ConfigureAwait(false);
+                            return;
+                        }
+
                         if (string.Equals(method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
                         {
                             await SafeWriteAsync(stream, 204, "No Content", null, allowedOrigin).ConfigureAwait(false);
@@ -622,6 +628,47 @@ namespace KJL.AutomationStudio.Bridge.Core
             return -1;
         }
 
+        private bool IsAllowedHostHeader(Dictionary<string, string> headers)
+        {
+            string host;
+            if (headers == null || !headers.TryGetValue("host", out host) || string.IsNullOrWhiteSpace(host)) return false;
+            host = host.Trim();
+            string hostName;
+            int port = -1;
+            if (host.StartsWith("[", StringComparison.Ordinal))
+            {
+                int end = host.IndexOf(']');
+                if (end < 0) return false;
+                hostName = host.Substring(1, end - 1);
+                string rest = host.Substring(end + 1);
+                if (!string.IsNullOrEmpty(rest))
+                {
+                    if (!rest.StartsWith(":", StringComparison.Ordinal) || !int.TryParse(rest.Substring(1), out port)) return false;
+                }
+            }
+            else
+            {
+                int colon = host.IndexOf(':');
+                if (colon >= 0)
+                {
+                    if (host.IndexOf(':', colon + 1) >= 0) return false;
+                    hostName = host.Substring(0, colon);
+                    if (!int.TryParse(host.Substring(colon + 1), out port)) return false;
+                }
+                else
+                {
+                    hostName = host;
+                }
+            }
+            if (!string.Equals(hostName, "127.0.0.1", StringComparison.Ordinal)
+                && !string.Equals(hostName, "localhost", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(hostName, "::1", StringComparison.Ordinal))
+                return false;
+            int expectedPort = BoundPort;
+            if (expectedPort > 0 && port >= 0 && port != expectedPort) return false;
+            return true;
+        }
+
         private bool IsAllowedLocalOrigin(string origin)
         {
             if (string.IsNullOrEmpty(origin) || _config.AllowedOrigins == null) return false;
@@ -647,7 +694,6 @@ namespace KJL.AutomationStudio.Bridge.Core
                 sb.Append("Access-Control-Allow-Origin: ").Append(allowedOrigin).Append("\r\n");
                 sb.Append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
                 sb.Append("Access-Control-Allow-Headers: Content-Type, ").Append(BridgeRuntimeInfo.AuthHeader).Append("\r\n");
-                sb.Append("Access-Control-Allow-Private-Network: true\r\n");
                 sb.Append("Vary: Origin\r\n");
             }
             sb.Append("\r\n");
