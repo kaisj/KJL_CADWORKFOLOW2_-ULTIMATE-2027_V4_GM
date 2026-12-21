@@ -15,6 +15,7 @@ const outdir = fs.mkdtempSync(path.join(os.tmpdir(), 'kjl-diagnostics-'));
 await esbuild.build({
   entryPoints: [
     'src/utils/executionDiagnostics.ts',
+    'src/utils/diagnosticInquiry.ts',
     'src/engine.ts',
     'src/bridge/acadMatrix.ts',
   ],
@@ -26,6 +27,7 @@ await esbuild.build({
 
 const imp = (f) => import(pathToFileURL(path.join(outdir, f)).href);
 const diagnostics = await imp('utils/executionDiagnostics.js');
+const inquiry = await imp('utils/diagnosticInquiry.js');
 const { executeNodeAsync } = await imp('engine.js');
 const { DEFAULT_BRIDGE_SETTINGS } = await imp('bridge/acadMatrix.js');
 
@@ -342,7 +344,216 @@ try {
     }
   });
 
-  console.log(`\n✅ ${passed} tests Phase 1 (diagnostic) réussis.`);
+  console.log('\n=== Phase 2 · Enquête interactive ===');
+
+  function syntheticDiagnostic(causes, extra = {}) {
+    return {
+      id: 'diag-synthetic',
+      createdAt: new Date().toISOString(),
+      kind: 'execution-error',
+      severity: 'error',
+      nodeId: 'n1',
+      nodeDefId: 'test.node',
+      nodeCode: 'Test.Node',
+      nodeName: 'Test',
+      title: 'Test',
+      summary: 'Test',
+      causes: causes.map(([id, confidence]) => ({ id, title: id, summary: `Cause ${id}`, confidence, evidence: [] })),
+      evidence: [],
+      inputs: [],
+      actions: [],
+      facts: { hasEmptyInput: false, inputConnected: true },
+      simulation: false,
+      live: true,
+      ...extra,
+    };
+  }
+
+  await test('Enquête : cause ≥ 85 % résolue immédiatement sans question', async () => {
+    const diag = diagnostics.buildExecutionDiagnostic({
+      node: XL_NODE,
+      nodeCode: 'Excel.ExportEntities',
+      nodeName: 'Exporter vers Excel',
+      inputs: { path: 'C:\\Rapports\\coordonnees_PT.xlsx' },
+      outputs: { table: { __type: 'DataTable', rows: [] }, rows: 0, downloaded: false, requestedPath: 'C:\\Rapports\\coordonnees_PT.xlsx', outputMode: 'empty-skipped' },
+      connectedInputs: ['path'],
+      live: true,
+      simulation: false,
+      source: 'live-flask',
+      runtimeLabel: 'Bridge réel :5280 · Écriture',
+    });
+    assert.equal(diag.causes[0].confidence, 86);
+    const state = inquiry.createInquiryState(diag);
+    assert.equal(state.status, 'resolved');
+    assert.equal(state.currentQuestion, null);
+    assert.equal(state.asked.length, 0);
+    assert.equal(state.resolution.causeId, 'export-input-unconnected');
+    assert.equal(state.resolution.confidence, 86);
+    assert.match(state.resolution.reason, /85 %/);
+  });
+
+  await test('Enquête : toutes les autres hypothèses < 15 % résolue', async () => {
+    const diag = syntheticDiagnostic([['alpha', 60], ['beta', 10]]);
+    const state = inquiry.createInquiryState(diag);
+    assert.equal(state.status, 'resolved');
+    assert.equal(state.resolution.causeId, 'alpha');
+    assert.match(state.resolution.reason, /sous 15 %/);
+  });
+
+  await test('Enquête : parcours Oui/Non jusqu’à résolution et élimination des causes', async () => {
+    const diag = buildXlDiagnostic({ rows: 0, connectedInputs: ['entities', 'path'], outputs: { downloaded: false, outputMode: 'empty-skipped' } });
+    let state = inquiry.createInquiryState(diag);
+    assert.equal(state.status, 'in_progress');
+    assert.equal(state.maxQuestions, 5);
+    assert.equal(state.questionNumber, 1);
+    assert.equal(state.currentQuestion.id, 'q-export-upstream-executed');
+
+    state = inquiry.answerInquiryQuestion(state, diag, state.currentQuestion.id, 'yes');
+    assert.equal(state.questionNumber, 2);
+    assert.equal(state.currentQuestion.id, 'q-export-selection-alone');
+    assert.equal(state.eliminated.some(h => h.causeId === 'upstream-not-run'), true);
+    assert.equal(state.remaining.some(h => h.causeId === 'upstream-not-run'), false);
+
+    state = inquiry.answerInquiryQuestion(state, diag, state.currentQuestion.id, 'no');
+    assert.equal(state.questionNumber, 3);
+    assert.equal(state.currentQuestion.id, 'q-export-filter-matches');
+    assert.equal(state.eliminated.some(h => h.causeId === 'stale-export-input'), true);
+    assert.equal(state.remaining.find(h => h.causeId === 'upstream-empty').confidence, 84);
+
+    state = inquiry.answerInquiryQuestion(state, diag, state.currentQuestion.id, 'yes');
+    assert.equal(state.status, 'resolved');
+    assert.equal(state.currentQuestion, null);
+    assert.equal(state.resolution.causeId, 'upstream-empty');
+    assert.equal(state.resolution.confidence, 88);
+    assert.match(state.resolution.reason, /88 %/);
+    assert.equal(state.eliminated.some(h => h.causeId === 'filter-too-strict'), true);
+  });
+
+  await test('Enquête : « Je ne sais pas » ne pénalise aucune hypothèse', async () => {
+    const diag = buildXlDiagnostic({ rows: 0, connectedInputs: ['entities', 'path'], outputs: { downloaded: false, outputMode: 'empty-skipped' } });
+    let state = inquiry.createInquiryState(diag);
+    const before = new Map(state.remaining.map(h => [h.causeId, h.confidence]));
+    state = inquiry.answerInquiryQuestion(state, diag, state.currentQuestion.id, 'unknown');
+    assert.equal(state.status, 'in_progress');
+    assert.equal(state.eliminated.length, 0);
+    assert.equal(state.asked.length, 1);
+    assert.equal(state.asked[0].answer, 'unknown');
+    assert.equal(state.asked[0].effectiveAnswer, undefined);
+    for (const h of state.remaining) {
+      assert.equal(h.confidence, before.get(h.causeId), 'aucune confiance ne doit baisser');
+      assert.equal(h.eliminated, false);
+    }
+    assert.equal(state.questionNumber, 2);
+  });
+
+  await test('Enquête : « Je ne sais pas » déclenche une vérification automatique concluante', async () => {
+    const diag = diagnostics.buildExecutionDiagnostic({
+      node: { id: 'xl1', defId: 'xl.export', params: {} },
+      nodeCode: 'Excel.ExportEntities',
+      nodeName: 'Exporter vers Excel',
+      inputs: { entities: [] },
+      outputs: {},
+      error: 'Excel.ExportEntities : [XLSX RÉEL] Le classeur généré est vide.',
+      connectedInputs: [],
+      live: true,
+      simulation: false,
+      runtimeLabel: 'Bridge réel :5280 · Écriture',
+    });
+    assert.equal(diag.causes[0].id, 'xlsx-empty');
+    let state = inquiry.createInquiryState(diag);
+    assert.equal(state.currentQuestion.id, 'q-xlsx-selection-non-empty');
+    state = inquiry.answerInquiryQuestion(state, diag, state.currentQuestion.id, 'unknown');
+    assert.equal(state.asked[0].answer, 'unknown');
+    assert.equal(state.asked[0].effectiveAnswer, 'no');
+    assert.match(state.asked[0].autoCheckOutcome, /0 entité/);
+    assert.equal(state.autoVerifications.length, 1);
+    assert.equal(state.status, 'resolved');
+    assert.equal(state.resolution.causeId, 'xlsx-empty');
+    assert.equal(state.resolution.confidence, 84);
+    assert.equal(state.hypotheses.find(h => h.causeId === 'xlsx-empty').confidence, 84);
+    assert.equal(state.hypotheses.find(h => h.causeId === 'xlsx-data-invalid').eliminated, true);
+  });
+
+  await test('Enquête : vérification automatique des mots-clés serveur XLSX', async () => {
+    const diag = diagnostics.buildExecutionDiagnostic({
+      node: { id: 'xl1', defId: 'xl.export', params: {} },
+      nodeCode: 'Excel.ExportEntities',
+      nodeName: 'Exporter vers Excel',
+      inputs: {},
+      outputs: {},
+      error: 'Excel.ExportEntities : [XLSX RÉEL] HTTP 500 OpenPyXL',
+      connectedInputs: [],
+      live: true,
+      simulation: false,
+      runtimeLabel: 'Bridge réel :5280 · Écriture',
+    });
+    let state = inquiry.createInquiryState(diag);
+    assert.equal(state.currentQuestion.id, 'q-xlsx-server-keywords');
+    state = inquiry.answerInquiryQuestion(state, diag, state.currentQuestion.id, 'unknown');
+    assert.equal(state.asked[0].effectiveAnswer, 'yes');
+    assert.match(state.asked[0].autoCheckOutcome, /marqueurs d’erreur serveur/);
+    assert.equal(state.status, 'resolved');
+    assert.equal(state.resolution.causeId, 'xlsx-server-error');
+    assert.equal(state.resolution.confidence, 82);
+    assert.equal(state.eliminated.some(h => h.causeId === 'xlsx-download-blocked'), true);
+    assert.equal(state.eliminated.some(h => h.causeId === 'xlsx-popup-blocked'), true);
+  });
+
+  await test('Enquête : 5 questions maximum puis « Cause non déterminée » si ≤ 50 %', async () => {
+    const diag = syntheticDiagnostic([
+      ['upstream-empty', 45],
+      ['filter-too-strict', 40],
+      ['stale-export-input', 35],
+      ['upstream-not-run', 30],
+      ['unknown-input', 28],
+      ['unknown-runtime', 26],
+      ['unknown-network', 24],
+    ], {
+      inputs: [{ port: 'path', summary: 'C:\\Rapports\\inventaire.xlsx' }],
+      facts: { hasEmptyInput: false, inputConnected: true },
+    });
+    let state = inquiry.createInquiryState(diag);
+    assert.equal(state.status, 'in_progress');
+    assert.equal(state.questionNumber, 1);
+    for (let i = 0; i < 4; i++) {
+      state = inquiry.answerInquiryQuestion(state, diag, state.currentQuestion.id, 'unknown');
+      assert.equal(state.asked.length, i + 1);
+      assert.equal(state.questionNumber, i + 2);
+      assert.equal(state.currentQuestion !== null, true);
+    }
+    assert.equal(state.questionNumber, 5);
+    state = inquiry.answerInquiryQuestion(state, diag, state.currentQuestion.id, 'unknown');
+    assert.equal(state.asked.length, 5);
+    assert.equal(state.status, 'undetermined');
+    assert.equal(state.currentQuestion, null);
+    assert.equal(state.resolution, null);
+    assert.equal(state.eliminated.length, 0);
+    assert.equal(state.remaining[0].confidence, 45);
+  });
+
+  await test('Enquête : une question n’est posée que si elle couvre ≥ 2 causes candidates', async () => {
+    const diag = syntheticDiagnostic([['isole-a', 60], ['isole-b', 50]]);
+    const state = inquiry.createInquiryState(diag);
+    assert.equal(state.status, 'resolved');
+    assert.equal(state.currentQuestion, null);
+    assert.equal(state.asked.length, 0);
+    assert.match(state.resolution.reason, /aucune question plus discriminante/i);
+
+    const realDiag = buildXlDiagnostic({ rows: 0, connectedInputs: ['entities', 'path'], outputs: { downloaded: false, outputMode: 'empty-skipped' } });
+    const activeIds = new Set(realDiag.causes.map(c => c.id));
+    const realState = inquiry.createInquiryState(realDiag);
+    assert.ok(realState.currentQuestion);
+    assert.equal(inquiry.isInquiryQuestionEligible(realState.currentQuestion, activeIds), true);
+    const wiring = inquiry.INQUIRY_QUESTIONS.find(q => q.id === 'q-export-wiring');
+    assert.equal(inquiry.isInquiryQuestionEligible(wiring, activeIds), false, 'un seul port relié ne suffit pas pour cette question');
+    const singleQuestions = inquiry.getInquiryQuestionsForDiagnostic(syntheticDiagnostic([['upstream-empty', 60]]));
+    assert.ok(singleQuestions.length > 0);
+    for (const q of singleQuestions) {
+      assert.equal(inquiry.isInquiryQuestionEligible(q, new Set(['upstream-empty'])), false, `question ${q.id} ne couvre qu’une cause`);
+    }
+  });
+
+  console.log(`\n✅ ${passed} tests diagnostic + enquête réussis.`);
 } catch (err) {
   console.error('\n❌ Échec des tests diagnostic :', err);
   process.exitCode = 1;

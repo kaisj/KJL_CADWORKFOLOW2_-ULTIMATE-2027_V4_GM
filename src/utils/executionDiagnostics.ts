@@ -362,6 +362,13 @@ function classifyExecutionError(input: BuildDiagnosticInput, errorMsg: string): 
           confidence: 40,
           evidence: ['Vérifiez le paramètre de chemin du nœud.'],
         },
+        {
+          id: 'path-permission',
+          title: 'Lecteur ou autorisation d’accès indisponible',
+          summary: 'Le fichier existe peut-être mais le lecteur réseau ou les droits d’accès empêchent sa lecture.',
+          confidence: 24,
+          evidence: ['Vérifiez que le lecteur est monté et accessible depuis AutoCAD.'],
+        },
       ],
       actions: [ACTION_SELECT_NODE, ACTION_RERUN_NODE, ACTION_OPEN_CONSOLE],
     };
@@ -411,6 +418,15 @@ function classifyExecutionError(input: BuildDiagnosticInput, errorMsg: string): 
               evidence: ['Le classeur est généré côté Flask puis téléchargé par le navigateur.'],
             },
             {
+              id: server ? 'xlsx-download-blocked' : 'xlsx-data-invalid',
+              title: server ? 'Téléchargement navigateur bloqué ou annulé' : 'Données d’entrée invalides',
+              summary: server
+                ? 'Le fichier a été créé côté serveur mais le navigateur ne l’a pas enregistré.'
+                : 'Les lignes fournies contiennent des valeurs refusées par OpenPyXL.',
+              confidence: server ? 18 : 22,
+              evidence: ['Le classeur est généré côté Flask puis téléchargé par le navigateur.'],
+            },
+            {
               id: 'xlsx-popup-blocked',
               title: 'Téléchargement bloqué par le navigateur',
               summary: 'Une politique de téléchargement ou une fenêtre fermée trop tôt peut annuler le fichier.',
@@ -442,6 +458,13 @@ function classifyExecutionError(input: BuildDiagnosticInput, errorMsg: string): 
           confidence: 36,
           evidence: ['Ouvrez l’inspecteur I/O du nœud pour vérifier les entrées.'],
         },
+        {
+          id: 'unsupported-option',
+          title: 'Option non supportée par cette version du plugin',
+          summary: 'Une brique, une option ou une combinaison n’est pas prise en charge par la version déployée.',
+          confidence: 22,
+          evidence: ['Vérifiez la version du bundle et les options actives du nœud.'],
+        },
       ],
       actions: [ACTION_SELECT_NODE, ACTION_RERUN_NODE, ACTION_OPEN_CONSOLE],
     };
@@ -466,6 +489,13 @@ function classifyExecutionError(input: BuildDiagnosticInput, errorMsg: string): 
           summary: 'Le script a dépassé le délai autorisé.',
           confidence: 30,
           evidence: ['Vérifiez les boucles et le volume de données traité.'],
+        },
+        {
+          id: 'python-data-invalid',
+          title: 'Données d’entrée inadaptées au script',
+          summary: 'Le script attend des clés ou un type de données que les entités fournies ne contiennent pas.',
+          confidence: 22,
+          evidence: ['Vérifiez les champs utilisés dans le script et la structure des entités reçues.'],
         },
       ],
       actions: [ACTION_SELECT_NODE, ACTION_OPEN_CONSOLE],
@@ -553,6 +583,13 @@ function buildExportEmptyAnomaly(
           summary: 'L’export peut avoir utilisé une sortie vide d’un nœud amont non exécuté ou interrompu.',
           confidence: 28,
           evidence: ['Relancez le workflow complet depuis le début pour recalculer les sorties amont.'],
+        },
+        {
+          id: 'stale-export-input',
+          title: 'Entrée d’export obsolète ou mauvais port relié',
+          summary: 'Le câble arrive sur un port différent de « entities » ou la sortie amont n’a pas été recalculée avant l’export.',
+          confidence: 22,
+          evidence: ['Vérifiez que le câble arrive bien sur l’entrée entities et non sur une autre entrée.'],
         },
       ]
     : [
@@ -811,6 +848,8 @@ export function buildExecutionDiagnostic(input: BuildDiagnosticInput): Execution
     live: input.live,
     simulation: input.simulation,
     connectedInputs: connectedInputs.join(','),
+    connectedInputCount: connectedInputs.length,
+    hasEmptyInput: Object.values(input.inputs || {}).some(value => value === undefined || value === null || (typeof value === 'string' && value.trim() === '')),
   };
 
   if (input.error) {
