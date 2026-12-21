@@ -121,6 +121,7 @@ function startServer({ simulated = false, requireToken = true, token = 'kjl_test
         if (p === '/api/v1/selftest') return send(200, { ok: true, simulated, passed: true, checks: [{ id: 'main_thread', ok: true, detail: 'ok' }, { id: 'tx_rollback_integrity', ok: true, detail: '0 residuel' }] });
         if (p === '/api/v1/selection/query') return send(200, { ok: true, simulated, documentIdentity: '{AAAAAAAA}', totalMatched: 2, entities: [{ handle: '5B1', type: 'INSERT', layer: 'STRUCTURE', block: 'PT-A1', mark: 'PT-01', x: 150, y: 120, z: 0, length: 0, area: 0 }, { handle: '5B2', type: 'LINE', layer: 'STRUCTURE', x: 200, y: 120, z: 0, length: 2500, area: 0 }] });
         if (p === '/api/v1/selection/interactive') return send(200, { ok: true, simulated, cancelled: false, status: 'Selection interactive : 1 entite(s)', totalMatched: 1, entities: [{ handle: '5B1', type: 'INSERT', layer: 'STRUCTURE', block: 'PT-A1', x: 150, y: 120, z: 0 }] });
+        if (p === '/api/v1/selection/point') return send(200, { ok: true, simulated, cancelled: false, status: 'Point selectionne', x: 123.5, y: 456.25, z: 0 });
         if (p === '/api/v1/selection/previous') return send(200, { ok: true, simulated, totalMatched: 1, entities: [{ handle: '5B2', type: 'LINE', layer: 'STRUCTURE', x: 200, y: 120, z: 0, length: 2500 }] });
         if (p === '/api/v1/document/switch') return send(200, { ok: true, simulated, simulation: Boolean(body.simulation), switched: !body.simulation, document: { name: body.name || 'XREF_SITE.dwg', path: 'C:\\CAD\\XREF_SITE.dwg', identity: '{BBBBBBBB}' } });
         if (p === '/api/v1/document/open') return send(200, { ok: true, simulated, simulation: Boolean(body.simulation), opened: !body.simulation, document: { name: 'PLAN_R+2.dwg', path: body.path, identity: '{CCCCCCCC}' } });
@@ -312,6 +313,33 @@ try {
       const interactiveReqs = real.received.filter(r => r.path === '/api/v1/selection/interactive');
       const lastInteractiveBody = JSON.parse(interactiveReqs[interactiveReqs.length - 1].body);
       assert.equal(lastInteractiveBody.message, 'Cliquez une polyligne :');
+
+      // create.table en Live réel : point d'insertion demandé par /selection/point puis TABLE avec titre
+      const srcTableNode = { id: 'srcT', defId: 'core.watch', x: 0, y: 0, params: {}, bricks: [], state: 'idle', outputs: { value: { __type: 'DataTable', rows: [{ X: 12.5, Y: 34.5 }] } }, inputs: {} };
+      const liveTableNode = {
+        id: 'tbLive', defId: 'create.table', x: 0, y: 0,
+        params: { pointMode: 'Point cliqué dans AutoCAD', title: 'Coordonnées poteaux', layer: 'AXES-POTEAUX', textHeight: 2.5, rowHeight: 8, columnWidth: 0, includeHeader: true },
+        bricks: [], state: 'idle', outputs: {}, inputs: {},
+      };
+      const liveTableRes = await executeNodeAsync(
+        liveTableNode,
+        [{ id: 'et1', from: 'srcT', fromPort: 'value', to: 'tbLive', toPort: 'table' }],
+        new Map([['srcT', srcTableNode], ['tbLive', liveTableNode]]),
+        { entities: [], layers: INITIAL_LAYERS, simulation: false, bridgeSettings: cfg },
+      );
+      assert.equal(liveTableRes.execSource, 'live-direct');
+      assert.equal(liveTableRes.outputs.rows, 1);
+      assert.ok(String(liveTableRes.outputs.status).includes('123.5') && String(liveTableRes.outputs.status).includes('456.25'), 'le tableau doit être inséré au point cliqué');
+      const pointReqs = real.received.filter(r => r.path === '/api/v1/selection/point');
+      assert.equal(pointReqs.length, 1, 'le point d’insertion doit être demandé une fois dans AutoCAD');
+      const tableCreateReq = JSON.parse(real.received.filter(r => r.path === '/api/v1/entities/create').pop().body);
+      assert.equal(tableCreateReq.kind, 'TABLE');
+      assert.equal(tableCreateReq.title, 'Coordonnées poteaux');
+      assert.equal(tableCreateReq.x, 123.5);
+      assert.equal(tableCreateReq.y, 456.25);
+      assert.equal(tableCreateReq.header, true);
+      assert.deepEqual(tableCreateReq.columns, ['X', 'Y']);
+      assert.deepEqual(tableCreateReq.rows, [['12.5', '34.5']]);
 
       // Gate G09 en mode Live : PASS avec liveReport réel, FAIL sans liveReport
       const years = [2026];

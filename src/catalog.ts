@@ -94,13 +94,15 @@ export const NODE_CATALOG: NodeDef[] = [
   { id: 'geo.closest', code: 'Geometry.ClosestPoint', name: 'Point le plus proche', cat: 'geometry', engine: 'Core', desc: 'Projette un point sur l’ensemble.', ins: [P('point', 'Point3D'), P('entities', 'CadEntityCollection')], outs: [P('point', 'Point3D')] },
   { id: 'geo.divide', code: 'Geometry.DivideSegment', name: 'Diviser un segment (pas fixe)', cat: 'geometry', engine: 'Core', desc: 'Calepinage / implantation : un point tous les N unités entre deux points (le point final est ajouté si un reste existe). Unité = unité du dessin. Pour une polyligne multi-sommets, utilisez « Sommets de polyligne ».', ins: [P('start', 'Point3D'), P('end', 'Point3D'), P('step', 'Float', 5)], outs: [P('points', 'List'), P('count', 'Integer'), P('labels', 'List')], params: [par('prefix', 'Préfixe des repères', 'text', 'PT-'), par('firstNumber', 'Numéro de départ', 'number', 1), par('includeEnd', 'Inclure le point final', 'bool', true)] },
   { id: 'geo.polylineVertices', code: 'Geometry.PolylineVertices', name: 'Sommets de polyligne', cat: 'geometry', engine: 'Core', desc: 'Extrait chaque sommet (X/Y/Z) des polylignes sélectionnées (LWPOLYLINE), dans l’ordre du tracé. À coupler avec « Insérer un bloc aux sommets ».', ins: [P('entities', 'CadEntityCollection')], outs: [P('points', 'List'), P('count', 'Integer'), P('polylines', 'Integer'), P('skipped', 'Integer')] },
+  { id: 'geo.lineIntersections', code: 'Geometry.LineIntersections', name: 'Intersections d’axes', cat: 'geometry', engine: 'Core', desc: 'Détecte toutes les intersections entre les lignes, polylignes et arcs de polyligne sélectionnés (axes poteaux, trame…), avec filtrage optionnel par calque/type, fusion paramétrable des croisements multiples et tableau de coordonnées prêt pour Excel ou tableau AutoCAD.', ins: [P('entities', 'CadEntityCollection')], outs: [P('points', 'List'), P('count', 'Integer'), P('table', 'DataTable'), P('entities', 'CadEntityCollection'), P('skipped', 'Integer')], params: [par('layerFilter', 'Calque(s) / motif (* ?)', 'text', ''), par('types', 'Types analysés', 'select', 'Lignes + polylignes', ['Lignes + polylignes', 'Lignes uniquement', 'Polylignes uniquement']), par('tolerance', 'Tolérance de fusion (unités du dessin)', 'number', 0.001), par('decimals', 'Décimales des coordonnées', 'number', 3), par('prefix', 'Préfixe des repères', 'text', 'POT-'), par('markerLayer', 'Calque des repères', 'text', 'AXES-POTEAUX')] },
   // CREATION
   { id: 'create.line', code: 'Entity.CreateLine', name: 'Créer une ligne', cat: 'creation', engine: 'AutoCAD', desc: 'Transaction C# — création dans le DWG actif.', ins: [P('start', 'Point3D'), P('end', 'Point3D'), P('layer', 'CadLayer', 'STRUCTURE')], outs: [P('entity', 'CadEntity')] },
   { id: 'create.polyline', code: 'Entity.CreatePolyline', name: 'Créer une polyligne', cat: 'creation', engine: 'AutoCAD', desc: 'Polyligne 2D fermée ou ouverte.', ins: [P('points', 'List'), P('closed', 'Boolean', true), P('layer', 'CadLayer', 'STRUCTURE')], outs: [P('entity', 'CadEntity')] },
   { id: 'create.circle', code: 'Entity.CreateCircle', name: 'Créer un cercle', cat: 'creation', engine: 'AutoCAD', desc: 'Cercle par centre et rayon.', ins: [P('center', 'Point3D'), P('radius', 'Float', 75)], outs: [P('entity', 'CadEntity')] },
   { id: 'create.text', code: 'Entity.CreateText', name: 'Créer un texte', cat: 'creation', engine: 'AutoCAD', desc: 'TEXT / MTEXT avec style et hauteur.', ins: [P('position', 'Point3D'), P('text', 'String', 'PT-201'), P('height', 'Float', 25)], outs: [P('entity', 'CadEntity')] },
   { id: 'create.blockref', code: 'Entity.InsertBlock', name: 'Insérer un bloc', cat: 'creation', engine: 'AutoCAD', desc: 'INSERT avec attributs initiaux.', ins: [P('block', 'CadBlock', 'PT-A1'), P('position', 'Point3D')], outs: [P('entity', 'CadEntity')] },
-  { id: 'create.blocksAtPoints', code: 'Entity.InsertBlockAtPoints', name: 'Insérer un bloc aux sommets', cat: 'creation', engine: 'AutoCAD', desc: 'Insère une référence du bloc choisi à chaque point d’une liste (ex. sommets d’une polyligne) avec l’échelle et la rotation définies. En Dry-run, aperçu sans écriture ; en Live, un INSERT réel par point.', ins: [P('block', 'CadBlock', 'PT-A1'), P('points', 'List'), P('layer', 'CadLayer', 'STRUCTURE')], outs: [P('entities', 'CadEntityCollection'), P('count', 'Integer')], params: [par('scale', 'Échelle du bloc', 'number', 1), par('rotation', 'Rotation du bloc (°)', 'number', 0)] },
+  { id: 'create.blocksAtPoints', code: 'Entity.InsertBlockAtPoints', name: 'Insérer un bloc aux sommets', cat: 'creation', engine: 'AutoCAD', desc: 'Insère une référence du bloc choisi à chaque point d’une liste (ex. sommets d’une polyligne ou intersections d’axes) avec l’échelle et la rotation définies. En Dry-run, aperçu sans écriture ; en Live, un INSERT réel par point.', ins: [P('block', 'CadBlock', 'PT-A1'), P('points', 'List'), P('layer', 'CadLayer', 'STRUCTURE')], outs: [P('entities', 'CadEntityCollection'), P('count', 'Integer')], params: [par('scale', 'Échelle du bloc', 'number', 1), par('rotation', 'Rotation du bloc (°)', 'number', 0)] },
+  { id: 'create.table', code: 'Entity.CreateTable', name: 'Insérer un tableau AutoCAD', cat: 'creation', engine: 'AutoCAD', desc: 'Insère un objet TABLE natif dans AutoCAD à partir d’une DataTable : titre, ligne d’en-têtes de colonnes et données, avec point d’insertion cliqué dans AutoCAD ou coordonnées X/Y. En Dry-run, aperçu sans écriture ; en Live, création réelle du tableau.', ins: [P('table', 'DataTable')], outs: [P('table', 'DataTable'), P('rows', 'Integer'), P('status', 'String')], params: [par('pointMode', 'Point d’insertion', 'select', 'Point cliqué dans AutoCAD', ['Point cliqué dans AutoCAD', 'Coordonnées X/Y']), par('title', 'Titre du tableau', 'text', 'Coordonnées'), par('x', 'Coin X (mode X/Y ou aperçu)', 'number', 50), par('y', 'Coin Y (mode X/Y ou aperçu)', 'number', 40), par('layer', 'Calque du tableau', 'text', 'AXES-POTEAUX'), par('textHeight', 'Hauteur de texte', 'number', 2.5), par('rowHeight', 'Hauteur de ligne', 'number', 8), par('columnWidth', 'Largeur fixe des colonnes (0 = auto)', 'number', 0), par('includeHeader', 'Inclure les en-têtes de colonnes', 'bool', true)] },
   { id: 'create.rectangle', code: 'Entity.CreateRectangle', name: 'Créer un rectangle', cat: 'creation', engine: 'AutoCAD', desc: 'Rectangle par coin opposé.', ins: [P('corner1', 'Point3D'), P('corner2', 'Point3D')], outs: [P('entity', 'CadEntity')] },
   // MODIFICATION
   { id: 'mod.move', code: 'Entity.Move', name: 'Déplacer', cat: 'modification', engine: 'AutoCAD', desc: 'Translation vectorielle (transaction).', ins: [P('entities', 'CadEntityCollection'), P('dx', 'Float', 100), P('dy', 'Float', 0)], outs: [P('entities', 'CadEntityCollection')] },
@@ -198,7 +200,7 @@ export const NODE_CATALOG: NodeDef[] = [
 export const nodeDef = (id: string) => NODE_CATALOG.find(n => n.id === id)!;
 
 /* ---------- MOCK DWG ---------- */
-export interface CadEnt { handle: string; type: string; layer: string; block?: string; text?: string; x: number; y: number; z: number; length: number; area: number; color: string; lt: string; mark?: string; rot: number; scale?: number; hText?: number; points?: { x: number; y: number; z: number }[] }
+export interface CadEnt { handle: string; type: string; layer: string; block?: string; text?: string; x: number; y: number; z: number; length: number; area: number; color: string; lt: string; mark?: string; rot: number; scale?: number; hText?: number; points?: { x: number; y: number; z: number; bulge?: number }[]; start?: { x: number; y: number; z: number }; end?: { x: number; y: number; z: number }; closed?: boolean }
 export interface LayerRow { name: string; color: string; on: boolean; locked: boolean; frozen: boolean; count: number }
 
 export const DOCUMENT = {
@@ -216,12 +218,24 @@ function buildEntities(): CadEnt[] {
     const b = blocks[i % blocks.length];
     out.push({ handle: h(), type: 'INSERT', layer: i > 12 ? 'PT-STRUCT' : 'STRUCTURE', block: b, x: 60 + (i % 4) * 140 + (i * 13) % 40, y: 70 + Math.floor(i / 4) * 95, z: i % 3 === 0 ? 3.2 : 0, length: 0, area: 0, color: '#fb923c', lt: 'Continuous', mark: `PT-${101 + i}`, rot: (i * 15) % 90 });
   }
-  for (let i = 0; i < 10; i++) out.push({ handle: h(), type: 'LINE', layer: i < 7 ? 'ARCHI' : 'STRUCTURE', x: 40 + i * 52, y: 50 + (i % 3) * 130, z: 0, length: 120 + (i * 37) % 220, area: 0, color: '#94a3b8', lt: 'Continuous', rot: 0 });
+  for (let i = 0; i < 10; i++) {
+    const x = 40 + i * 52, y = 50 + (i % 3) * 130, len = 120 + (i * 37) % 220;
+    out.push({ handle: h(), type: 'LINE', layer: i < 7 ? 'ARCHI' : 'STRUCTURE', x, y, z: 0, length: len, area: 0, color: '#94a3b8', lt: 'Continuous', rot: 0,
+      start: { x, y, z: 0 }, end: { x: x + len, y, z: 0 } });
+  }
+  for (const x of [150, 300, 450]) {
+    out.push({ handle: h(), type: 'LINE', layer: 'AXES-POTEAUX', x, y: 40, z: 0, length: 320, area: 0, color: '#f97316', lt: 'Continuous', rot: 90,
+      start: { x, y: 40, z: 0 }, end: { x, y: 360, z: 0 } });
+  }
+  for (const y of [120, 260]) {
+    out.push({ handle: h(), type: 'LINE', layer: 'AXES-POTEAUX', x: 60, y, z: 0, length: 480, area: 0, color: '#f97316', lt: 'Continuous', rot: 0,
+      start: { x: 60, y, z: 0 }, end: { x: 540, y, z: 0 } });
+  }
   for (let i = 0; i < 6; i++) out.push({ handle: h(), type: 'TEXT', layer: 'ARCHI', text: i === 4 ? '' : `LOCAL ${i + 1}`, x: 90 + i * 85, y: 120 + (i % 2) * 160, z: 0, length: 0, area: 0, color: '#fde047', lt: 'Continuous', hText: i === 5 ? 8 : 25, rot: 0 });
   for (let i = 0; i < 5; i++) {
     const x = 120 + i * 95, y = 90 + (i % 2) * 170;
     const w = 70 + i * 8, hh = 38 + i * 4;
-    out.push({ handle: h(), type: 'LWPOLYLINE', layer: i === 4 ? '0' : 'ELECTRICITE', x, y, z: 0, length: 320 + i * 40, area: 4500 + i * 900, color: '#a3e635', lt: 'Continuous', mark: i === 4 ? undefined : `ZONE-${i + 1}`, rot: 0,
+    out.push({ handle: h(), type: 'LWPOLYLINE', layer: i === 4 ? '0' : 'ELECTRICITE', x, y, z: 0, length: 320 + i * 40, area: 4500 + i * 900, color: '#a3e635', lt: 'Continuous', mark: i === 4 ? undefined : `ZONE-${i + 1}`, rot: 0, closed: true,
       points: [
         { x: x - w / 2, y: y - hh / 2, z: 0 },
         { x: x + w / 2, y: y - hh / 2, z: 0 },
@@ -240,6 +254,7 @@ export const INITIAL_ENTITIES: CadEnt[] = buildEntities();
 export const INITIAL_LAYERS: LayerRow[] = [
   { name: 'STRUCTURE', color: '#fb923c', on: true, locked: false, frozen: false, count: 9 },
   { name: 'PT-STRUCT', color: '#f472b6', on: true, locked: false, frozen: false, count: 3 },
+  { name: 'AXES-POTEAUX', color: '#f97316', on: true, locked: false, frozen: false, count: 5 },
   { name: 'ARCHI', color: '#e2e8f0', on: true, locked: false, frozen: false, count: 14 },
   { name: 'PLOMBERIE', color: '#38bdf8', on: true, locked: false, frozen: false, count: 4 },
   { name: 'ELECTRICITE', color: '#a3e635', on: true, locked: true, frozen: false, count: 4 },

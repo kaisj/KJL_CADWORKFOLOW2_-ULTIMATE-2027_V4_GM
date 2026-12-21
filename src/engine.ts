@@ -9,6 +9,8 @@ import { BridgeCallResult, callFlaskDeployer, callLiveEndpoint, downloadXlsxFrom
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import { hasWildcard, matchesAnyCadPattern } from './utils/cadPattern';
 import { compileUserRegex } from './utils/safeRegex';
+import { computeLineIntersections } from './utils/intersections';
+import { normalizeDataTable } from './utils/tableData';
 import type { LiveBlockRow } from './bridge/bridgeClient';
 import {
   type SequenceTargetKind, compileSequenceToBridgePayload, expandTargetList,
@@ -433,6 +435,86 @@ async function tryExecuteLive(
     const d = isObj(r.data) ? r.data : {};
     return { outputs: { issues: Array.isArray(d.issues) ? d.issues : [] }, source: src };
   }
+  if (id === 'create.table') {
+    const norm = normalizeDataTable(inp.table);
+    const layer = String(bOpts.layer || prm.layer || 'AXES-POTEAUX');
+    const title = String(prm.title ?? 'Coordonnées').trim();
+    const pointMode = String(prm.pointMode || 'Point cliqué dans AutoCAD');
+    const interactivePoint = !/coordonn/i.test(pointMode);
+    let x = num(prm.x, 50);
+    let y = num(prm.y, 40);
+    let z = num(bOpts.elevation !== undefined ? bOpts.elevation : prm.z, 0);
+    const textHeight = num(prm.textHeight, 2.5);
+    const rowHeight = num(prm.rowHeight, 8);
+    const columnWidth = Math.max(0, num(prm.columnWidth, 0));
+    const includeHeader = prm.includeHeader !== false;
+    if (!(textHeight > 0)) throw new Error('Hauteur de texte invalide : saisissez une valeur > 0.');
+    if (!(rowHeight > 0)) throw new Error('Hauteur de ligne invalide : saisissez une valeur > 0.');
+    const echo = { __type: 'DataTable', rows: norm.tableRows };
+    const pointLabel = interactivePoint ? 'point cliqué dans AutoCAD' : `(${x}, ${y})`;
+    const label = `${norm.rows.length} ligne(s) × ${norm.columns.length} colonne(s) — calque ${layer} — ${pointLabel}`;
+    if (ctx.simulation) {
+      return {
+        outputs: {
+          status: `Aperçu tableau AutoCAD (dry-run, aucune écriture) : ${label}${interactivePoint ? ' — le point sera demandé dans AutoCAD en Live' : ''}`,
+          rows: norm.rows.length, table: echo, simulation: true,
+        },
+        source: src,
+      };
+    }
+    if (interactivePoint) {
+      const pr = await callWithRetry(settings, 'POST', '/api/v1/selection/point', {
+        message: 'Cliquez le point d’insertion du tableau dans AutoCAD :',
+      }, bricks, { attempts: 1, timeoutMs: 300000 });
+      const pd = isObj(pr.data) ? pr.data : {};
+      if (pd.cancelled === true || pd.ok === false || pd.status === 'cancelled' || pd.status === 'canceled') {
+        const why = pd.error ? String(pd.error) : 'sélection du point annulée dans AutoCAD';
+        throw new Error(`[TABLE LIVE] ${why} : aucun tableau inséré.`);
+      }
+      const px = num(pd.x, Number.NaN);
+      const py = num(pd.y, Number.NaN);
+      if (!Number.isFinite(px) || !Number.isFinite(py)) {
+        throw new Error('[TABLE LIVE] Le bridge n’a retourné aucun point d’insertion valide.');
+      }
+      x = px;
+      y = py;
+      z = num(pd.z, z);
+    }
+    const payload: Record<string, unknown> = {
+      kind: 'TABLE', layer,
+      title,
+      x, y, z, x1: x, y1: y, z1: z,
+      columns: norm.columns,
+      rows: norm.rows.map(r => r.map(v => String(v))),
+      header: includeHeader,
+      textHeight, rowHeight, columnWidth,
+      ...bOpts,
+      simulation: false,
+    };
+    payload.kind = 'TABLE';
+    payload.layer = layer;
+    payload.title = title;
+    payload.x = x; payload.y = y; payload.z = z;
+    payload.x1 = x; payload.y1 = y; payload.z1 = z;
+    payload.columns = norm.columns;
+    payload.rows = norm.rows.map(r => r.map(v => String(v)));
+    payload.header = includeHeader;
+    payload.textHeight = textHeight;
+    payload.rowHeight = rowHeight;
+    payload.columnWidth = columnWidth;
+    payload.autoCreateLayer = bOpts.autoCreateLayer !== undefined ? Boolean(bOpts.autoCreateLayer) : true;
+    const r = await callWithRetry(settings, 'POST', '/api/v1/entities/create', payload, bricks);
+    const d = isObj(r.data) ? r.data : {};
+    if (d.ok === false) throw new Error(`[TABLE LIVE] ${String(d.error || d.message || 'création du tableau refusée')}`);
+    return {
+      outputs: {
+        status: `Tableau AutoCAD inséré : ${norm.rows.length} ligne(s) × ${norm.columns.length} colonne(s) — calque ${layer} — (${x}, ${y})${d.handle ? ` — handle ${String(d.handle)}` : ''}`,
+        rows: norm.rows.length,
+        table: echo,
+      },
+      source: src,
+    };
+  }
   if (id === 'create.blocksAtPoints') {
     const points = asList(inp.points);
     if (!points.length) throw new Error('Aucun point fourni : impossible d’insérer les blocs.');
@@ -753,8 +835,17 @@ function executeCoreLocal(
     case 'sel.all': out.selection = sel(applyRegexOpt(ents)); break;
     case 'sel.interactive': {
       const blocked = new Set(layers.filter(l => l.locked || l.frozen).map(l => l.name.toUpperCase()));
-      const pickedPoly = ents.find(e => /POLYLINE/i.test(e.type) && Array.isArray(e.points) && e.points.length > 0 && !blocked.has(e.layer.toUpperCase()));
-      const picked = pickedPoly ? [pickedPoly] : ents.filter(e => e.layer === 'STRUCTURE').slice(0, 1);
+      const msg = String(prm.message || '');
+      const wantsAxes = /axe|poteau|intersection|implantation/i.test(msg);
+      let picked: CadEnt[] = [];
+      if (wantsAxes) {
+        const axisLike = ents.filter(e => /^(LINE|.*POLYLINE)$/i.test(e.type) && !blocked.has(e.layer.toUpperCase()));
+        const onAxisLayer = axisLike.filter(e => /AXE|POTEAU/i.test(e.layer));
+        picked = onAxisLayer.length ? onAxisLayer : axisLike.slice(0, 4);
+      } else {
+        const pickedPoly = ents.find(e => /POLYLINE/i.test(e.type) && Array.isArray(e.points) && e.points.length > 0 && !blocked.has(e.layer.toUpperCase()));
+        picked = pickedPoly ? [pickedPoly] : ents.filter(e => e.layer === 'STRUCTURE').slice(0, 1);
+      }
       out.selection = sel(picked);
       out.status = `Sélection interactive (démo) : ${picked.length} entité(s) simulée(s) — en Live, cliquez dans AutoCAD`;
       break;
@@ -873,6 +964,23 @@ function executeCoreLocal(
       if (out.skipped) hasWarning = true;
       break;
     }
+    case 'geo.lineIntersections': {
+      const res = computeLineIntersections(firstEntInput(), {
+        layerFilter: String(prm.layerFilter ?? ''),
+        types: String(prm.types ?? 'Lignes + polylignes'),
+        tolerance: num(prm.tolerance, 0.001),
+        decimals: num(prm.decimals, 3),
+        prefix: String(prm.prefix ?? 'POT-'),
+        markerLayer: String(prm.markerLayer || 'AXES-POTEAUX'),
+      });
+      out.points = res.points;
+      out.count = res.count;
+      out.table = res.table;
+      out.entities = sel(res.entities);
+      out.skipped = res.skipped;
+      if (res.skipped) hasWarning = true;
+      break;
+    }
     case 'pipe.confirm': out.entities = sel(firstEntInput()); out.confirmed = true; break;
     case 'geo.closest': { const p = pt(inp.point); const l = firstEntInput(); let best = p, bd = 1e18; l.forEach(e => { const d = Math.hypot(e.x - p.x, e.y - p.y); if (d < bd) { bd = d; best = { x: e.x, y: e.y, z: e.z }; } }); out.point = best; break; }
     case 'create.line': case 'create.rectangle': case 'create.polyline': case 'create.circle': case 'create.text': case 'create.blockref': {
@@ -925,6 +1033,28 @@ function executeCoreLocal(
         };
       });
       out.entities = sel(created); out.count = created.length; break;
+    }
+    case 'create.table': {
+      const norm = normalizeDataTable(inp.table);
+      const layer = String(bOpts.layer || prm.layer || 'AXES-POTEAUX');
+      const title = String(prm.title ?? 'Coordonnées').trim();
+      const pointMode = String(prm.pointMode || 'Point cliqué dans AutoCAD');
+      const interactivePoint = !/coordonn/i.test(pointMode);
+      const x = num(prm.x, 50);
+      const y = num(prm.y, 40);
+      const textHeight = num(prm.textHeight, 2.5);
+      const rowHeight = num(prm.rowHeight, 8);
+      if (!(textHeight > 0)) throw new Error('Hauteur de texte invalide : saisissez une valeur > 0.');
+      if (!(rowHeight > 0)) throw new Error('Hauteur de ligne invalide : saisissez une valeur > 0.');
+      const pointLabel = interactivePoint ? 'point cliqué dans AutoCAD en Live' : `(${x}, ${y})`;
+      const label = `${norm.rows.length} ligne(s) × ${norm.columns.length} colonne(s) — calque ${layer} — ${pointLabel}`;
+      out.table = { __type: 'DataTable', rows: norm.tableRows };
+      out.rows = norm.rows.length;
+      out.title = title;
+      out.status = ctx.simulation
+        ? `Aperçu tableau AutoCAD (dry-run, aucune écriture) : ${label}`
+        : `Tableau AutoCAD créé (démo, titre « ${title} » + en-têtes) : ${label}`;
+      break;
     }
     case 'mod.move': case 'mod.copy': {
       const dx = bOpts.dx !== undefined ? num(bOpts.dx) : num(inp.dx, id === 'mod.copy' ? 0 : 100);

@@ -575,6 +575,269 @@ try {
     );
   });
 
+  await test('Template implantation poteaux : axes → intersections → blocs + Excel/tableau AutoCAD (démo + dry-run live)', async () => {
+    assert.equal(cat.nodeDef('geo.lineIntersections').code, 'Geometry.LineIntersections');
+    assert.equal(cat.nodeDef('create.table').code, 'Entity.CreateTable');
+    assert.ok(cat.INITIAL_LAYERS.some(l => l.name === 'AXES-POTEAUX' && !l.locked && !l.frozen));
+    const mockAxes = cat.INITIAL_ENTITIES.filter(e => e.layer === 'AXES-POTEAUX' && /^(LINE|.*POLYLINE)$/i.test(e.type));
+    assert.equal(mockAxes.length, 5, 'le DWG démo doit exposer une trame AXES-POTEAUX de 3 verticales × 2 horizontales');
+
+    const mkEnt = (o) => ({
+      handle: 'H', type: 'LINE', layer: 'AXES-POTEAUX', x: 0, y: 0, z: 0, length: 0, area: 0,
+      color: '#fff', lt: 'Continuous', rot: 0, ...o,
+    });
+    const mkNode = (id, defId, params = {}, bricks = []) => ({ id, defId, x: 0, y: 0, params, bricks, state: 'idle', outputs: {}, inputs: {} });
+    const baseCtx = { entities: cat.INITIAL_ENTITIES, layers: cat.INITIAL_LAYERS, simulation: true };
+
+    // 1. Filtrage par calque + fusion + tri + tableau de coordonnées
+    const axes = [
+      mkEnt({ handle: 'V1', start: { x: 0, y: 0, z: 0 }, end: { x: 0, y: 100, z: 0 } }),
+      mkEnt({ handle: 'V2', start: { x: 50, y: 0, z: 0 }, end: { x: 50, y: 100, z: 0 } }),
+      mkEnt({ handle: 'H1', start: { x: -10, y: 20, z: 0 }, end: { x: 60, y: 20, z: 0 } }),
+      mkEnt({ handle: 'H2', start: { x: -10, y: 80, z: 0 }, end: { x: 60, y: 80, z: 0 } }),
+      mkEnt({ handle: 'D', layer: 'OTHER', start: { x: 0, y: 0, z: 0 }, end: { x: 100, y: 100, z: 0 } }),
+    ];
+    const srcAxes = mkNode('srcAxes', 'sel.all', {}, []);
+    srcAxes.outputs = { selection: { __type: 'SelectionSet', entities: axes, count: axes.length } };
+    const inter = mkNode('inter', 'geo.lineIntersections', {
+      layerFilter: 'AXES-POTEAUX', types: 'Lignes + polylignes', tolerance: 1, decimals: 3, prefix: 'POT-', markerLayer: 'AXES-POTEAUX',
+    });
+    const interRes = await executeNodeAsync(
+      inter,
+      [{ id: 'e1', from: 'srcAxes', fromPort: 'selection', to: 'inter', toPort: 'entities' }],
+      new Map([['srcAxes', srcAxes], ['inter', inter]]),
+      baseCtx,
+    );
+    assert.equal(interRes.outputs.count, 4);
+    assert.equal(interRes.outputs.skipped, 1, 'la ligne du calque OTHER doit être ignorée par le filtre');
+    assert.equal(interRes.hasWarning, true);
+    assert.deepEqual(interRes.outputs.points, [
+      { x: 0, y: 80, z: 0 }, { x: 50, y: 80, z: 0 }, { x: 0, y: 20, z: 0 }, { x: 50, y: 20, z: 0 },
+    ]);
+    assert.equal(interRes.outputs.table.__type, 'DataTable');
+    assert.equal(interRes.outputs.table.rows.length, 4);
+    assert.deepEqual(Object.keys(interRes.outputs.table.rows[0]), ['N°', 'Repère', 'X', 'Y', 'Z', 'Calque A', 'Calque B']);
+    assert.deepEqual(interRes.outputs.table.rows[0], {
+      'N°': 1, 'Repère': 'POT-01', X: 0, Y: 80, Z: 0, 'Calque A': 'AXES-POTEAUX', 'Calque B': 'AXES-POTEAUX',
+    });
+    assert.equal(interRes.outputs.entities.entities.length, 4);
+    assert.equal(interRes.outputs.entities.entities[0].type, 'POINT');
+    assert.equal(interRes.outputs.entities.entities[0].mark, 'POT-01');
+
+    // 2. Croisement multiple fusionné + polyligne fermée + erreurs claires
+    const crossing = [
+      mkEnt({ handle: 'V', start: { x: 50, y: 0, z: 0 }, end: { x: 50, y: 100, z: 0 } }),
+      mkEnt({ handle: 'H', start: { x: 0, y: 50, z: 0 }, end: { x: 100, y: 50, z: 0 } }),
+      mkEnt({ handle: 'D1', start: { x: 0, y: 0, z: 0 }, end: { x: 100, y: 100, z: 0 } }),
+    ];
+    const srcCross = mkNode('srcCross', 'sel.all');
+    srcCross.outputs = { selection: { __type: 'SelectionSet', entities: crossing, count: crossing.length } };
+    const interCross = mkNode('interCross', 'geo.lineIntersections', { layerFilter: '', tolerance: 1, decimals: 2 });
+    const crossRes = executeNode(
+      interCross,
+      [{ id: 'e2', from: 'srcCross', fromPort: 'selection', to: 'interCross', toPort: 'entities' }],
+      new Map([['srcCross', srcCross], ['interCross', interCross]]),
+      baseCtx,
+    );
+    assert.equal(crossRes.count, 1, 'trois axes au même point doivent fusionner en un seul nœud');
+    assert.deepEqual(crossRes.points[0], { x: 50, y: 50, z: 0 });
+
+    const closedPoly = mkEnt({
+      handle: 'POLY-1', type: 'LWPOLYLINE', points: [
+        { x: 0, y: 0, z: 0 }, { x: 100, y: 0, z: 0 }, { x: 100, y: 100, z: 0 }, { x: 0, y: 100, z: 0 },
+      ], closed: true,
+    });
+    const crossLine = mkEnt({ handle: 'CX', start: { x: -10, y: 50, z: 0 }, end: { x: 110, y: 50, z: 0 } });
+    const srcPoly = mkNode('srcPoly', 'sel.all');
+    srcPoly.outputs = { selection: { __type: 'SelectionSet', entities: [closedPoly, crossLine], count: 2 } };
+    const interPoly = mkNode('interPoly', 'geo.lineIntersections', { layerFilter: '', types: 'Lignes + polylignes', tolerance: 1 });
+    const polyRes = executeNode(
+      interPoly,
+      [{ id: 'e3', from: 'srcPoly', fromPort: 'selection', to: 'interPoly', toPort: 'entities' }],
+      new Map([['srcPoly', srcPoly], ['interPoly', interPoly]]),
+      baseCtx,
+    );
+    assert.equal(polyRes.count, 2, 'le segment de fermeture de la polyligne doit être analysé');
+    assert.deepEqual(polyRes.points, [{ x: 0, y: 50, z: 0 }, { x: 100, y: 50, z: 0 }]);
+
+    // 2bis. Polyligne avec arc (bulge DXF) : intersection analytique sur l'arc, pas sur la corde
+    const arcLine = mkEnt({ handle: 'AV', start: { x: 50, y: -100, z: 0 }, end: { x: 50, y: 100, z: 0 } });
+    const arcPolyDown = mkEnt({
+      handle: 'ARC-1', type: 'LWPOLYLINE',
+      points: [{ x: 0, y: 0, z: 0, bulge: 1 }, { x: 100, y: 0, z: 0 }], closed: false,
+    });
+    const srcArc1 = mkNode('srcArc1', 'sel.all');
+    srcArc1.outputs = { selection: { __type: 'SelectionSet', entities: [arcPolyDown, arcLine], count: 2 } };
+    const interArc1 = mkNode('interArc1', 'geo.lineIntersections', { layerFilter: '', types: 'Lignes + polylignes' });
+    const arc1Res = executeNode(
+      interArc1,
+      [{ id: 'ea1', from: 'srcArc1', fromPort: 'selection', to: 'interArc1', toPort: 'entities' }],
+      new Map([['srcArc1', srcArc1], ['interArc1', interArc1]]),
+      baseCtx,
+    );
+    assert.equal(arc1Res.count, 1, 'la corde (y=0) ne doit pas produire d’intersection parasite');
+    assert.deepEqual(arc1Res.points[0], { x: 50, y: -50, z: 0 }, 'bulge=1 (CCW) => arc sous la corde, croisement en (50,-50)');
+
+    const arcPolyUp = mkEnt({
+      handle: 'ARC-2', type: 'LWPOLYLINE',
+      points: [{ x: 0, y: 0, z: 0, bulge: -1 }, { x: 100, y: 0, z: 0 }], closed: false,
+    });
+    const srcArc2 = mkNode('srcArc2', 'sel.all');
+    srcArc2.outputs = { selection: { __type: 'SelectionSet', entities: [arcPolyUp, arcLine], count: 2 } };
+    const interArc2 = mkNode('interArc2', 'geo.lineIntersections', { layerFilter: '', types: 'Lignes + polylignes' });
+    const arc2Res = executeNode(
+      interArc2,
+      [{ id: 'ea2', from: 'srcArc2', fromPort: 'selection', to: 'interArc2', toPort: 'entities' }],
+      new Map([['srcArc2', srcArc2], ['interArc2', interArc2]]),
+      baseCtx,
+    );
+    assert.equal(arc2Res.count, 1);
+    assert.deepEqual(arc2Res.points[0], { x: 50, y: 50, z: 0 }, 'bulge=-1 (CW) => arc au-dessus de la corde, croisement en (50,50)');
+
+    // 2ter. Intersections proches : la tolérance par défaut 0.001 les conserve distinctes
+    const nearAxes = [
+      mkEnt({ handle: 'NV1', start: { x: 50, y: 0, z: 0 }, end: { x: 50, y: 100, z: 0 } }),
+      mkEnt({ handle: 'NV2', start: { x: 50.5, y: 0, z: 0 }, end: { x: 50.5, y: 100, z: 0 } }),
+      mkEnt({ handle: 'NH', start: { x: 0, y: 50, z: 0 }, end: { x: 100, y: 50, z: 0 } }),
+    ];
+    const srcNear = mkNode('srcNear', 'sel.all');
+    srcNear.outputs = { selection: { __type: 'SelectionSet', entities: nearAxes, count: 3 } };
+    const interNear = mkNode('interNear', 'geo.lineIntersections', { layerFilter: '' });
+    const nearRes = executeNode(
+      interNear,
+      [{ id: 'en1', from: 'srcNear', fromPort: 'selection', to: 'interNear', toPort: 'entities' }],
+      new Map([['srcNear', srcNear], ['interNear', interNear]]),
+      baseCtx,
+    );
+    assert.equal(interNear.params.tolerance, undefined, 'le template/paramètres par défaut ne force plus une tolérance de 1');
+    assert.equal(nearRes.count, 2, 'deux intersections distantes de 0.5 doivent rester distinctes avec la tolérance par défaut 0.001');
+    assert.deepEqual(nearRes.points.map(p => p.x), [50, 50.5]);
+
+    const srcParallel = mkNode('srcParallel', 'sel.all');
+    srcParallel.outputs = { selection: { __type: 'SelectionSet', entities: [
+      mkEnt({ handle: 'P1', start: { x: 0, y: 0, z: 0 }, end: { x: 100, y: 0, z: 0 } }),
+      mkEnt({ handle: 'P2', start: { x: 0, y: 20, z: 0 }, end: { x: 100, y: 20, z: 0 } }),
+    ], count: 2 } };
+    const interParallel = mkNode('interParallel', 'geo.lineIntersections', { layerFilter: '' });
+    assert.throws(
+      () => executeNode(interParallel, [{ id: 'e4', from: 'srcParallel', fromPort: 'selection', to: 'interParallel', toPort: 'entities' }], new Map([['srcParallel', srcParallel], ['interParallel', interParallel]]), baseCtx),
+      /Aucune intersection/,
+    );
+
+    // 3. Chaîne complète du template en démo locale
+    const doc = mkNode('doc', 'doc.active');
+    const sel = mkNode('sel', 'sel.interactive', {
+      message: 'Sélectionnez les axes poteaux (lignes/polylignes) — clic, fenêtre, capture, ALL… puis Entrée :',
+    });
+    const guard = mkNode('guard', 'pipe.guard', { min: 1, max: 0, onFail: 'Bloquer' });
+    const interDemo = mkNode('interDemo', 'geo.lineIntersections', {
+      layerFilter: '', types: 'Lignes + polylignes', tolerance: 1, decimals: 3, prefix: 'POT-', markerLayer: 'AXES-POTEAUX',
+    });
+    const blocks = mkNode('blocks', 'create.blocksAtPoints', { 'in:block': 'COL-300', 'in:layer': 'STRUCTURE', scale: 1, rotation: 0 });
+    const xl = mkNode('xl', 'xl.export', { 'in:path': 'C:\\Rapports\\implantation_poteaux.xlsx' }, [makeBrick('io.noOverwrite', { suffix: 'horodatage' })]);
+    const tb = mkNode('tb', 'create.table', {
+      x: 50, y: 40, layer: 'AXES-POTEAUX', textHeight: 2.5, rowHeight: 8, columnWidth: 0, includeHeader: true,
+    });
+    const edges = [
+      { id: 't1', from: 'doc', fromPort: 'document', to: 'sel', toPort: 'document' },
+      { id: 't2', from: 'sel', fromPort: 'selection', to: 'guard', toPort: 'entities' },
+      { id: 't3', from: 'guard', fromPort: 'entities', to: 'interDemo', toPort: 'entities' },
+      { id: 't4', from: 'interDemo', fromPort: 'points', to: 'blocks', toPort: 'points' },
+      { id: 't5', from: 'interDemo', fromPort: 'table', to: 'xl', toPort: 'entities' },
+      { id: 't6', from: 'interDemo', fromPort: 'table', to: 'tb', toPort: 'table' },
+    ];
+    const byId = new Map([doc, sel, guard, interDemo, blocks, xl, tb].map(n => [n.id, n]));
+    doc.outputs = executeNode(doc, edges, byId, baseCtx);
+    sel.outputs = executeNode(sel, edges, byId, baseCtx);
+    assert.equal(sel.outputs.selection.entities.length, 5, 'la démo doit sélectionner uniquement les axes AXES-POTEAUX');
+    assert.ok(sel.outputs.selection.entities.every(e => e.layer === 'AXES-POTEAUX'));
+    guard.outputs = executeNode(guard, edges, byId, baseCtx);
+    interDemo.outputs = executeNode(interDemo, edges, byId, baseCtx);
+    assert.equal(interDemo.outputs.count, 6);
+    assert.deepEqual(interDemo.outputs.points, [
+      { x: 150, y: 260, z: 0 }, { x: 300, y: 260, z: 0 }, { x: 450, y: 260, z: 0 },
+      { x: 150, y: 120, z: 0 }, { x: 300, y: 120, z: 0 }, { x: 450, y: 120, z: 0 },
+    ]);
+    blocks.outputs = executeNode(blocks, edges, byId, baseCtx);
+    assert.equal(blocks.outputs.count, 6);
+    assert.ok(blocks.outputs.entities.entities.every(e => e.type === 'INSERT' && e.block === 'COL-300' && e.layer === 'STRUCTURE'));
+    assert.deepEqual(blocks.outputs.entities.entities.map(e => ({ x: e.x, y: e.y, z: e.z })), interDemo.outputs.points);
+    xl.outputs = executeNode(xl, edges, byId, baseCtx);
+    assert.equal(xl.outputs.rows, 6);
+    assert.equal(xl.outputs.table.rows.length, 6);
+    assert.equal(xl.outputs.table.rows[0]['Repère'], 'POT-01');
+    assert.ok(String(xl.outputs.workbook).includes('implantation_poteaux'));
+    tb.outputs = executeNode(tb, edges, byId, baseCtx);
+    assert.equal(tb.outputs.rows, 6);
+    assert.equal(tb.outputs.table.rows.length, 6);
+    assert.ok(String(tb.outputs.status).includes('6 ligne(s) × 7 colonne(s)'));
+    assert.ok(String(tb.outputs.status).includes('AXES-POTEAUX'));
+
+    // 4. Dry-run live du tableau + validations
+    const liveCfg = { ...DEFAULT_BRIDGE_SETTINGS, runMode: 'live' };
+    const srcTb = mkNode('srcTb', 'core.watch');
+    srcTb.outputs = { value: interDemo.outputs.table };
+    const liveTb = mkNode('liveTb', 'create.table', {
+      x: 50, y: 40, layer: 'AXES-POTEAUX', textHeight: 2.5, rowHeight: 8, columnWidth: 0, includeHeader: true,
+    });
+    const liveTbRes = await executeNodeAsync(
+      liveTb,
+      [{ id: 'l1', from: 'srcTb', fromPort: 'value', to: 'liveTb', toPort: 'table' }],
+      new Map([['srcTb', srcTb], ['liveTb', liveTb]]),
+      { ...baseCtx, bridgeSettings: liveCfg },
+    );
+    assert.equal(liveTbRes.outputs.simulation, true, 'dry-run live du tableau ne doit rien écrire');
+    assert.equal(liveTbRes.outputs.rows, 6);
+    assert.ok(String(liveTbRes.outputs.status).includes('dry-run'));
+    assert.ok(String(liveTbRes.outputs.status).includes('7 colonne(s)'));
+
+    const emptyTb = mkNode('emptyTb', 'create.table', { x: 0, y: 0 });
+    const srcEmpty = mkNode('srcEmpty', 'core.watch');
+    srcEmpty.outputs = { value: { __type: 'DataTable', rows: [] } };
+    await assert.rejects(
+      () => executeNodeAsync(emptyTb, [{ id: 'l2', from: 'srcEmpty', fromPort: 'value', to: 'emptyTb', toPort: 'table' }], new Map([['srcEmpty', srcEmpty], ['emptyTb', emptyTb]]), { ...baseCtx, bridgeSettings: liveCfg }),
+      /Aucune donnée/,
+    );
+    const wideRow = {};
+    for (let i = 0; i < 17; i++) wideRow[`C${i}`] = i;
+    const srcWide = mkNode('srcWide', 'core.watch');
+    srcWide.outputs = { value: { __type: 'DataTable', rows: [wideRow] } };
+    const wideTb = mkNode('wideTb', 'create.table', {});
+    assert.throws(
+      () => executeNode(wideTb, [{ id: 'l3', from: 'srcWide', fromPort: 'value', to: 'wideTb', toPort: 'table' }], new Map([['srcWide', srcWide], ['wideTb', wideTb]]), baseCtx),
+      /Trop de colonnes/,
+    );
+
+    // 5. Bridge C# : TABLE natif + extrémités/fermeture des axes
+    const csPath = path.resolve('autocad_plugin/KJLAutomationStudioBridge/Services/CadBridgeService.cs');
+    const csSrc = fs.readFileSync(csPath, 'utf8');
+    assert.ok(csSrc.includes('BuildTableEntity'), 'le bridge doit créer les tableaux via BuildTableEntity');
+    assert.ok(csSrc.includes('db.Tablestyle'), 'le style de tableau natif doit être appliqué depuis la base');
+    assert.ok(csSrc.includes('GenerateLayout'), 'la mise en page du tableau natif doit être générée');
+    assert.ok(csSrc.includes('SetTextString'), 'les cellules du tableau doivent être renseignées');
+    assert.ok(csSrc.includes('dto["start"]') && csSrc.includes('dto["end"]') && csSrc.includes('dto["closed"]'), 'les DTO LINE/polyligne doivent exposer start/end/closed');
+    assert.ok(csSrc.includes('GetBulgeAt'), 'les DTO polyligne doivent exposer le bulge DXF de chaque sommet');
+    assert.ok(csSrc.includes('{ "bulge"'), 'chaque point de polyligne doit transporter son bulge');
+    assert.ok(csSrc.includes('rowOffset = includeHeader ? 2 : 1'), 'ligne 0 = titre fusionné, ligne 1 = en-têtes, données à partir de la ligne 2');
+    assert.ok(csSrc.includes('SetTextString(0, 0, title)'), 'la ligne de titre fusionnée doit porter le titre du tableau');
+    assert.ok(csSrc.includes('SetTextString(1, c, columns[c])'), 'les en-têtes de colonnes doivent être écrits sur la ligne 1');
+    assert.ok(csSrc.includes('public Dictionary<string, object> PickPoint'), 'le bridge doit exposer PickPoint (GetPoint)');
+    assert.ok(csSrc.includes('PromptPointOptions') && csSrc.includes('GetPoint(opts)'), 'PickPoint doit utiliser une invite AutoCAD native');
+    const contractsSrc = fs.readFileSync('autocad_plugin/KJLAutomationStudioBridge/Core/BridgeContracts.cs', 'utf8');
+    assert.ok(contractsSrc.includes('PickPoint(Dictionary<string, object> req)'), 'ICadBridgeService doit déclarer PickPoint');
+    const httpSrc = fs.readFileSync('autocad_plugin/KJLAutomationStudioBridge/Core/LoopbackHttpServer.cs', 'utf8');
+    assert.ok(httpSrc.includes('/api/v1/selection/point') && httpSrc.includes('_cad.PickPoint(req)'), 'la route POST /api/v1/selection/point doit être servie');
+    const pySrc = fs.readFileSync('backend/bridge_deployer.py', 'utf8');
+    assert.ok(pySrc.includes('"/api/v1/selection/point"'), 'le proxy Flask doit autoriser /api/v1/selection/point');
+    const catSrc = fs.readFileSync('src/catalog.ts', 'utf8');
+    assert.ok(catSrc.includes("'Point cliqué dans AutoCAD'") && catSrc.includes("par('title'") && catSrc.includes("par('pointMode'"), 'le nœud create.table doit proposer pointMode et title');
+    const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+    assert.ok(appSrc.includes('tolerance: 0.001') && appSrc.includes("pointMode: 'Point cliqué dans AutoCAD'"), 'le template implantation poteaux doit utiliser la tolérance 0.001 et le point cliqué');
+    const bridgeSrc = fs.readFileSync('src/bridge/bridgeClient.ts', 'utf8');
+    assert.ok(bridgeSrc.includes("path: '/api/v1/selection/point'"), 'le client bridge doit lister l’endpoint point interactif');
+    assert.ok(bridgeSrc.includes('bulge: toFiniteNumber(p.bulge, 0)'), 'le mapper DTO doit préserver le bulge des sommets');
+  });
+
   console.log(`\n✓ Tous les tests Phase 3 ont réussi (${passed}/${passed}).\n`);
 } finally {
   fs.rmSync(outdir, { recursive: true, force: true });

@@ -350,6 +350,34 @@ function tplBlockAtPolylineVertices(): Template {
     ],
   };
 }
+function tplPoteauLayout(): Template {
+  const a = makeNode('doc.active', 40, 160);
+  const b = makeNode('sel.interactive', 310, 130, { message: 'Sélectionnez les axes poteaux (lignes/polylignes) — clic, fenêtre, capture, ALL… puis Entrée :' });
+  const g = makeNode('pipe.guard', 580, 130, { min: 1, max: 0, onFail: 'Bloquer' });
+  const i = makeNode('geo.lineIntersections', 850, 110, {
+    layerFilter: '', types: 'Lignes + polylignes', tolerance: 0.001, decimals: 3, prefix: 'POT-', markerLayer: 'AXES-POTEAUX',
+  });
+  const blk = makeNode('create.blocksAtPoints', 1160, 40, { 'in:block': 'COL-300', 'in:layer': 'STRUCTURE', scale: 1, rotation: 0 });
+  const xl = makeNode('xl.export', 1160, 230, { 'in:path': 'C:\\Rapports\\implantation_poteaux.xlsx' }, [makeBrick('io.noOverwrite', { suffix: 'horodatage' })]);
+  const tb = makeNode('create.table', 1460, 230, {
+    pointMode: 'Point cliqué dans AutoCAD', title: 'Implantation poteaux - coordonnées',
+    x: 50, y: 40, layer: 'AXES-POTEAUX', textHeight: 2.5, rowHeight: 8, columnWidth: 0, includeHeader: true,
+  });
+  const w = makeNode('core.watch', 1460, 40);
+  return {
+    name: 'Implantation poteaux',
+    nodes: [a, b, g, i, blk, xl, tb, w],
+    edges: [
+      E(a.id, 'document', b.id, 'document'),
+      E(b.id, 'selection', g.id, 'entities'),
+      E(g.id, 'entities', i.id, 'entities'),
+      E(i.id, 'points', blk.id, 'points'),
+      E(i.id, 'table', xl.id, 'entities'),
+      E(i.id, 'table', tb.id, 'table'),
+      E(blk.id, 'count', w.id, 'value'),
+    ],
+  };
+}
 function tplRenumberPt(): Template {
   const a = makeNode('doc.active', 40, 140);
   const b = makeNode('sel.byBlock', 320, 100, { prefix: 'PT-' }, [
@@ -2404,6 +2432,7 @@ export default function App() {
     { id: 'cleanup', label: 'Nettoyage QA/QC', group: 'Qualité & Sécurité', desc: 'Détecte anomalies, doublons géométriques et éléments purgeables vers Excel.', accent: '#f43f5e', onSelect: () => loadTemplate(tplCleanup()) },
     { id: 'calepinage', label: 'Calepinage 5 m', group: 'Géométrie & BIM', desc: 'Divise un segment au pas de 5 unités avec numérotation automatique PT-1…', accent: '#c084fc', pinned: true, onSelect: () => loadTemplate(tplCalepinage()) },
     { id: 'polyline-vertices', label: 'Bloc aux sommets polyligne', group: 'Géométrie & BIM', desc: 'Lance une sélection interactive dans AutoCAD : cliquez la polyligne, extrait ses sommets et insère le bloc choisi avec l’échelle et la rotation définies (PT-A1 par défaut).', accent: '#f472b6', pinned: true, onSelect: () => loadTemplate(tplBlockAtPolylineVertices()) },
+    { id: 'implantation-poteaux', label: 'Implantation poteaux', group: 'Géométrie & BIM', desc: 'Sélection interactive des axes dans AutoCAD (clic, fenêtre, capture, ALL…), détection de toutes les intersections, insertion du bloc poteau (COL-300 par défaut), export Excel et tableau AutoCAD natif.', accent: '#f97316', pinned: true, onSelect: () => loadTemplate(tplPoteauLayout()) },
     { id: 'renumber-pt', label: 'Renuméroter repères PT', group: 'Géométrie & BIM', desc: 'Trie les blocs PT- par X, renumérote MARK en PT-201… et exporte le tableau avec horodatage.', accent: '#fbbf24', onSelect: () => loadTemplate(tplRenumberPt()) },
     { id: 'quantity', label: 'Métré / Quantités BIM', group: 'Géométrie & BIM', desc: 'Calcule linéiques, surfaces et quantités par calque puis exporte vers Excel.', accent: '#38bdf8', onSelect: () => loadTemplate(tplQuantity()) },
   ];

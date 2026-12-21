@@ -569,6 +569,8 @@ export function getRecommendedBricks(def: NodeDef): BrickDef[] {
     'create.rectangle': ['geom.fillet', 'geom.width', 'prop.layer', 'prop.style', 'prop.elevation', 'aux.osnap'],
     'create.blockref': ['blk.insertOpts', 'prop.layer', 'prop.elevation', 'aux.osnap', 'pipe.txAtomic'],
     'create.blocksAtPoints': ['blk.insertOpts', 'prop.layer', 'prop.elevation', 'aux.osnap'],
+    'create.table': ['prop.layer', 'prop.elevation', 'aux.units'],
+    'geo.lineIntersections': ['sel.exclude', 'sel.filterSub', 'geom.tolerance'],
     'qa.audit': ['qa.rules', 'qa.autoFix', 'geom.tolerance', 'sel.exclude', 'sel.skipLocked', 'pipe.guard'],
     'xl.export': ['aux.units', 'aux.round', 'aux.sort', 'aux.limit', 'io.noOverwrite'],
   };

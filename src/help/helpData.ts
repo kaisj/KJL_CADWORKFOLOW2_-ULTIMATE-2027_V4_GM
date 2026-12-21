@@ -501,6 +501,38 @@ export const HELP_GUIDES: HelpGuide[] = [
     action: { label: 'Ouvrir le menu Templates', id: 'open-templates' },
   },
   {
+    id: 'implantation-poteaux',
+    title: 'Implantation poteaux (axes → blocs + Excel/tableau)',
+    category: 'Sélection',
+    summary: 'Lancez une sélection interactive des axes dans AutoCAD, détectez toutes les intersections de lignes et polylignes, insérez un bloc poteau à chaque croisement et récupérez les coordonnées dans Excel ou dans un tableau AutoCAD natif.',
+    readTime: '4 min',
+    keywords: ['template', 'modele', 'implantation', 'poteau', 'poteaux', 'axe', 'axes', 'intersection', 'intersections', 'croisement', 'ligne', 'polyligne', 'calque', 'filtre', 'bloc', 'colonne', 'col-300', 'excel', 'xlsx', 'tableau', 'table', 'acad_table', 'selection interactive', 'fenetre', 'capture', 'all', 'dry-run', 'live'],
+    steps: [
+      {
+        title: 'Ouvrir le template prêt à l’emploi',
+        body: 'Cliquez sur « Implantation poteaux » dans le menu Templates (groupe Géométrie & BIM) ou sur le bouton épinglé de la barre supérieure. Le graphe contient : Document actif → Sélection interactive → Garde (min 1) → Intersections d’axes → Insertion du bloc poteau (COL-300 par défaut), avec deux branches de sortie : export Excel et insertion d’un tableau AutoCAD natif.',
+      },
+      {
+        title: 'Sélectionner les axes dans AutoCAD',
+        body: 'En Live, le nœud Sélection interactive lance une invite dans AutoCAD (« Sélectionnez les axes poteaux… »). Toutes les méthodes natives sont disponibles : clic unitaire, fenêtre (Window), capture (Crossing), Fence, ALL, ajout/retrait avec Shift… puis Entrée. Aucune sélection globale n’est forcée par l’application. La garde bloque si rien n’est retenu ou en cas d’annulation.',
+      },
+      {
+        title: 'Filtrer et calculer les intersections',
+        body: 'Le nœud « Intersections d’axes » analyse les LINE et LWPOLYLINE sélectionnées (polylignes fermées incluses) et produit un point par croisement. Les segments courbes des polylignes (bulges DXF) sont résolus analytiquement comme de vrais arcs : les blocs tombent exactement sur l’arc et non sur la corde. Renseignez « Calque(s) / motif » pour restreindre aux axes (ex. AXES-POTEAUX, AXES-*, *POTEAU*, ou plusieurs motifs séparés par des virgules ; laisser vide pour tous calques) et choisissez « Types analysés » (lignes + polylignes, lignes uniquement, polylignes uniquement). La tolérance de fusion (0,001 unité du dessin par défaut) ne fusionne que les points réellement confondus : deux intersections proches restent distinctes. Les axes parallèles ou colinéaires ne créent pas de point indéterminé. Les points sont triés de haut en bas puis de gauche à droite et repérés POT-01, POT-02…',
+      },
+      {
+        title: 'Choisir le bloc poteau',
+        body: 'Dans « Insérer un bloc aux sommets », choisissez la définition de bloc du poteau (COL-300 par défaut, ou COL-400, POTEAU-BA… présente dans le DWG), le calque (STRUCTURE par défaut), l’échelle et la rotation. En Live, le moteur vérifie que le bloc existe avant d’insérer un INSERT réel par intersection (jusqu’à 5 000 points).',
+      },
+      {
+        title: 'Exporter vers Excel ou insérer un tableau AutoCAD',
+        body: 'Les deux branches partent du même tableau de coordonnées (N°, Repère, X, Y, Z, Calque A, Calque B). Supprimez la branche inutile si vous n’en voulez qu’une : « Exporter vers Excel » génère un classeur XLSX sans écrasement silencieux ; « Insérer un tableau AutoCAD » crée un objet TABLE natif dans le DWG. Par défaut (mode « Point cliqué dans AutoCAD »), AutoCAD demande où cliquer le point d’insertion (GetPoint) avant de créer le tableau ; le mode « Coordonnées X/Y » utilise plutôt le coin saisi. Le tableau comporte une ligne de titre fusionnée, une ligne d’en-têtes de colonnes (N°, Repère, X, Y, Z, Calque A, Calque B) puis les données. Renseignez le calque, le titre, les hauteurs de texte/ligne et la largeur de colonnes. Testez d’abord en Dry-run : aucune écriture ni invite réelle n’est envoyée.',
+      },
+    ],
+    tip: 'Vérifiez que le bloc poteau existe dans le DWG (ou choisissez une définition disponible) et que le plugin Bridge C# déployé inclut la création d’objets TABLE natifs. Les axes doivent se croiser réellement dans les limites de leurs segments : un prolongement de ligne sans intersection géométrique ne produit pas de point.',
+    action: { label: 'Ouvrir le menu Templates', id: 'open-templates' },
+  },
+  {
     id: 'canvas-selection',
     title: 'Sélection multiple sur le canvas (Window / Crossing)',
     category: 'Sélection',

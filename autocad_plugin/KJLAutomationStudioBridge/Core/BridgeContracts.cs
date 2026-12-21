@@ -512,6 +512,7 @@ namespace KJL.AutomationStudio.Bridge.Core
         Dictionary<string, object> RenameBlocks(Dictionary<string, object> req);
         Dictionary<string, object> QuerySelection(Dictionary<string, object> req);
         Dictionary<string, object> InteractiveSelection(Dictionary<string, object> req);
+        Dictionary<string, object> PickPoint(Dictionary<string, object> req);
         Dictionary<string, object> PreviousSelection(Dictionary<string, object> req);
         Dictionary<string, object> CreateEntity(Dictionary<string, object> req);
         Dictionary<string, object> ModifyEntities(Dictionary<string, object> req);

@@ -575,6 +575,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                 double y = Snap(GetDouble(req, "y", GetDouble(req, "y1", 0)), snap);
 
                 Entity ent;
+                bool isNativeTable = false;
                 if (kind == "CIRCLE")
                 {
                     ent = new Circle(new Point3d(x, y, elev), Vector3d.ZAxis, Math.Max(0.001, GetDouble(req, "radius", 50)));
@@ -646,6 +647,11 @@ namespace KJL.AutomationStudio.Bridge.Services
                     };
                     ent = br;
                 }
+                else if (kind == "TABLE")
+                {
+                    ent = BuildTableEntity(req, doc.Database, x, y, elev);
+                    isNativeTable = true;
+                }
                 else
                 {
                     double x2 = Snap(GetDouble(req, "x2", x + 100), snap);
@@ -669,6 +675,10 @@ namespace KJL.AutomationStudio.Bridge.Services
 
                 ms.AppendEntity(ent);
                 tr.AddNewlyCreatedDBObject(ent, true);
+                if (isNativeTable)
+                {
+                    try { ((Table)ent).GenerateLayout(); } catch { }
+                }
                 string handle = ent.Handle.Value.ToString("X", CultureInfo.InvariantCulture);
                 SafeCommit(tr);
 
@@ -678,6 +688,147 @@ namespace KJL.AutomationStudio.Bridge.Services
                     { "handle", handle }, { "kind", kind }, { "layer", ent.Layer }
                 };
             }
+        }
+
+        private static object FindDictValue(Dictionary<string, object> dict, string key)
+        {
+            if (dict == null) return null;
+            object value;
+            if (dict.TryGetValue(key, out value)) return value;
+            foreach (var kv in dict)
+            {
+                if (string.Equals(kv.Key, key, StringComparison.OrdinalIgnoreCase)) return kv.Value;
+            }
+            return null;
+        }
+
+        private static string TableCellText(object value)
+        {
+            if (value == null) return "";
+            string text;
+            if (value is string) text = (string)value;
+            else if (value is bool) text = ((bool)value) ? "Oui" : "Non";
+            else if (value is double) text = ((double)value).ToString("0.###", CultureInfo.InvariantCulture);
+            else if (value is float) text = ((float)value).ToString("0.###", CultureInfo.InvariantCulture);
+            else text = Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
+            if (text.Length > 240) text = text.Substring(0, 240);
+            return text;
+        }
+
+        private static Table BuildTableEntity(Dictionary<string, object> req, Database db, double x, double y, double elev)
+        {
+            var rawColumns = req.ContainsKey("columns") ? req["columns"] as List<object> : null;
+            var rawRows = req.ContainsKey("rows") ? req["rows"] as List<object> : null;
+
+            var columns = new List<string>();
+            if (rawColumns != null)
+            {
+                for (int c = 0; c < rawColumns.Count; c++) columns.Add(TableCellText(rawColumns[c]));
+            }
+
+            var matrix = new List<List<string>>();
+            int maxCols = 0;
+            if (rawRows != null)
+            {
+                for (int r = 0; r < rawRows.Count; r++)
+                {
+                    var arr = rawRows[r] as List<object>;
+                    if (arr != null)
+                    {
+                        var row = new List<string>();
+                        for (int c = 0; c < arr.Count; c++) row.Add(TableCellText(arr[c]));
+                        if (row.Count > maxCols) maxCols = row.Count;
+                        matrix.Add(row);
+                        continue;
+                    }
+                    var dict = rawRows[r] as Dictionary<string, object>;
+                    if (dict != null)
+                    {
+                        var row = new List<string>();
+                        for (int c = 0; c < columns.Count; c++) row.Add(TableCellText(FindDictValue(dict, columns[c])));
+                        if (row.Count > maxCols) maxCols = row.Count;
+                        matrix.Add(row);
+                    }
+                }
+            }
+
+            if (matrix.Count > 500) throw new ArgumentException("Trop de lignes pour le tableau AutoCAD (max 500).");
+            if (columns.Count == 0)
+            {
+                if (matrix.Count > 1 && matrix[0].Count > 0)
+                {
+                    columns.AddRange(matrix[0]);
+                    matrix.RemoveAt(0);
+                }
+                else
+                {
+                    for (int c = 0; c < maxCols; c++) columns.Add("Colonne " + (c + 1).ToString(CultureInfo.InvariantCulture));
+                }
+            }
+            if (columns.Count == 0) throw new ArgumentException("Tableau vide : aucune colonne a inserer.");
+            if (columns.Count > 16) throw new ArgumentException("Trop de colonnes pour le tableau AutoCAD (max 16).");
+            if (matrix.Count == 0) throw new ArgumentException("Tableau vide : aucune ligne de donnees.");
+
+            while (maxCols > columns.Count)
+            {
+                columns.Add("Colonne " + (columns.Count + 1).ToString(CultureInfo.InvariantCulture));
+            }
+            for (int r = 0; r < matrix.Count; r++)
+            {
+                while (matrix[r].Count < columns.Count) matrix[r].Add("");
+                if (matrix[r].Count > columns.Count) matrix[r].RemoveRange(columns.Count, matrix[r].Count - columns.Count);
+            }
+
+            bool includeHeader = GetBool(req, "header", true);
+            string title = GetString(req, "title", "Coordonnees").Trim();
+            double textHeight = GetDouble(req, "textHeight", 2.5);
+            if (!(textHeight > 0) || double.IsNaN(textHeight) || double.IsInfinity(textHeight)) textHeight = 2.5;
+            if (textHeight < 0.1) textHeight = 0.1;
+            double rowHeight = GetDouble(req, "rowHeight", 8);
+            if (!(rowHeight > 0) || double.IsNaN(rowHeight) || double.IsInfinity(rowHeight)) rowHeight = 8;
+            if (rowHeight < textHeight) rowHeight = textHeight * 1.5;
+            double fixedColWidth = GetDouble(req, "columnWidth", 0);
+
+            int colCount = columns.Count;
+            // AutoCAD reserve toujours la ligne 0 du style Standard comme ligne de titre fusionnee.
+            // Structure : ligne 0 = titre, ligne 1 = en-tetes de colonnes, lignes suivantes = donnees.
+            int rowOffset = includeHeader ? 2 : 1;
+            int totalRows = matrix.Count + rowOffset;
+            var tbl = new Table();
+            tbl.TableStyle = db.Tablestyle;
+            tbl.SetSize(totalRows, colCount);
+            tbl.SetRowHeight(0, Math.Max(rowHeight, textHeight * 2.2));
+            for (int r = 1; r < totalRows; r++) tbl.SetRowHeight(r, rowHeight);
+            for (int c = 0; c < colCount; c++)
+            {
+                double width = fixedColWidth;
+                if (!(width > 0) || double.IsNaN(width) || double.IsInfinity(width))
+                {
+                    int maxLen = columns[c].Length;
+                    for (int r = 0; r < matrix.Count; r++)
+                    {
+                        if (c < matrix[r].Count) maxLen = Math.Max(maxLen, matrix[r][c].Length);
+                    }
+                    width = Math.Max(8.0, maxLen * textHeight * 0.68 + textHeight * 1.4);
+                    if (width > 200.0) width = 200.0;
+                }
+                else if (width < 1.0)
+                {
+                    width = 1.0;
+                }
+                tbl.SetColumnWidth(c, width);
+            }
+            tbl.SetTextString(0, 0, title);
+            if (includeHeader)
+            {
+                for (int c = 0; c < colCount; c++) tbl.SetTextString(1, c, columns[c]);
+            }
+            for (int r = 0; r < matrix.Count; r++)
+            {
+                for (int c = 0; c < colCount; c++) tbl.SetTextString(r + rowOffset, c, matrix[r][c]);
+            }
+            tbl.Position = new Point3d(x, y, elev);
+            return tbl;
         }
 
         public Dictionary<string, object> ModifyEntities(Dictionary<string, object> req)
@@ -1481,6 +1632,33 @@ namespace KJL.AutomationStudio.Bridge.Services
                 { "ok", true }, { "simulated", false }, { "cancelled", false },
                 { "status", "Selection interactive : " + entities.Count + " entite(s)" },
                 { "totalMatched", entities.Count }, { "entities", entities }
+            };
+        }
+
+        public Dictionary<string, object> PickPoint(Dictionary<string, object> req)
+        {
+            string promptMsg = GetString(req, "message", "Cliquez un point dans AutoCAD : ");
+            Document doc = RequireDocument();
+            if (doc.Editor == null) throw new InvalidOperationException("Editeur AutoCAD indisponible.");
+
+            var opts = new PromptPointOptions("\n" + promptMsg);
+            opts.AllowNone = false;
+            PromptPointResult ppr = doc.Editor.GetPoint(opts);
+            if (ppr.Status != PromptStatus.OK)
+            {
+                return new Dictionary<string, object>
+                {
+                    { "ok", true }, { "simulated", false }, { "cancelled", true },
+                    { "status", "Point annule par l'utilisateur (" + ppr.Status + ")" },
+                    { "x", 0.0 }, { "y", 0.0 }, { "z", 0.0 }
+                };
+            }
+            Point3d pt = ppr.Value;
+            return new Dictionary<string, object>
+            {
+                { "ok", true }, { "simulated", false }, { "cancelled", false },
+                { "status", "Point selectionne : " + Math.Round(pt.X, 3).ToString(CultureInfo.InvariantCulture) + ", " + Math.Round(pt.Y, 3).ToString(CultureInfo.InvariantCulture) },
+                { "x", Math.Round(pt.X, 3) }, { "y", Math.Round(pt.Y, 3) }, { "z", Math.Round(pt.Z, 3) }
             };
         }
 
@@ -2560,6 +2738,9 @@ namespace KJL.AutomationStudio.Bridge.Services
             double rot = 0.0;
             double scale = 1.0;
             double hText = 0.0;
+            bool hasEndpoints = false;
+            Point3d startPt = Point3d.Origin;
+            Point3d endPt = Point3d.Origin;
 
             var br = ent as BlockReference;
             if (br != null)
@@ -2599,6 +2780,15 @@ namespace KJL.AutomationStudio.Bridge.Services
                     try { pos = curve.StartPoint; } catch { }
                     try { length = curve.GetDistanceAtParameter(curve.EndParam); } catch { }
                     try { isClosed = curve.Closed; if (curve.Closed) area = curve.Area; } catch { }
+                    if (ent is Line)
+                    {
+                        try { startPt = curve.StartPoint; endPt = curve.EndPoint; hasEndpoints = true; } catch { }
+                    }
+                    var polyClosed = ent as Polyline;
+                    if (polyClosed != null)
+                    {
+                        try { isClosed = polyClosed.Closed; if (isClosed) area = polyClosed.Area; } catch { }
+                    }
                 }
                 else if (ent.Bounds.HasValue)
                 {
@@ -2615,11 +2805,14 @@ namespace KJL.AutomationStudio.Bridge.Services
                     for (int i = 0; i < lwPoly.NumberOfVertices; i++)
                     {
                         Point2d vp = lwPoly.GetPoint2dAt(i);
+                        double bulge = 0;
+                        try { bulge = lwPoly.GetBulgeAt(i); } catch { bulge = 0; }
                         polyPoints.Add(new Dictionary<string, object>
                         {
                             { "x", Math.Round(vp.X, 3) },
                             { "y", Math.Round(vp.Y, 3) },
-                            { "z", Math.Round(lwPoly.Elevation, 3) }
+                            { "z", Math.Round(lwPoly.Elevation, 3) },
+                            { "bulge", Math.Round(bulge, 6) }
                         });
                     }
                 }
@@ -2646,6 +2839,22 @@ namespace KJL.AutomationStudio.Bridge.Services
                 { "area", Math.Round(area, 3) }
             };
             if (polyPoints.Count > 0) dto["points"] = polyPoints;
+            if (hasEndpoints)
+            {
+                dto["start"] = new Dictionary<string, object>
+                {
+                    { "x", Math.Round(startPt.X, 3) },
+                    { "y", Math.Round(startPt.Y, 3) },
+                    { "z", Math.Round(startPt.Z, 3) }
+                };
+                dto["end"] = new Dictionary<string, object>
+                {
+                    { "x", Math.Round(endPt.X, 3) },
+                    { "y", Math.Round(endPt.Y, 3) },
+                    { "z", Math.Round(endPt.Z, 3) }
+                };
+            }
+            dto["closed"] = isClosed;
             return dto;
         }
 

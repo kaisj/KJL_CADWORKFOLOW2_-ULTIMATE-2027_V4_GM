@@ -91,7 +91,7 @@ PROXY_ROUTES = {
         "/api/v1/document/export-pdf", "/api/v1/document/export-dxf",
         "/api/v1/layers", "/api/v1/layers/state", "/api/v1/layers/audit",
         "/api/v1/blocks/replace", "/api/v1/blocks/rename",
-        "/api/v1/selection/query", "/api/v1/selection/interactive", "/api/v1/selection/previous",
+        "/api/v1/selection/query", "/api/v1/selection/interactive", "/api/v1/selection/point", "/api/v1/selection/previous",
         "/api/v1/entities/create", "/api/v1/entities/modify",
         "/api/v1/annotations/find-replace", "/api/v1/annotations/audit",
         "/api/v1/qa/audit", "/api/v1/command/execute",
@@ -1190,8 +1190,8 @@ def proxy_to_autocad(subpath: str):
     headers = _bridge_outbound_headers()
     body = request.get_data() if request.method == "POST" else None
     req = urllib.request.Request(url, data=body, headers=headers, method=request.method)
-    # La sélection interactive attend le clic de l'utilisateur dans AutoCAD : délai large dédié.
-    proxy_timeout = 300 if path.strip("/").lower() == "api/v1/selection/interactive" else 15
+    # La sélection interactive et le point d'insertion attendent le clic de l'utilisateur dans AutoCAD : délai large dédié.
+    proxy_timeout = 300 if path.strip("/").lower() in {"api/v1/selection/interactive", "api/v1/selection/point"} else 15
     try:
         with _urlopen_local(req, timeout=proxy_timeout) as resp:
             return _read_proxy_json(resp, path), resp.status, {"Content-Type": "application/json; charset=utf-8"}

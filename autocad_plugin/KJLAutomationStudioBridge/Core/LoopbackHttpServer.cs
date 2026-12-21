@@ -383,7 +383,7 @@ namespace KJL.AutomationStudio.Bridge.Core
                         "POST /api/v1/document/export-pdf", "POST /api/v1/document/export-dxf",
                         "GET /api/v1/layers", "POST /api/v1/layers", "POST /api/v1/layers/state", "POST /api/v1/layers/audit",
                         "GET /api/v1/blocks", "POST /api/v1/blocks/replace", "POST /api/v1/blocks/rename",
-                        "POST /api/v1/selection/query", "POST /api/v1/selection/interactive", "POST /api/v1/selection/previous",
+                        "POST /api/v1/selection/query", "POST /api/v1/selection/interactive", "POST /api/v1/selection/point", "POST /api/v1/selection/previous",
                         "POST /api/v1/entities/create", "POST /api/v1/entities/modify",
                         "POST /api/v1/annotations/find-replace", "POST /api/v1/annotations/audit",
                         "POST /api/v1/qa/audit", "POST /api/v1/command/execute",
@@ -466,6 +466,8 @@ namespace KJL.AutomationStudio.Bridge.Core
                 return await _dispatcher.InvokeAsync(() => _cad.QuerySelection(req), timeout).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/selection/interactive")
                 return await _dispatcher.InvokeAsync(() => _cad.InteractiveSelection(req), Math.Max(timeout, 300000)).ConfigureAwait(false);
+            if (m == "POST" && path == "/api/v1/selection/point")
+                return await _dispatcher.InvokeAsync(() => _cad.PickPoint(req), Math.Max(timeout, 300000)).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/selection/previous")
                 return await _dispatcher.InvokeAsync(() => _cad.PreviousSelection(req), timeout).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/entities/create")

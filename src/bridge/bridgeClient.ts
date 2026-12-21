@@ -36,7 +36,7 @@ export const BRIDGE_ENDPOINTS: BridgeEndpointSpec[] = [
   },
   {
     id: 'create', method: 'POST', path: '/api/v1/entities/create', label: 'Créer une entité',
-    desc: 'LINE, CIRCLE, ARC, RECTANGLE, LWPOLYLINE, TEXT, MTEXT, INSERT + options (simulation: true par défaut).',
+    desc: 'LINE, CIRCLE, ARC, RECTANGLE, LWPOLYLINE, TEXT, MTEXT, INSERT, TABLE + options (simulation: true par défaut).',
     sampleBody: JSON.stringify({ kind: 'CIRCLE', layer: 'STRUCTURE', autoCreateLayer: true, x: 250, y: 180, elevation: 0, radius: 75, colorIndex: 4, osnapGrid: 5, simulation: true }, null, 2),
   },
   {
@@ -88,6 +88,11 @@ export const BRIDGE_ENDPOINTS: BridgeEndpointSpec[] = [
     id: 'selInteractive', method: 'POST', path: '/api/v1/selection/interactive', label: 'Sélection interactive',
     desc: 'Invite l’utilisateur dans l’éditeur AutoCAD (GetSelection).',
     sampleBody: JSON.stringify({ message: 'Sélectionnez les entités dans AutoCAD :' }, null, 2),
+  },
+  {
+    id: 'selPoint', method: 'POST', path: '/api/v1/selection/point', label: 'Point interactif',
+    desc: 'Invite l’utilisateur à cliquer un point dans AutoCAD (GetPoint), pour l’insertion d’un tableau par exemple.',
+    sampleBody: JSON.stringify({ message: 'Cliquez le point d’insertion du tableau dans AutoCAD :' }, null, 2),
   },
   { id: 'selPrevious', method: 'POST', path: '/api/v1/selection/previous', label: 'Sélection précédente', desc: 'Lit le jeu de sélection PPrevious (SelectPrevious).', sampleBody: '{}' },
   { id: 'layerAudit', method: 'POST', path: '/api/v1/layers/audit', label: 'Audit standards calques', desc: 'Contrôle DEFPOINTS, calque 0, couleurs forcées et calques inutilisés.', sampleBody: '{}' },
@@ -460,8 +465,23 @@ export function mapDtoToCadEnt(raw: Record<string, unknown>): CadEnt {
     ? raw.points
       .filter((p): p is Record<string, unknown> => isRecord(p))
       .slice(0, 10000)
-      .map(p => ({ x: toFiniteNumber(p.x, 0), y: toFiniteNumber(p.y, 0), z: toFiniteNumber(p.z, 0) }))
+      .map(p => ({
+        x: toFiniteNumber(p.x, 0),
+        y: toFiniteNumber(p.y, 0),
+        z: toFiniteNumber(p.z, 0),
+        ...(p.bulge !== undefined ? { bulge: toFiniteNumber(p.bulge, 0) } : {}),
+      }))
     : undefined;
+  const readVec = (v: unknown) => {
+    if (!isRecord(v)) return undefined;
+    const x = toFiniteNumber(v.x, Number.NaN);
+    const y = toFiniteNumber(v.y, Number.NaN);
+    const z = toFiniteNumber(v.z, 0);
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y, z } : undefined;
+  };
+  const start = readVec(raw.start);
+  const end = readVec(raw.end);
+  const closedRaw = typeof raw.closed === 'boolean' ? raw.closed : (typeof raw.isClosed === 'boolean' ? raw.isClosed : undefined);
   return {
     handle: typeof raw.handle === 'string' && raw.handle.trim() ? raw.handle.trim() : '0',
     type,
@@ -480,6 +500,8 @@ export function mapDtoToCadEnt(raw: Record<string, unknown>): CadEnt {
     color: typeof raw.color === 'string' && raw.color.startsWith('#') ? raw.color : (ci === 256 || ci === 0 ? '#38bdf8' : aciToHex(ci)),
     lt: typeof raw.lt === 'string' && raw.lt ? raw.lt : 'Continuous',
     ...(points && points.length ? { points } : {}),
+    ...(start && end ? { start, end } : {}),
+    ...(closedRaw !== undefined ? { closed: closedRaw } : {}),
   };
 }
 
@@ -1040,6 +1062,9 @@ export function simulateBridgeCall(
     case '/api/v1/selection/interactive':
     case '/api/v1/selection/previous':
       data = { ok: true, simulated: true, status: 'Aperçu hors-ligne', totalMatched: 0, entities: [], elapsedMs };
+      break;
+    case '/api/v1/selection/point':
+      data = { ok: true, simulated: true, cancelled: true, status: 'Aperçu hors-ligne', x: 0, y: 0, z: 0, elapsedMs };
       break;
     case '/api/v1/layers/audit':
     case '/api/v1/annotations/audit':
