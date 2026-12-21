@@ -212,15 +212,26 @@ async function tryExecuteLive(
 
   if (id === 'xl.export') {
     const rows = buildExcelRows(inp, firstEnts);
-    const rawName = String(inp.path || 'inventaire_R+2.xlsx').split(/[\\/]/).pop() || 'inventaire_R+2.xlsx';
+    const requestedPath = String(inp.path || 'inventaire_R+2.xlsx');
+    const rawName = requestedPath.split(/[\\/]/).pop() || 'inventaire_R+2.xlsx';
     const finalName = sanitizeXlsxFilename(withNoOverwrite(rawName, bricks));
     const table = { __type: 'DataTable', rows };
     if (ctx.simulation) {
-      return { outputs: { table, rows: rows.length, workbook: `${finalName} (aperçu — aucun fichier téléchargé)`, simulation: true }, source: 'live-flask' };
+      return { outputs: { table, rows: rows.length, workbook: `${finalName} (aperçu — aucun fichier téléchargé)`, simulation: true, requestedPath, outputMode: 'dry-run' }, source: 'live-flask' };
+    }
+    if (rows.length === 0) {
+      return {
+        outputs: { table, rows: 0, workbook: `${finalName} (0 ligne — export ignoré)`, downloaded: false, simulated: false, empty: true, requestedPath, outputMode: 'empty-skipped' },
+        source: 'live-flask',
+        hasWarning: true,
+      };
     }
     const result = await downloadXlsxFromBackend(settings, [{ name: 'Inventaire', rows }], finalName, ctx.signal);
     if (!result.ok) throw new Error(`[XLSX RÉEL] ${result.error || 'Export impossible'}`);
-    return { outputs: { table, rows: result.rows ?? rows.length, workbook: result.filename || finalName, downloaded: true, simulated: false }, source: 'live-flask' };
+    return {
+      outputs: { table, rows: result.rows ?? rows.length, workbook: result.filename || finalName, downloaded: true, simulated: false, requestedPath, outputMode: 'browser-download' },
+      source: 'live-flask',
+    };
   }
   if (id === 'xl.readCell') {
     const filename = String(prm.filename || inp.path || '').trim();
@@ -982,9 +993,13 @@ function executeCoreLocal(
       break;
     case 'xl.export': case 'xl.table': case 'xl.merge': {
       const rows = buildExcelRows(inp, firstEntInput());
-      const rawName = String(inp.path || 'inventaire_R+2.xlsx').split(/[\\/]/).pop() || 'inventaire_R+2.xlsx';
+      const requestedPath = String(inp.path || 'inventaire_R+2.xlsx');
+      const rawName = requestedPath.split(/[\\/]/).pop() || 'inventaire_R+2.xlsx';
       const finalName = withNoOverwrite(rawName, bricks);
-      out.table = { __type: 'DataTable', rows }; out.rows = rows.length; out.workbook = `${finalName} (${rows.length} lignes)`; break;
+      out.table = { __type: 'DataTable', rows }; out.rows = rows.length; out.workbook = `${finalName} (${rows.length} lignes)`;
+      out.downloaded = false; out.requestedPath = requestedPath; out.outputMode = 'demo';
+      if (rows.length === 0) { out.empty = true; hasWarning = true; }
+      break;
     }
     case 'xl.readCell': out.value = ({ B4: 'PT-104', C2: 'STRUCTURE' } as Record<string, string>)[String(inp.cell || 'B4')] || '—'; break;
     case 'qa.audit': {

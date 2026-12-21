@@ -37,6 +37,10 @@ import { NodeStatusButton, type NodeStatusKey } from './components/NodeStatusBut
 import { WorkflowVariablesPanel } from './components/WorkflowVariablesPanel';
 import { IssuesPanel } from './components/IssuesPanel';
 import { DigitalTwinPanel } from './components/DigitalTwinPanel';
+import { DiagnosticPanel } from './components/DiagnosticPanel';
+import {
+  buildExecutionDiagnostic, type DiagnosticAction, type ExecutionDiagnostic,
+} from './utils/executionDiagnostics';
 import {
   captureDigitalTwin, fingerprintTwinData, simulateWorkflowOnTwin, type TwinPreflightReport,
 } from './utils/digitalTwin';
@@ -539,7 +543,9 @@ export default function App() {
   const activeRelease = ACAD_RELEASES.find(r => r.year === bridgeSettings.activeAcadYear) || ACAD_RELEASES[11];
   const [showCad, setShowCad] = useState(true);
   const [running, setRunning] = useState(false);
-  const [bottomTab, setBottomTab] = useState<'console' | 'history' | 'results' | 'issues' | 'twin' | 'miner' | 'stats'>('console');
+  const [bottomTab, setBottomTab] = useState<'console' | 'history' | 'results' | 'issues' | 'diagnostic' | 'twin' | 'miner' | 'stats'>('console');
+  const [diagnostics, setDiagnostics] = useState<ExecutionDiagnostic[]>([]);
+  const [activeDiagnosticId, setActiveDiagnosticId] = useState<string | null>(null);
   const [twinReport, setTwinReport] = useState<TwinPreflightReport | null>(null);
   const [twinBusy, setTwinBusy] = useState(false);
   const [minerObservations, setMinerObservations] = useState<MinerRunObservation[]>(() => loadMinerObservations());
@@ -1850,6 +1856,16 @@ export default function App() {
     cancelRef.current = false;
     setRunning(true);
     setRunProgress(6);
+    setDiagnostics([]);
+    setActiveDiagnosticId(null);
+    const runDiagnostics: ExecutionDiagnostic[] = [];
+    const publishDiagnostic = (diag: ExecutionDiagnostic) => {
+      runDiagnostics.push(diag);
+      setDiagnostics([...runDiagnostics]);
+      setActiveDiagnosticId(current => current ?? diag.id);
+      setBottomTab('diagnostic');
+      setBottomOpen(true);
+    };
     setDebugQueueIds(stepMode || hasBreakpoints ? targets : []);
     setDebugState(stepMode || hasBreakpoints ? 'running' : 'idle');
     const t0 = performance.now();
@@ -1871,6 +1887,8 @@ export default function App() {
       }
       let cur = working.find(n => n.id === id)!;
       const def = nodeDef(cur.defId);
+      const runtimeLabel = `${isLive ? `Bridge réel :${bridgeSettings.port}` : 'Démo locale'} · ${simulation ? 'Dry-run' : 'Écriture'}`;
+      const connectedInputs = edges.filter(e => e.to === id).map(e => e.toPort);
       const byIdPre = new Map(working.map(n => [n.id, n]));
       const previewInputs = resolveNodePreviewInputs(cur, byIdPre);
       if ((stepMode && stepIdx > 1) || (cur.breakpoint && kind !== 'selected')) {
@@ -1967,7 +1985,20 @@ export default function App() {
         await pacePromise;
         const outs = res.outputs;
         const ms = Math.max(0.5, Math.round((performance.now() - started) * 10) / 10);
-        const isWarn = Boolean((def.destructive && simulation) || res.hasWarning);
+        const diag = buildExecutionDiagnostic({
+          node: curResolved,
+          nodeCode: def.code,
+          nodeName: def.name,
+          inputs: res.inputs,
+          outputs: outs,
+          connectedInputs,
+          simulation,
+          live: isLive,
+          source: res.execSource,
+          elapsedMs: ms,
+          runtimeLabel,
+        });
+        const isWarn = Boolean((def.destructive && simulation) || res.hasWarning || diag);
         if (res.execSource === 'live-direct' || res.execSource === 'live-flask') setConnected(true);
         if (res.highlightHandles) explicitHighlight = res.highlightHandles;
         working = working.map(n => n.id === id ? {
@@ -1985,6 +2016,10 @@ export default function App() {
         const bInfo = res.brickTraces.length ? ` · ${res.brickTraces.filter(t => t.status === 'ok').length}/${res.brickTraces.length} briques` : '';
         const srcTag = res.execSource.startsWith('live') ? 'LIVE' : res.execSource === 'local-core' ? 'CORE' : 'DÉMO';
         log(`${def.code} [${srcTag}] ${isWarn ? '⚠' : '✓'} ${firstOut ? firstOut[0] + ' = ' + fmtVal(firstOut[1]) : 'OK'} (${ms} ms${bInfo})`, isWarn ? 'warn' : 'node');
+        if (diag) {
+          publishDiagnostic(diag);
+          log(`   ↳ [Diagnostic] ${diag.title} — ${diag.summary}`, 'warn');
+        }
         for (const tr of res.brickTraces) {
           if (tr.status === 'warn' || tr.status === 'error' || def.id === 'pipe.chain') {
             log(`   ↳ [${tr.key}] ${tr.name} : ${tr.summary}${tr.inCount || tr.outCount ? ` (${tr.inCount}→${tr.outCount})` : ''}`, tr.status === 'error' ? 'error' : tr.status === 'warn' ? 'warn' : 'info');
@@ -2011,6 +2046,19 @@ export default function App() {
           setNodes([...working]); fail++;
           triggerJustState(id, 'error');
           log(`${def.code} ✗ ${msg}`, 'error');
+          const diag = buildExecutionDiagnostic({
+            node: curResolved,
+            nodeCode: def.code,
+            nodeName: def.name,
+            inputs: previewInputs,
+            outputs: {},
+            connectedInputs,
+            error: msg,
+            simulation,
+            live: isLive,
+            runtimeLabel,
+          });
+          if (diag) publishDiagnostic(diag);
         }
       }
       setFlowingEdgeIds(new Set());
@@ -2023,7 +2071,8 @@ export default function App() {
     }
     setExecutions(ex => [{ id: uid(), time: new Date().toLocaleTimeString('fr-FR', { hour12: false }), mode: `${isLive ? 'LIVE' : 'Démo'} · ${simulation ? 'Dry-run' : 'Écriture'} · ${kind}`, ok, fail, ms: totalMs }, ...ex].slice(0, 20));
     setRunProgress(100);
-    log(`Exécution terminée : ${ok} succès, ${fail} erreur(s) en ${(totalMs / 1000).toFixed(2)} s (${transportLabel})`, fail ? 'error' : 'success');
+    const diagCount = runDiagnostics.length;
+    log(`Exécution terminée : ${ok} succès, ${fail} erreur(s)${diagCount ? `, ${diagCount} diagnostic(s)` : ''} en ${(totalMs / 1000).toFixed(2)} s (${transportLabel})`, fail ? 'error' : diagCount ? 'warn' : 'success');
     try {
       const obs = buildMinerObservation({
         nodes: working,
@@ -2057,6 +2106,38 @@ export default function App() {
     abortRef.current?.abort();
     if (debugResumeRef.current) debugResumeRef.current('stop');
     log('Arrêt demandé — requête réseau annulée et prochain nœud ignoré…', 'warn');
+  };
+  const handleDiagnosticAction = (action: DiagnosticAction, diag: ExecutionDiagnostic) => {
+    const target = nodes.find(n => n.id === diag.nodeId) || null;
+    switch (action.id) {
+      case 'select-node':
+        setMode('workflow');
+        setSelectedId(diag.nodeId);
+        workspacePrefs.update({ rightCollapsed: false });
+        if (target) smoothEnsureNodeVisible(target);
+        break;
+      case 'rerun-node':
+        setMode('workflow');
+        setSelectedId(diag.nodeId);
+        void executeGraph('selected', diag.nodeId);
+        break;
+      case 'open-console':
+        setBottomTab('console');
+        setIsBottomOpen(true);
+        break;
+      case 'open-connector':
+        setShowConnector(true);
+        break;
+      case 'open-help-troubleshoot':
+        setShowConnector(false);
+        openHelp('troubleshoot');
+        break;
+      case 'open-twin':
+        void runTwinPreflight();
+        break;
+      default:
+        break;
+    }
   };
 
   useEffect(() => {
@@ -2979,7 +3060,7 @@ export default function App() {
                             paused: { label: 'PAUSE', title: 'En pause sur un point d’arrêt — cliquer pour inspecter', pulse: true },
                             success: { label: 'OK', title: `Exécuté avec succès${n.ms !== undefined ? ` (${n.ms} ms)` : ''} — cliquer pour relancer` },
                             warning: { label: 'WARN', title: 'Exécuté avec avertissement — cliquer pour inspecter' },
-                            error: { label: 'ERR.', title: 'Erreur d’exécution — cliquer pour réessayer' },
+                            error: { label: 'ERR.', title: 'Erreur d’exécution — cliquer pour ouvrir le diagnostic' },
                             skipped: { label: 'IGN.', title: 'Nœud ignoré — cliquer pour exécuter' },
                           };
                           const meta = statusMeta[statusKey] || statusMeta.idle;
@@ -3004,8 +3085,26 @@ export default function App() {
                                   : `Mode démo local (${def.engine}) — aucune sync AutoCAD`;
                           const handleStatusClick = (e: React.MouseEvent<HTMLButtonElement>) => {
                             e.stopPropagation();
+                            const matchingDiag = [...diagnostics].reverse().find(d => d.nodeId === n.id);
+                            if (statusKey === 'error') {
+                              setSelectedId(n.id);
+                              if (matchingDiag) {
+                                setActiveDiagnosticId(matchingDiag.id);
+                                setBottomTab('diagnostic');
+                                setIsBottomOpen(true);
+                              } else {
+                                setBottomTab('console');
+                                setIsBottomOpen(true);
+                              }
+                              return;
+                            }
                             if (statusKey === 'paused' || statusKey === 'waiting' || statusKey === 'warning' || statusKey === 'receiving') {
                               setSelectedId(n.id);
+                              if (statusKey === 'warning' && matchingDiag) {
+                                setActiveDiagnosticId(matchingDiag.id);
+                                setBottomTab('diagnostic');
+                                setIsBottomOpen(true);
+                              }
                               return;
                             }
                             if (statusKey !== 'running') {
@@ -3043,7 +3142,7 @@ export default function App() {
                                     : statusKey === 'paused' || statusKey === 'waiting' || statusKey === 'warning' || statusKey === 'receiving'
                                       ? 'Clic : inspecter'
                                       : statusKey === 'success' ? 'Clic : relancer'
-                                        : statusKey === 'error' ? 'Clic : réessayer'
+                                        : statusKey === 'error' ? 'Clic : diagnostiquer'
                                           : 'Clic : exécuter'
                                 }
                                 pulse={meta.pulse}
@@ -3441,6 +3540,7 @@ export default function App() {
                   ['history', History, 'Historique'],
                   ['results', CheckCircle2, 'Résultats'],
                   ['issues', AlertTriangle, 'Anomalies'],
+                  ['diagnostic', Bug, 'Diagnostic'],
                   ['twin', Eye, 'Jumeau / Pré-vol'],
                   ['miner', Sparkles, 'Suggestions'],
                   ['stats', BarChart3, 'Statistiques'],
@@ -3452,6 +3552,11 @@ export default function App() {
                     {k === 'issues' && (errCount + warnCount) > 0 ? (
                       <span className={`text-[9px] rounded-full px-1.5 font-black tabular-nums ${errCount > 0 ? 'bg-rose-500 text-white' : 'bg-amber-500 text-slate-950'}`}>
                         {errCount + warnCount}
+                      </span>
+                    ) : null}
+                    {k === 'diagnostic' && diagnostics.length > 0 ? (
+                      <span className={`text-[9px] rounded-full px-1.5 font-black tabular-nums ${diagnostics.some(d => d.severity === 'error') ? 'bg-rose-500 text-white' : 'bg-amber-500 text-slate-950'}`}>
+                        {diagnostics.length}
                       </span>
                     ) : null}
                     {k === 'twin' && twinReport ? (
@@ -3541,6 +3646,17 @@ export default function App() {
                       }}
                     />
                   </div>)}
+                {bottomTab === 'diagnostic' && (
+                  <div className="h-full min-h-0 overflow-hidden">
+                    <DiagnosticPanel
+                      diagnostics={diagnostics}
+                      activeId={activeDiagnosticId}
+                      onSelect={setActiveDiagnosticId}
+                      onAction={handleDiagnosticAction}
+                      onClear={() => { setDiagnostics([]); setActiveDiagnosticId(null); }}
+                    />
+                  </div>
+                )}
                 {bottomTab === 'twin' && (
                   <DigitalTwinPanel
                     report={twinReport}
