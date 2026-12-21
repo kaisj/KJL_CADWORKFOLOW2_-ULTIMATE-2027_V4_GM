@@ -12,10 +12,12 @@ Securite :
 """
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import subprocess
 import tempfile
 import threading
@@ -714,32 +716,72 @@ def _get_cached_installed_versions(bundle_name: str, force: bool = False) -> lis
     return [dict(r) for r in out]
 
 
-def _probe_session_port(
-    port: int,
-    expected_app_id: str,
-    expected_service: str,
-    forwarded_headers: dict[str, str],
-) -> tuple[dict | None, dict | None]:
-    health_url = f"http://127.0.0.1:{port}/health"
+_BRIDGE_PROOF_CONTEXT = "kjl-bridge-proof-v1"
+
+
+def _bridge_health_proof(token: str, nonce: str, app_id: str, service: str) -> str:
+    message = f"{_BRIDGE_PROOF_CONTEXT}|{nonce}|{app_id}|{service}".encode("utf-8")
+    return hmac.new(token.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def _fetch_bridge_health(port: int) -> tuple[dict | None, str]:
+    """Sonde publique GET /health?nonce=... ; retourne (health_json, nonce) ou (None, nonce)."""
+    nonce = secrets.token_hex(16)
+    health_url = f"http://127.0.0.1:{port}/health?nonce={nonce}"
     req_health = urllib.request.Request(health_url, method="GET")
     try:
         with _urlopen_local(req_health, timeout=0.5) as resp:
             ctype = resp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
             if ctype != "application/json":
-                return None, None
+                return None, nonce
             raw = resp.read(MAX_PROXY_RESPONSE_BYTES + 1)
             if len(raw) > MAX_PROXY_RESPONSE_BYTES:
-                return None, None
+                return None, nonce
             hd = json.loads(raw.decode("utf-8"))
             if not isinstance(hd, dict) or hd.get("simulated") is True:
-                return None, None
+                return None, nonce
+            return hd, nonce
     except Exception:  # noqa: BLE001
+        return None, nonce
+
+
+def _health_proof_valid(hd: dict, nonce: str) -> bool:
+    """Verifie la preuve HMAC emise par le vrai bridge (empeche qu'un imposteur local recoive le jeton)."""
+    token = _load_api_token()
+    if len(token) < 16:
+        return False
+    proof = hd.get("proof")
+    if not isinstance(proof, str) or not proof:
+        return False
+    expected = _bridge_health_proof(token, nonce, str(hd.get("appId") or ""), str(hd.get("service") or ""))
+    return hmac.compare_digest(proof, expected)
+
+
+def _bridge_outbound_headers() -> dict[str, str]:
+    """En-tetes serveur -> bridge : le jeton vient du stockage local du backend, jamais de la requete entrante."""
+    headers = {"Content-Type": "application/json"}
+    token = _load_api_token()
+    if token:
+        headers[API_AUTH_HEADER] = token
+    return headers
+
+
+def _probe_session_port(
+    port: int,
+    expected_app_id: str,
+    expected_service: str,
+) -> tuple[dict | None, dict | None]:
+    hd, health_nonce = _fetch_bridge_health(port)
+    if hd is None:
         return None, None
 
     got_app_id = str(hd.get("appId") or "")
     got_service = str(hd.get("service") or "")
     if got_app_id != expected_app_id or got_service != expected_service:
         return None, {"port": port, "appId": got_app_id, "service": got_service}
+
+    # Identite publicitaire (appId/service) non prouvee : aucun jeton n'est transmis a ce port.
+    proof_ok = _health_proof_valid(hd, health_nonce)
 
     target = str(hd.get("target") or "")
     session = {
@@ -754,61 +796,62 @@ def _probe_session_port(
         "windowTitle": str(hd.get("windowTitle") or ""),
         "isForeground": bool(hd.get("isForeground")),
         "lastActivityUtcMs": int(hd.get("lastActivityUtcMs") or 0),
-        "authFailed": False,
+        "authFailed": not proof_ok,
         "activeDocument": None,
         "activeIdentity": "",
         "documents": [],
     }
 
-    docs_req = urllib.request.Request(
-        f"http://127.0.0.1:{port}/api/v1/documents",
-        headers=forwarded_headers,
-        method="GET",
-    )
-    try:
-        with _urlopen_local(docs_req, timeout=0.9) as dresp:
-            if dresp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() == "application/json":
-                draw = dresp.read(MAX_PROXY_RESPONSE_BYTES + 1)
-                if len(draw) <= MAX_PROXY_RESPONSE_BYTES:
-                    dd = json.loads(draw.decode("utf-8"))
-                    if isinstance(dd, dict) and dd.get("simulated") is not True:
-                        raw_docs = dd.get("documents") if isinstance(dd.get("documents"), list) else []
-                        docs = []
-                        active_doc = str(dd.get("activeDocument") or "") or None
-                        active_identity = str(dd.get("activeIdentity") or "")
-                        for item in raw_docs:
-                            if not isinstance(item, dict):
-                                continue
-                            is_active = bool(item.get("isActive"))
-                            name = str(item.get("name") or "")
-                            ident = str(item.get("identity") or "")
-                            if is_active and not active_doc and name:
-                                active_doc = name
-                            if is_active and not active_identity and ident:
-                                active_identity = ident
-                            docs.append({
-                                "name": name,
-                                "path": str(item.get("path") or ""),
-                                "identity": ident,
-                                "isReadOnly": bool(item.get("isReadOnly")),
-                                "isActive": is_active,
-                            })
-                        session["documents"] = docs
-                        session["activeDocument"] = active_doc
-                        session["activeIdentity"] = active_identity
-                        if "isForeground" in dd:
-                            session["isForeground"] = bool(dd["isForeground"])
-                        if dd.get("lastActivityUtcMs"):
-                            session["lastActivityUtcMs"] = int(dd["lastActivityUtcMs"])
-                        if dd.get("exePath") and not session["exePath"]:
-                            session["exePath"] = str(dd["exePath"])
-                        if dd.get("windowTitle") and not session["windowTitle"]:
-                            session["windowTitle"] = str(dd["windowTitle"])
-    except urllib.error.HTTPError as err:
-        if err.code == 401:
-            session["authFailed"] = True
-    except Exception:  # noqa: BLE001
-        pass
+    if proof_ok:
+        docs_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/v1/documents",
+            headers=_bridge_outbound_headers(),
+            method="GET",
+        )
+        try:
+            with _urlopen_local(docs_req, timeout=0.9) as dresp:
+                if dresp.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() == "application/json":
+                    draw = dresp.read(MAX_PROXY_RESPONSE_BYTES + 1)
+                    if len(draw) <= MAX_PROXY_RESPONSE_BYTES:
+                        dd = json.loads(draw.decode("utf-8"))
+                        if isinstance(dd, dict) and dd.get("simulated") is not True:
+                            raw_docs = dd.get("documents") if isinstance(dd.get("documents"), list) else []
+                            docs = []
+                            active_doc = str(dd.get("activeDocument") or "") or None
+                            active_identity = str(dd.get("activeIdentity") or "")
+                            for item in raw_docs:
+                                if not isinstance(item, dict):
+                                    continue
+                                is_active = bool(item.get("isActive"))
+                                name = str(item.get("name") or "")
+                                ident = str(item.get("identity") or "")
+                                if is_active and not active_doc and name:
+                                    active_doc = name
+                                if is_active and not active_identity and ident:
+                                    active_identity = ident
+                                docs.append({
+                                    "name": name,
+                                    "path": str(item.get("path") or ""),
+                                    "identity": ident,
+                                    "isReadOnly": bool(item.get("isReadOnly")),
+                                    "isActive": is_active,
+                                })
+                            session["documents"] = docs
+                            session["activeDocument"] = active_doc
+                            session["activeIdentity"] = active_identity
+                            if "isForeground" in dd:
+                                session["isForeground"] = bool(dd["isForeground"])
+                            if dd.get("lastActivityUtcMs"):
+                                session["lastActivityUtcMs"] = int(dd["lastActivityUtcMs"])
+                            if dd.get("exePath") and not session["exePath"]:
+                                session["exePath"] = str(dd["exePath"])
+                            if dd.get("windowTitle") and not session["windowTitle"]:
+                                session["windowTitle"] = str(dd["windowTitle"])
+        except urllib.error.HTTPError as err:
+            if err.code == 401:
+                session["authFailed"] = True
+        except Exception:  # noqa: BLE001
+            pass
 
     return session, None
 
@@ -822,10 +865,6 @@ def discover_bridge_sessions():
     expected_app_id = request.args.get("expectedAppId", _get_runtime_cfg("app_id", "KJL_APP_ID", DEFAULT_APP_ID))
     expected_service = request.args.get("expectedService", _get_runtime_cfg("bundle_name", "KJL_BUNDLE_NAME", DEFAULT_BUNDLE_NAME))
     force_refresh = str(request.args.get("force", "")).lower() in {"1", "true", "yes"}
-    forwarded_headers = {"Content-Type": "application/json"}
-    for hdr_name, hdr_val in request.headers.items():
-        if re.match(r"^X-KJL-[A-Za-z0-9-]{2,40}$", hdr_name, re.IGNORECASE) and hdr_name.lower() != "x-kjl-token":
-            forwarded_headers[hdr_name] = hdr_val
 
     port_set: list[int] = list(range(bridge_port, min(65536, bridge_port + BRIDGE_PORT_SPAN)))
     for extra_port in _read_registered_session_ports(expected_app_id, expected_service):
@@ -836,7 +875,7 @@ def discover_bridge_sessions():
     conflicts = []
     with ThreadPoolExecutor(max_workers=min(10, len(port_set) or 1)) as pool:
         for sess, conflict in pool.map(
-            lambda p: _probe_session_port(p, expected_app_id, expected_service, forwarded_headers),
+            lambda p: _probe_session_port(p, expected_app_id, expected_service),
             port_set,
         ):
             if sess is not None:
@@ -1085,14 +1124,24 @@ def proxy_to_autocad(subpath: str):
     path = ("/" + subpath.lstrip("/")).rstrip("/") or "/"
     if path not in PROXY_ROUTES.get(request.method or "", set()):
         return jsonify({"ok": False, "error": "Route bridge non autorisée.", "code": "PROXY_ROUTE_FORBIDDEN"}), 404
+
+    # Verification d'identite par defi HMAC avant tout transfert de requete/jeton :
+    # un processus local imposteur sur un port de la plage ne recoit jamais le secret.
+    expected_app_id = expected_app_id or _get_runtime_cfg("app_id", "KJL_APP_ID", DEFAULT_APP_ID)
+    expected_service = expected_service or _get_runtime_cfg("bundle_name", "KJL_BUNDLE_NAME", DEFAULT_BUNDLE_NAME)
+    health, health_nonce = _fetch_bridge_health(port)
+    if health is None:
+        return jsonify({"ok": False, "error": f"Bridge AutoCAD injoignable sur le port {port} (sonde /health)."}), 502
+    got_app_id = str(health.get("appId") or "")
+    got_service = str(health.get("service") or "")
+    if got_app_id != expected_app_id or got_service != expected_service or not _health_proof_valid(health, health_nonce):
+        return jsonify({"ok": False, "error": "Identité du bridge non vérifiée (appId/service/preuve HMAC invalides)."}), 502
+
     extra_qs = urllib.parse.urlencode([
         (k, v) for k, v in request.args.items() if k not in {"port", "expectedAppId", "expectedService"}
     ])
     url = f"http://127.0.0.1:{port}{path}" + (f"?{extra_qs}" if extra_qs else "")
-    headers = {"Content-Type": "application/json"}
-    for hdr_name, hdr_val in request.headers.items():
-        if re.match(r"^X-KJL-[A-Za-z0-9-]{2,40}$", hdr_name, re.IGNORECASE) and hdr_name.lower() != "x-kjl-token":
-            headers[hdr_name] = hdr_val
+    headers = _bridge_outbound_headers()
     body = request.get_data() if request.method == "POST" else None
     req = urllib.request.Request(url, data=body, headers=headers, method=request.method)
     try:

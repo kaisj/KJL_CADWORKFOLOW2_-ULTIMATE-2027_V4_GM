@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -160,6 +161,30 @@ namespace KJL.AutomationStudio.Bridge.Tests
                     Assert(r.Item1 == 200, "HTTP " + r.Item1);
                     var d = BridgeJson.ParseObject(r.Item3);
                     Assert(Convert.ToString(d["nonce"]) == nonce, "nonce non echo");
+                });
+
+                run("TCP_Health_Proof_Hmac_With_Nonce", () =>
+                {
+                    string nonce = "n" + Guid.NewGuid().ToString("N");
+                    var r = RawHttp(port, "GET", "/health?nonce=" + nonce, null, null);
+                    Assert(r.Item1 == 200, "HTTP " + r.Item1);
+                    var d = BridgeJson.ParseObject(r.Item3);
+                    string proof = d.ContainsKey("proof") ? Convert.ToString(d["proof"]) : "";
+                    Assert(Convert.ToString(d["nonce"]) == nonce, "nonce health non echo");
+                    string message = "kjl-bridge-proof-v1|" + nonce + "|" + BridgeRuntimeInfo.DefaultAppId + "|" + BridgeRuntimeInfo.DefaultServiceName;
+                    using (var hmac = new HMACSHA256(new UTF8Encoding(false).GetBytes("secret_kjl_12345")))
+                    {
+                        byte[] hash = hmac.ComputeHash(new UTF8Encoding(false).GetBytes(message));
+                        var sb = new StringBuilder();
+                        for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+                        Assert(proof == sb.ToString(), "preuve HMAC /health incorrecte");
+                    }
+                    var noNonce = RawHttp(port, "GET", "/health", null, null);
+                    var dn = BridgeJson.ParseObject(noNonce.Item3);
+                    Assert(!dn.ContainsKey("proof"), "pas de preuve sans nonce");
+                    var wrongLength = RawHttp(port, "GET", "/health?nonce=" + new string('a', 200), null, null);
+                    var dw = BridgeJson.ParseObject(wrongLength.Item3);
+                    Assert(!dw.ContainsKey("proof"), "nonce trop long doit etre ignore");
                 });
 
                 run("TCP_Auth_401_Without_Or_Wrong_Token", () =>

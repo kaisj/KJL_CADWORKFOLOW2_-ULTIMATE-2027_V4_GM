@@ -303,7 +303,8 @@ function startVite() {
     cwd: ROOT,
     env: {
       ...process.env,
-      VITE_KJL_API_TOKEN: API_TOKEN,
+      // Jeton injecté dans le client uniquement si Vite écoute strictement en loopback.
+      ...(['127.0.0.1', 'localhost', '::1'].includes(VITE_HOST) ? { VITE_KJL_API_TOKEN: API_TOKEN } : {}),
       VITE_KJL_ALLOWED_ORIGINS: ALLOWED_ORIGINS,
     },
     stdio: ['ignore', 'pipe', 'pipe'],

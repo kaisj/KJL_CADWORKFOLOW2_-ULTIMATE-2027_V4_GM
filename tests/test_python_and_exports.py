@@ -80,6 +80,34 @@ class TestRealPythonWorker(unittest.TestCase):
                 self.assertFalse(report["ok"])
                 self.assertIn(report["error"]["code"], {"SECURITY_VIOLATION", "SCRIPT_ERROR"})
 
+    def test_evasions_ast_par_identifiants_refusees(self):
+        samples = [
+            "match entities[0]:\n    case int(__class__=c):\n        result = c",
+            "match entities[0]:\n    case {**__rest}:\n        result = 1",
+            "def f(getattr):\n    return getattr\nresult = f(1)",
+            "def _f():\n    return 1\nresult = 1",
+            "result = (lambda _x: 0)(1)",
+            "try:\n    result = 1 / 0\nexcept ZeroDivisionError as _e:\n    result = 0",
+            "result = len(entities, __class__=1)",
+            "from math import sqrt as _s\nresult = 1",
+            "match entities[0]:\n    case [x, *_rest]:\n        result = x",
+        ]
+        for code in samples:
+            with self.subTest(code=code):
+                report = run_python_script(code, ENTITIES)
+                self.assertFalse(report["ok"], f"code accepte a tort : {code!r}")
+                self.assertEqual(report["error"]["code"], "SECURITY_VIOLATION")
+
+    def test_match_case_legitime_accepte(self):
+        report = run_python_script(
+            "match len(entities):\n"
+            "    case 2:\n        result = 'deux'\n"
+            "    case other:\n        result = f'{other}'\n",
+            ENTITIES,
+        )
+        self.assertTrue(report["ok"], report)
+        self.assertEqual(report["result"], "deux")
+
     def test_sortie_non_json_refusee(self):
         report = run_python_script("result = {1, 2, 3}", [])
         self.assertFalse(report["ok"])

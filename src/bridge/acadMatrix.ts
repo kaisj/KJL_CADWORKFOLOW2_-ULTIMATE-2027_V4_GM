@@ -505,29 +505,43 @@ export function generateBridgeConfigJson(settings: BridgeSettings): string {
   }, null, 2);
 }
 
+/** Échappe une valeur pour une chaîne PowerShell entre guillemets doubles (empêche toute injection de commande). */
+function psDoubleQuoted(value: unknown): string {
+  return String(value ?? '')
+    .replace(/\r?\n/g, ' ')
+    .replace(/`/g, '``')
+    .replace(/"/g, '`"')
+    .replace(/\$/g, '`$');
+}
+
 export function generatePowerShellCommand(settings: BridgeSettings, selectedYears: number[], verifyOnly = false): string {
-  const years = [...selectedYears].sort((a, b) => a - b).join(',');
+  const years = [...selectedYears].filter(y => Number.isInteger(y)).sort((a, b) => a - b).join(',');
+  const q = (value: unknown) => `"${psDoubleQuoted(value)}"`;
+  const port = Number.isInteger(Number(settings.port)) ? Math.trunc(Number(settings.port)) : 5280;
   const parts = [
     '.\\scripts\\Build-Verify-Deploy-Bridge.ps1',
-    `-Targets "${years || '2026'}"`,
-    `-Strategy ${settings.strategy}`,
-    `-SdkMode ${settings.sdkMode}`,
-    `-Configuration ${settings.configuration}`,
-    `-Scope ${settings.scope}`,
-    `-BundleName "${settings.bundleName}"`,
-    `-AppId "${settings.appId}"`,
-    `-CommandGroup "${settings.commandGroup}"`,
-    `-CommandPrefix "${settings.commandPrefix}"`,
-    `-AuthHeader "${settings.authHeader}"`,
-    `-ProductCode "${settings.productCode}"`,
-    `-UpgradeCode "${settings.upgradeCode}"`,
-    `-AppVersion "${settings.appVersion}"`,
-    `-Port ${settings.port}`,
-    `-AllowedOrigins "${sanitizeAllowedOrigins(settings.allowedOrigins).join(',')}"`,
+    `-Targets ${q(years || '2026')}`,
+    `-Strategy ${q(settings.strategy)}`,
+    `-SdkMode ${q(settings.sdkMode)}`,
+    `-Configuration ${q(settings.configuration)}`,
+    `-Scope ${q(settings.scope)}`,
+    `-BundleName ${q(settings.bundleName)}`,
+    `-AppId ${q(settings.appId)}`,
+    `-CommandGroup ${q(settings.commandGroup)}`,
+    `-CommandPrefix ${q(settings.commandPrefix)}`,
+    `-AuthHeader ${q(settings.authHeader)}`,
+    `-ProductCode ${q(settings.productCode)}`,
+    `-UpgradeCode ${q(settings.upgradeCode)}`,
+    `-AppVersion ${q(settings.appVersion)}`,
+    `-Port ${port}`,
+    `-AllowedOrigins ${q(sanitizeAllowedOrigins(settings.allowedOrigins).join(','))}`,
   ];
-  if (settings.scope === 'Custom') parts.push(`-CustomPluginsDir "${settings.customPluginsDir}"`);
-  if (settings.authToken) parts.push(`-RequireToken -AuthToken "${settings.authToken}"`);
-  if (settings.certThumbprint.trim()) parts.push(`-CertThumbprint "${settings.certThumbprint.trim()}"`);
+  if (settings.scope === 'Custom') parts.push(`-CustomPluginsDir ${q(settings.customPluginsDir)}`);
+  if (settings.authToken) {
+    // Le jeton n'est jamais écrit dans la commande : lu à l'exécution depuis l'environnement ou le stockage local.
+    parts.push(`-RequireToken -AuthToken $(if ($env:KJL_BRIDGE_AUTH_TOKEN) { $env:KJL_BRIDGE_AUTH_TOKEN } else { (Get-Content -LiteralPath (Join-Path $env:LOCALAPPDATA 'KJLAutomationStudio\\local-api-token') -Raw).Trim() })`);
+  }
+  if (settings.certThumbprint.trim()) parts.push(`-CertThumbprint ${q(settings.certThumbprint.trim())}`);
   if (verifyOnly) parts.push('-VerifyOnly');
   return parts.join(' ');
 }

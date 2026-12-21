@@ -107,8 +107,14 @@ export function BridgeStudio({
   ]);
   const buildLogRef = useRef<HTMLDivElement>(null);
 
+  const maskSecrets = (text: string) => (
+    settings.authToken && settings.authToken.length >= 8
+      ? text.split(settings.authToken).join('<jeton-masqué>')
+      : text
+  );
+
   const pushLine = (text: string, kind: BuildLine['kind'] = 'info') => {
-    setBuildLog(prev => [...prev.slice(-240), { id: uid(), kind, text }]);
+    setBuildLog(prev => [...prev.slice(-240), { id: uid(), kind, text: maskSecrets(text) }]);
   };
 
   useEffect(() => {
@@ -1127,7 +1133,7 @@ export function BridgeStudio({
               <div className="flex flex-wrap items-center gap-2 px-3 py-2 bg-[#0d1526] border-b border-slate-800">
                 <Terminal size={13} className="text-cyan-300" />
                 <span className="text-[11px] font-bold text-slate-200">Sortie MSBuild / Pipeline</span>
-                <span className="text-[10px] font-mono text-slate-500 truncate flex-1">{psCmdDeploy}</span>
+                <span className="text-[10px] font-mono text-slate-500 truncate flex-1">{maskSecrets(psCmdDeploy)}</span>
                 <button className={btnGhost + ' !py-1 !px-2 !text-[10.5px]'} onClick={() => copyText(psCmdDeploy, 'Commande PowerShell')}><Copy size={11} /> Copier PS1</button>
                 <button className={btnGhost + ' !py-1 !px-2 !text-[10.5px]'} onClick={() => setBuildLog([])}>Vider</button>
               </div>

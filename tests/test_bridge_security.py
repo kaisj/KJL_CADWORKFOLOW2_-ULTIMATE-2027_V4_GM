@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "backend"))
@@ -62,6 +63,35 @@ class TestBridgeApiSecurity(unittest.TestCase):
     @staticmethod
     def auth_headers(origin: str = GOOD_ORIGIN, token: str = TEST_TOKEN):
         return {"Origin": origin, bd.API_AUTH_HEADER: token}
+
+    @staticmethod
+    def request_nonce(req) -> str:
+        return (parse_qs(urlsplit(req.full_url).query).get("nonce") or [""])[0]
+
+    @classmethod
+    def health_response(cls, req, app_id: str = None, service: str = None, *, extra: dict | None = None,
+                        with_proof: bool = True, proof_override: str | None = None) -> "FakeResponse":
+        app_id = bd.DEFAULT_APP_ID if app_id is None else app_id
+        service = bd.DEFAULT_BUNDLE_NAME if service is None else service
+        nonce = cls.request_nonce(req)
+        payload = {
+            "ok": True, "simulated": False, "appId": app_id, "service": service,
+            "version": "3.0.0", "target": "R25.1 (2026 / net8.0-windows)", "pid": 1001,
+            "isForeground": False, "lastActivityUtcMs": 1000,
+        }
+        if extra:
+            payload.update(extra)
+        if nonce and with_proof:
+            payload["nonce"] = nonce
+            payload["proof"] = proof_override if proof_override is not None else bd._bridge_health_proof(TEST_TOKEN, nonce, app_id, service)
+        return FakeResponse(json.dumps(payload).encode())
+
+    @staticmethod
+    def request_has_token(req) -> bool:
+        for name, value in req.header_items():
+            if name.lower() in {bd.API_AUTH_HEADER.lower(), "x-kjl-token"} and TEST_TOKEN in str(value):
+                return True
+        return False
 
     def test_ping_est_public_mais_refuse_les_origines_par_prefixe(self):
         ok = self.client.get("/api/bridge/ping", headers={"Origin": GOOD_ORIGIN})
@@ -130,7 +160,7 @@ class TestBridgeApiSecurity(unittest.TestCase):
         sess2_health = FakeResponse(json.dumps({
             "ok": True, "simulated": False, "appId": bd.DEFAULT_APP_ID, "service": bd.DEFAULT_BUNDLE_NAME,
         }).encode())
-        with mock.patch.object(bd.urllib.request, "urlopen", return_value=sess2_health):
+        with mock.patch.object(bd.urllib.request, "urlopen", side_effect=lambda req, timeout=0: self.health_response(req)):
             sess2 = self.client.get("/api/bridge/proxy/health?port=5281", headers=self.auth_headers())
         self.assertEqual(sess2.status_code, 200)
 
@@ -140,27 +170,25 @@ class TestBridgeApiSecurity(unittest.TestCase):
 
         def fake_urlopen(req, timeout=0):
             url = req.full_url
-            if url == "http://127.0.0.1:5280/health":
-                return FakeResponse(json.dumps({
-                    "ok": True, "simulated": False, "appId": bd.DEFAULT_APP_ID, "service": bd.DEFAULT_BUNDLE_NAME,
+            if url.startswith("http://127.0.0.1:5280/health"):
+                return self.health_response(req, extra={
                     "version": "3.0.0", "target": "R25.1 (2026 / net8.0-windows)", "pid": 1001, "isForeground": False, "lastActivityUtcMs": 1000,
-                }).encode())
+                })
             if url == "http://127.0.0.1:5280/api/v1/documents":
                 return FakeResponse(json.dumps({
                     "ok": True, "simulated": False, "activeDocument": "PLAN_2026.dwg",
                     "documents": [{"name": "PLAN_2026.dwg", "path": "C:\\P\\PLAN_2026.dwg", "identity": "ID26", "isActive": True}],
                 }).encode())
-            if url == "http://127.0.0.1:5281/health":
-                return FakeResponse(json.dumps({
-                    "ok": True, "simulated": False, "appId": bd.DEFAULT_APP_ID, "service": bd.DEFAULT_BUNDLE_NAME,
+            if url.startswith("http://127.0.0.1:5281/health"):
+                return self.health_response(req, extra={
                     "version": "3.0.0", "target": "R26.0 (2027 / net10.0-windows)", "pid": 2002, "isForeground": True, "lastActivityUtcMs": 2000,
-                }).encode())
+                })
             if url == "http://127.0.0.1:5281/api/v1/documents":
                 return FakeResponse(json.dumps({
                     "ok": True, "simulated": False, "activeDocument": "CHANTIER_2027.dwg",
                     "documents": [{"name": "CHANTIER_2027.dwg", "path": "C:\\P\\CHANTIER_2027.dwg", "identity": "ID27", "isActive": True}],
                 }).encode())
-            if url == "http://127.0.0.1:5282/health":
+            if url.startswith("http://127.0.0.1:5282/health"):
                 return FakeResponse(json.dumps({
                     "ok": True, "simulated": False, "appId": "autre-plugin", "service": "AutreBridge",
                 }).encode())
@@ -195,26 +223,88 @@ class TestBridgeApiSecurity(unittest.TestCase):
         self.assertEqual(response.status_code, 502)
 
     def test_proxy_accepte_un_vrai_health_json(self):
-        health = FakeResponse(json.dumps({
-            "ok": True,
-            "simulated": False,
-            "appId": bd.DEFAULT_APP_ID,
-            "service": bd.DEFAULT_BUNDLE_NAME,
-        }).encode())
-        with mock.patch.object(bd.urllib.request, "urlopen", return_value=health):
+        with mock.patch.object(bd.urllib.request, "urlopen", side_effect=lambda req, timeout=0: self.health_response(req)):
             response = self.client.get("/api/bridge/proxy/health?port=5280", headers=self.auth_headers())
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.get_json()["ok"])
 
-        custom = FakeResponse(json.dumps({
-            "ok": True, "simulated": False, "appId": "kjl-custom", "service": "KJLCustom",
-        }).encode())
-        with mock.patch.object(bd.urllib.request, "urlopen", return_value=custom):
-            response = self.client.get(
+        with mock.patch.object(bd.urllib.request, "urlopen", side_effect=lambda req, timeout=0: self.health_response(req, "kjl-custom", "KJLCustom")):
+            custom = self.client.get(
                 "/api/bridge/proxy/health?port=5280&expectedAppId=kjl-custom&expectedService=KJLCustom",
                 headers=self.auth_headers(),
             )
-        self.assertEqual(response.status_code, 200)
+        self.assertEqual(custom.status_code, 200)
+
+    def test_proxy_ne_transmet_jamais_le_jeton_a_un_imposteur(self):
+        seen = []
+
+        def impostor(req, timeout=0):
+            seen.append(req)
+            # L'imposteur connait appId/service publics mais ne peut pas forger la preuve HMAC.
+            return self.health_response(req, with_proof=False)
+
+        with mock.patch.object(bd.urllib.request, "urlopen", side_effect=impostor):
+            response = self.client.post(
+                "/api/bridge/proxy/api/v1/layers?port=5280",
+                json={"action": "state", "layer": "0"},
+                headers=self.auth_headers(),
+            )
+        self.assertEqual(response.status_code, 502)
+        self.assertTrue(seen, "la sonde /health doit avoir lieu")
+        for req in seen:
+            self.assertIn("/health?nonce=", req.full_url, "aucune route metier ne doit etre appelee chez l'imposteur")
+            self.assertFalse(self.request_has_token(req), "le jeton ne doit jamais etre transmis a un port non prouve")
+
+        forged = []
+        with mock.patch.object(bd.urllib.request, "urlopen", side_effect=lambda req, timeout=0: forged.append(req) or self.health_response(req, proof_override="00" * 32)):
+            response2 = self.client.post(
+                "/api/bridge/proxy/api/v1/layers?port=5280",
+                json={"action": "state", "layer": "0"},
+                headers=self.auth_headers(),
+            )
+        self.assertEqual(response2.status_code, 502)
+        for req in forged:
+            self.assertIn("/health?nonce=", req.full_url)
+            self.assertFalse(self.request_has_token(req))
+
+    def test_sessions_ne_transmet_pas_le_jeton_a_un_imposteur(self):
+        seen = []
+
+        def fake_urlopen(req, timeout=0):
+            url = req.full_url
+            seen.append(req)
+            if url.startswith("http://127.0.0.1:5280/health"):
+                return self.health_response(req, with_proof=False)  # imposteur : bonne identite, preuve absente
+            if url.startswith("http://127.0.0.1:5280/api/v1/documents"):
+                raise AssertionError("documents ne doit jamais etre appele chez un imposteur")
+            if url.startswith("http://127.0.0.1:5281/health"):
+                return self.health_response(req, extra={"pid": 2002, "target": "R26.0 (2027 / net10.0-windows)"})
+            if url == "http://127.0.0.1:5281/api/v1/documents":
+                return FakeResponse(json.dumps({
+                    "ok": True, "simulated": False, "activeDocument": "LEGIT.dwg",
+                    "documents": [{"name": "LEGIT.dwg", "path": "C:\\P\\LEGIT.dwg", "identity": "IDL", "isActive": True}],
+                }).encode())
+            raise OSError("connection refused")
+
+        running = [{"pid": 1001, "name": "acad", "path": r"C:\Program Files\Autodesk\AutoCAD 2026\acad.exe", "title": "AutoCAD 2026"}]
+        installed = []
+        with mock.patch.object(bd, "_get_running_acad_processes", return_value=running), \
+             mock.patch.object(bd, "_get_cached_installed_versions", return_value=installed), \
+             mock.patch.object(bd.urllib.request, "urlopen", side_effect=fake_urlopen):
+            res = self.client.get("/api/bridge/sessions", headers=self.auth_headers())
+        self.assertEqual(res.status_code, 200)
+        body = res.get_json()
+        by_port = {s["port"]: s for s in body["sessions"]}
+        self.assertIn(5280, by_port)
+        self.assertTrue(by_port[5280]["authFailed"], "un imposteur doit etre marque authFailed")
+        self.assertEqual(by_port[5280]["documents"], [])
+        self.assertIn(5281, by_port)
+        self.assertFalse(by_port[5281]["authFailed"])
+        self.assertEqual(by_port[5281]["activeDocument"], "LEGIT.dwg")
+        for req in seen:
+            if "/api/v1/documents" in req.full_url:
+                self.assertIn(":5281/", req.full_url)
+                self.assertNotIn(":5280/", req.full_url)
 
     def test_python_endpoint_execute_reellement(self):
         response = self.client.post("/api/bridge/python/execute", json={
@@ -258,7 +348,7 @@ class TestBridgeApiSecurity(unittest.TestCase):
         self.assertIn(bad_file.status_code, (400, 503))
 
         docs_resp = FakeResponse(json.dumps({"ok": True, "simulated": False, "count": 1, "names": ["A.dwg"]}).encode())
-        with mock.patch.object(bd.urllib.request, "urlopen", return_value=docs_resp):
+        with mock.patch.object(bd.urllib.request, "urlopen", side_effect=lambda req, timeout=0: self.health_response(req) if "/health?nonce=" in req.full_url else docs_resp):
             proxied = self.client.get("/api/bridge/proxy/api/v1/documents?port=5280", headers=self.auth_headers())
         self.assertEqual(proxied.status_code, 200)
         self.assertEqual(proxied.get_json()["names"], ["A.dwg"])
@@ -304,11 +394,10 @@ class TestBridgeApiSecurity(unittest.TestCase):
 
         def fake_urlopen(req, timeout=0):
             url = req.full_url
-            if url == "http://127.0.0.1:5400/health":
-                return FakeResponse(json.dumps({
-                    "ok": True, "simulated": False, "appId": bd.DEFAULT_APP_ID, "service": bd.DEFAULT_BUNDLE_NAME,
+            if url.startswith("http://127.0.0.1:5400/health"):
+                return self.health_response(req, extra={
                     "version": "3.0.0", "target": "R24.3 (2024 / net48)", "pid": os.getpid(), "isForeground": True, "lastActivityUtcMs": 3000,
-                }).encode())
+                })
             if url == "http://127.0.0.1:5400/api/v1/documents":
                 return FakeResponse(json.dumps({
                     "ok": True, "simulated": False, "activeDocument": "LOT_A.dwg",

@@ -14,7 +14,7 @@ export default defineConfig({
   server: {
     host: process.env.VITE_HOST || "127.0.0.1",
     port: 3000,
-    allowedHosts: ["localhost", "127.0.0.1", ".e2b.app"],
+    allowedHosts: ["localhost", "127.0.0.1"],
     watch: {
       // Les artefacts .NET sont supprimés/reconstruits pendant le pipeline et peuvent être verrouillés sous Windows.
       ignored: [

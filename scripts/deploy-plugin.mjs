@@ -6,7 +6,7 @@
  *   npm run deploy:plugin -- --targets 2026        → uniquement AutoCAD 2026
  *   npm run deploy:plugin -- --verify-only         → compile + vérifie SANS toucher à ApplicationPlugins
  *   npm run deploy:plugin -- --scope AllUsers      → déploiement machine (admin requis)
- *   npm run deploy:plugin:tests                    → les 19 tests TCP/HTTP C# (dotnet run)
+ *   npm run deploy:plugin:tests                    → les 20 tests TCP/HTTP C# (dotnet run)
  *   npm run plugin:verify-live -- --port 5280      → les 12 sondes HTTP réelles contre AutoCAD
  *   npm run deploy:plugin -- --rollback            → restaure la dernière sauvegarde
  *
@@ -64,7 +64,7 @@ ${bold('Options principales')}
   --json-report <fichier>   Exporte le rapport des gates
 
 ${bold('Modes hors-Windows (tests réels disponibles partout)')}
-  --tests-only              Exécute les 19 tests TCP/HTTP C# (dotnet requis)
+  --tests-only              Exécute les 20 tests TCP/HTTP C# (dotnet requis)
   --verify-live             Exécute les 12 sondes HTTP réelles (python3 requis)
   --inventory               Inventaire AutoCAD + conflits plugins (python3 requis)
 
@@ -144,7 +144,7 @@ async function runWindowsPipeline() {
 async function runCSharpTests() {
   const dotnet = which('dotnet');
   if (!dotnet) {
-    line('tests', red, 'dotnet CLI introuvable — installez .NET SDK 8.0 ou 10.0 pour exécuter les 19 tests TCP/HTTP C#.');
+    line('tests', red, 'dotnet CLI introuvable — installez .NET SDK 8.0 ou 10.0 pour exécuter les 20 tests TCP/HTTP C#.');
     return 2;
   }
   const proj = path.join('autocad_plugin', 'KJLAutomationStudioBridge.Tests', 'KJLAutomationStudioBridge.Tests.csproj');
@@ -152,7 +152,7 @@ async function runCSharpTests() {
     line('tests', red, `Projet de test introuvable : ${proj}`);
     return 2;
   }
-  line('tests', cyan, bold(`dotnet run --project ${proj} -c Release (19 tests TCP/HTTP réels)`));
+  line('tests', cyan, bold(`dotnet run --project ${proj} -c Release (20 tests TCP/HTTP réels)`));
   return streamChild(dotnet, ['run', '--project', proj, '-c', 'Release', '--nologo']);
 }
 

@@ -35,7 +35,7 @@ const imp = (f) => import(pathToFileURL(path.join(outdir, f)).href);
 const { NODE_CATALOG, INITIAL_ENTITIES, INITIAL_LAYERS } = await imp('catalog.js');
 const { BRICK_CATALOG, makeBrick, applyBricksToEntities, compileBricksToBridgeOptions, compileBricksToPipelinePayload, formatAcadPrompt, getRecommendedBricks } = await imp('bricks.js');
 const { executeNodeAsync, topoSort } = await imp('engine.js');
-const { ACAD_RELEASES, DEFAULT_BRIDGE_SETTINGS, DEFAULT_APP_ID, DEFAULT_BUNDLE_NAME, DEFAULT_AUTH_HEADER, migrateLegacyBridgeSettings, resolveBuildUnits, generatePackageContentsXml, generateBridgeConfigJson, DEFAULT_COMMANDS } = await imp('bridge/acadMatrix.js');
+const { ACAD_RELEASES, DEFAULT_BRIDGE_SETTINGS, DEFAULT_APP_ID, DEFAULT_BUNDLE_NAME, DEFAULT_AUTH_HEADER, migrateLegacyBridgeSettings, resolveBuildUnits, generatePackageContentsXml, generateBridgeConfigJson, generatePowerShellCommand, DEFAULT_COMMANDS } = await imp('bridge/acadMatrix.js');
 const { discoverLiveSessions, switchLiveSessionDocument, syncDocumentFromLiveBridge, callStudioBridge } = await imp('bridge/bridgeClient.js');
 const { inspectPeBinary } = await imp('bridge/peInspector.js');
 const { runRealBridgeTestSuite } = await imp('bridge/realBridgeVerifier.js');
@@ -179,10 +179,31 @@ try {
     const viteConfig = fs.readFileSync('vite.config.ts', 'utf8');
     assert.ok(viteConfig.includes('"**/obj/**"'), 'Vite doit ignorer les artefacts .NET obj');
     assert.ok(viteConfig.includes('"**/*.assets.cache"'), 'Vite doit ignorer les caches MSBuild verrouillés');
-    assert.ok(viteConfig.includes('allowedHosts: ["localhost", "127.0.0.1", ".e2b.app"]'), 'Vite doit restreindre les hosts autorisés');
+    assert.ok(viteConfig.includes('allowedHosts: ["localhost", "127.0.0.1"]'), 'Vite doit restreindre les hosts autorisés au loopback');
     assert.ok(!viteConfig.includes('allowedHosts: true'), 'Vite ne doit pas accepter tous les Host headers');
     const packageJson = JSON.parse(fs.readFileSync('package.json', 'utf8'));
     assert.equal(packageJson.devDependencies.vite, '7.3.8', 'Vite doit rester sur la version corrigée');
+    assert.ok(!String(packageJson.scripts['dev:frontend'] || '').includes('0.0.0.0'), 'dev:frontend ne doit pas écouter sur 0.0.0.0');
+  });
+
+  await test('Commande PowerShell : jeton jamais exposé + échappement des paramètres', () => {
+    const secret = 'kjl_super_secret_0123456789abcdef0123456789abcdef';
+    const settings = {
+      ...DEFAULT_BRIDGE_SETTINGS,
+      authToken: secret,
+      scope: 'Custom',
+      customPluginsDir: 'C:\\evil$(x)"y',
+      bundleName: 'Bridge"; Remove-Item -Recurse C:\\ #',
+    };
+    const cmd = generatePowerShellCommand(settings, [2026, 2025], true);
+    assert.ok(!cmd.includes(secret), 'le jeton littéral ne doit jamais apparaître dans la commande');
+    assert.ok(cmd.includes('-RequireToken -AuthToken $(if ($env:KJL_BRIDGE_AUTH_TOKEN)'), 'le jeton doit être lu à l’exécution (env ou stockage local)');
+    assert.ok(cmd.includes('-Targets "2025,2026"'), 'années triées attendues');
+    assert.ok(cmd.includes('"Bridge`"; Remove-Item -Recurse C:\\ #"'), 'les guillemets doivent être échappés dans BundleName');
+    assert.ok(cmd.includes('-CustomPluginsDir "C:\\evil`$(x)`"y"'), 'les caractères $ et " doivent être échappés');
+    assert.ok(cmd.endsWith('-VerifyOnly'), 'flag verifyOnly attendu');
+    const noToken = generatePowerShellCommand({ ...DEFAULT_BRIDGE_SETTINGS, authToken: '' }, [2026], false);
+    assert.ok(!noToken.includes('-RequireToken'), 'sans jeton configuré, pas de -RequireToken');
   });
 
   await test('Inspecteur binaire PE32+ / CLR / SHA-256 réel', async () => {

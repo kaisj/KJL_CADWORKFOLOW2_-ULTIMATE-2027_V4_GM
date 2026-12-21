@@ -140,6 +140,14 @@ class LimitedBuffer(io.StringIO):
         return super().write(value)
 
 
+def _identifier_forbidden(name: str | None) -> str | None:
+    if not name:
+        return None
+    if name.startswith("_") or name in BANNED_NAMES:
+        return name
+    return None
+
+
 def validate_code(code: str) -> ast.Module:
     if len(code) > MAX_CODE_CHARS:
         raise SecurityViolation(f"Code trop long ({len(code)} > {MAX_CODE_CHARS} caractères).")
@@ -150,15 +158,56 @@ def validate_code(code: str) -> ast.Module:
     nodes = list(ast.walk(tree))
     if len(nodes) > MAX_AST_NODES:
         raise SecurityViolation("Code trop complexe pour le worker.")
+    match_as = getattr(ast, "MatchAs", None)
+    match_star = getattr(ast, "MatchStar", None)
+    match_mapping = getattr(ast, "MatchMapping", None)
+    match_class = getattr(ast, "MatchClass", None)
+    type_var = getattr(ast, "TypeVar", None)
+    param_spec = getattr(ast, "ParamSpec", None)
+    type_var_tuple = getattr(ast, "TypeVarTuple", None)
     for node in nodes:
         if isinstance(node, (ast.ClassDef, ast.AsyncFunctionDef, ast.Await, ast.Global, ast.Nonlocal)):
             raise SecurityViolation(f"Construction interdite : {type(node).__name__}.")
         if isinstance(node, ast.Name):
-            if node.id.startswith("_") or node.id in BANNED_NAMES:
+            if _identifier_forbidden(node.id):
                 raise SecurityViolation(f"Nom interdit : {node.id}.")
         elif isinstance(node, ast.Attribute):
             if node.attr.startswith("_") or node.attr in BANNED_ATTRIBUTES:
                 raise SecurityViolation(f"Attribut interdit : {node.attr}.")
+        elif isinstance(node, ast.arg):
+            if _identifier_forbidden(node.arg):
+                raise SecurityViolation(f"Paramètre interdit : {node.arg}.")
+        elif isinstance(node, ast.FunctionDef):
+            if _identifier_forbidden(node.name):
+                raise SecurityViolation(f"Nom de fonction interdit : {node.name}.")
+        elif isinstance(node, ast.keyword):
+            if _identifier_forbidden(node.arg):
+                raise SecurityViolation(f"Argument nommé interdit : {node.arg}.")
+        elif isinstance(node, ast.ExceptHandler):
+            if _identifier_forbidden(node.name):
+                raise SecurityViolation(f"Variable d'exception interdite : {node.name}.")
+        elif match_as is not None and isinstance(node, match_as):
+            if _identifier_forbidden(node.name):
+                raise SecurityViolation(f"Capture de motif interdite : {node.name}.")
+        elif match_star is not None and isinstance(node, match_star):
+            if _identifier_forbidden(node.name):
+                raise SecurityViolation(f"Capture de motif interdite : {node.name}.")
+        elif match_mapping is not None and isinstance(node, match_mapping):
+            if _identifier_forbidden(node.rest):
+                raise SecurityViolation(f"Capture de motif interdite : {node.rest}.")
+        elif match_class is not None and isinstance(node, match_class):
+            for attr_name in node.kwd_attrs:
+                if _identifier_forbidden(attr_name):
+                    raise SecurityViolation(f"Attribut de motif interdit : {attr_name}.")
+        elif type_var is not None and isinstance(node, type_var):
+            if _identifier_forbidden(getattr(node, "name", None)):
+                raise SecurityViolation(f"Paramètre de type interdit : {node.name}.")
+        elif param_spec is not None and isinstance(node, param_spec):
+            if _identifier_forbidden(getattr(node, "name", None)):
+                raise SecurityViolation(f"Paramètre de type interdit : {node.name}.")
+        elif type_var_tuple is not None and isinstance(node, type_var_tuple):
+            if _identifier_forbidden(getattr(node, "name", None)):
+                raise SecurityViolation(f"Paramètre de type interdit : {node.name}.")
         elif isinstance(node, ast.Import):
             for alias in node.names:
                 if "." in alias.name or alias.name not in ALLOWED_IMPORTS:

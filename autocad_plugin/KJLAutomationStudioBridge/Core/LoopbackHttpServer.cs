@@ -1,9 +1,11 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -295,7 +297,11 @@ namespace KJL.AutomationStudio.Bridge.Core
 
             if (m == "GET" && path == "/health")
             {
-                return new Dictionary<string, object>
+                // Preuve HMAC(token, nonce) : permet au backend de verifier l'identite reelle du bridge
+                // avant de lui transmettre le jeton (un processus local imposteur ne peut pas la forger).
+                string healthNonce = query.ContainsKey("nonce") ? query["nonce"] : "";
+                bool withProof = healthNonce.Length > 0 && healthNonce.Length <= 128 && !string.IsNullOrWhiteSpace(_config.AuthToken);
+                var health = new Dictionary<string, object>
                 {
                     { "ok", true },
                     { "simulated", false },
@@ -324,6 +330,12 @@ namespace KJL.AutomationStudio.Bridge.Core
                     { "requireToken", _config.RequireToken },
                     { "timestampUtc", DateTime.UtcNow }
                 };
+                if (withProof)
+                {
+                    health["nonce"] = healthNonce;
+                    health["proof"] = ComputeHealthProof(_config.AuthToken, healthNonce, _config.AppId, BridgeRuntimeInfo.ServiceName);
+                }
+                return health;
             }
 
             if (m == "GET" && path == "/api/v1/ping")
@@ -488,6 +500,20 @@ namespace KJL.AutomationStudio.Bridge.Core
                 dict[k] = v;
             }
             return dict;
+        }
+
+        private const string HealthProofContext = "kjl-bridge-proof-v1";
+
+        private static string ComputeHealthProof(string token, string nonce, string appId, string service)
+        {
+            string message = HealthProofContext + "|" + nonce + "|" + (appId ?? "") + "|" + (service ?? "");
+            using (var hmac = new HMACSHA256(Utf8NoBom.GetBytes(token ?? "")))
+            {
+                byte[] hash = hmac.ComputeHash(Utf8NoBom.GetBytes(message));
+                var sb = new StringBuilder(hash.Length * 2);
+                for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2", CultureInfo.InvariantCulture));
+                return sb.ToString();
+            }
         }
 
         private static bool FixedTimeEquals(string a, string b)
