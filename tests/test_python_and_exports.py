@@ -147,6 +147,18 @@ class TestRealXlsxExport(unittest.TestCase):
         with self.assertRaises(ValueError):
             build_xlsx([{"name": "X", "rows": []}], "../../rapport.xlsx")
 
+    def test_entetes_neutralises_contre_injection_formules(self):
+        header = '=HYPERLINK("https://evil.example")'
+        content, _, _ = build_xlsx([
+            {"name": "Entetes", "rows": [{header: "valeur", "Layer": "STRUCTURE"}]},
+        ], "entetes.xlsx")
+        workbook = load_workbook(io.BytesIO(content), data_only=False)
+        cell = workbook["Entetes"]["A1"]
+        self.assertEqual(cell.data_type, "s")
+        self.assertTrue(str(cell.value).startswith("'="))
+        self.assertTrue(cell.font.bold)
+        workbook.close()
+
     def test_lecture_cellule_openpyxl_et_confinement(self):
         rows = [{"Handle": "A1", "Layer": "STRUCTURE", "Length": 10}]
         res = read_xlsx_cell("B2", rows=rows)

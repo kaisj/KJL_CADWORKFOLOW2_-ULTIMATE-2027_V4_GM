@@ -36,7 +36,7 @@ const { NODE_CATALOG, INITIAL_ENTITIES, INITIAL_LAYERS } = await imp('catalog.js
 const { BRICK_CATALOG, makeBrick, applyBricksToEntities, compileBricksToBridgeOptions, compileBricksToPipelinePayload, formatAcadPrompt, getRecommendedBricks } = await imp('bricks.js');
 const { executeNodeAsync, topoSort } = await imp('engine.js');
 const { ACAD_RELEASES, DEFAULT_BRIDGE_SETTINGS, DEFAULT_APP_ID, DEFAULT_BUNDLE_NAME, DEFAULT_AUTH_HEADER, migrateLegacyBridgeSettings, resolveBuildUnits, generatePackageContentsXml, generateBridgeConfigJson, generatePowerShellCommand, DEFAULT_COMMANDS } = await imp('bridge/acadMatrix.js');
-const { discoverLiveSessions, switchLiveSessionDocument, syncDocumentFromLiveBridge, callStudioBridge } = await imp('bridge/bridgeClient.js');
+const { discoverLiveSessions, switchLiveSessionDocument, syncDocumentFromLiveBridge, callStudioBridge, downloadXlsxFromBackend, sanitizeXlsxFilename } = await imp('bridge/bridgeClient.js');
 const { inspectPeBinary } = await imp('bridge/peInspector.js');
 const { runRealBridgeTestSuite } = await imp('bridge/realBridgeVerifier.js');
 const { analyzeSources, runVerificationGates, EMPTY_FAULTS, sha256Hex } = await imp('bridge/verifier.js');
@@ -427,6 +427,64 @@ try {
       assert.equal(received[1].token, 'kjl_test_secret_123');
     } finally {
       await new Promise(resolve => srv.close(resolve));
+    }
+  });
+
+  await test('Nom XLSX assaini et téléchargement réel via downloadXlsxFromBackend', async () => {
+    assert.equal(sanitizeXlsxFilename('Rapport final.xlsx'), 'Rapport_final.xlsx');
+    assert.equal(sanitizeXlsxFilename('Plan R+2.xlsx'), 'Plan_R_2.xlsx');
+    assert.equal(sanitizeXlsxFilename('Été_R+2.xlsx'), 'Ete_R_2.xlsx');
+    assert.equal(sanitizeXlsxFilename('C:\\Rapports\\Rapport final.xlsx'), 'Rapport_final.xlsx');
+    assert.equal(sanitizeXlsxFilename(''), 'kjl_export.xlsx');
+    assert.ok(sanitizeXlsxFilename('a'.repeat(120) + '.xlsx').length <= 80);
+
+    const received = [];
+    const payloadBytes = new Uint8Array([0x50, 0x4B, 0x03, 0x04, 1, 2, 3]);
+    const srv = http.createServer((req, res) => {
+      let raw = '';
+      req.on('data', chunk => { raw += chunk; });
+      req.on('end', () => {
+        received.push({ url: req.url, token: req.headers[DEFAULT_AUTH_HEADER.toLowerCase()], body: raw });
+        res.writeHead(200, {
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          'Content-Length': payloadBytes.length,
+          'X-KJL-Rows-Exported': '2',
+        });
+        res.end(Buffer.from(payloadBytes));
+      });
+    });
+    await new Promise(resolve => srv.listen(0, '127.0.0.1', resolve));
+    const port = srv.address().port;
+    const prevDocument = globalThis.document;
+    const prevCreate = URL.createObjectURL;
+    const prevRevoke = URL.revokeObjectURL;
+    const prevSetTimeout = globalThis.setTimeout;
+    let clicked = null;
+    let capturedBlob = null;
+    globalThis.document = {
+      createElement: () => ({ href: '', download: '', click() { clicked = { download: this.download, href: this.href }; }, remove() {} }),
+      body: { appendChild() {} },
+    };
+    URL.createObjectURL = (blob) => { capturedBlob = blob; return 'blob:kjl-test'; };
+    URL.revokeObjectURL = () => {};
+    globalThis.setTimeout = (fn, ms, ...args) => (ms === 1000 ? 0 : prevSetTimeout(fn, ms, ...args));
+    try {
+      const cfg = { ...DEFAULT_BRIDGE_SETTINGS, runMode: 'live', flaskPort: port, authToken: 'kjl_test_secret_123' };
+      const res = await downloadXlsxFromBackend(cfg, [{ name: 'Inventaire', rows: [{ Handle: 'A1' }] }], 'Plan R+2.xlsx');
+      assert.equal(res.ok, true);
+      assert.equal(res.rows, 2);
+      assert.equal(res.filename, 'Plan_R_2.xlsx');
+      assert.equal(JSON.parse(received[0].body).filename, 'Plan_R_2.xlsx');
+      assert.equal(received[0].url, '/api/bridge/export/xlsx');
+      assert.equal(received[0].token, 'kjl_test_secret_123');
+      assert.equal(clicked.download, 'Plan_R_2.xlsx');
+      assert.deepEqual([...new Uint8Array(await capturedBlob.arrayBuffer())], [...payloadBytes]);
+    } finally {
+      await new Promise(resolve => srv.close(resolve));
+      globalThis.document = prevDocument;
+      URL.createObjectURL = prevCreate;
+      URL.revokeObjectURL = prevRevoke;
+      globalThis.setTimeout = prevSetTimeout;
     }
   });
 

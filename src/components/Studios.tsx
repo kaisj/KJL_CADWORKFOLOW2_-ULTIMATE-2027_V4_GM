@@ -2201,7 +2201,7 @@ export function ExcelStudio({
     setExporting(true);
     const result = await downloadXlsxFromBackend(settings, sheets, xlsxFilename);
     setExporting(false);
-    if (result.ok) log(`Classeur XLSX réel généré via OpenPyXL : ${xlsxFilename} — ${result.rows} lignes, ${sheets.length} feuilles`, 'success');
+    if (result.ok) log(`Classeur XLSX réel généré via OpenPyXL : ${result.filename || xlsxFilename} — ${result.rows} lignes, ${sheets.length} feuilles`, 'success');
     else log(`Export XLSX impossible : ${result.error}`, 'error');
   };
 

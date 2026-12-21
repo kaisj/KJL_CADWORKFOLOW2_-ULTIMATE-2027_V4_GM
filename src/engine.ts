@@ -5,7 +5,7 @@ import {
   makeBrick,
 } from './bricks';
 import type { BridgeSettings } from './bridge/acadMatrix';
-import { BridgeCallResult, callFlaskDeployer, callLiveEndpoint, downloadXlsxFromBackend, mapDtoToCadEnt } from './bridge/bridgeClient';
+import { BridgeCallResult, callFlaskDeployer, callLiveEndpoint, downloadXlsxFromBackend, mapDtoToCadEnt, sanitizeXlsxFilename } from './bridge/bridgeClient';
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import { hasWildcard, matchesAnyCadPattern } from './utils/cadPattern';
 import type { LiveBlockRow } from './bridge/bridgeClient';
@@ -205,14 +205,14 @@ async function tryExecuteLive(
   if (id === 'xl.export') {
     const rows = buildExcelRows(inp, firstEnts);
     const rawName = String(inp.path || 'inventaire_R+2.xlsx').split(/[\\/]/).pop() || 'inventaire_R+2.xlsx';
-    const finalName = withNoOverwrite(rawName, bricks);
+    const finalName = sanitizeXlsxFilename(withNoOverwrite(rawName, bricks));
     const table = { __type: 'DataTable', rows };
     if (ctx.simulation) {
       return { outputs: { table, rows: rows.length, workbook: `${finalName} (aperçu — aucun fichier téléchargé)`, simulation: true }, source: 'live-flask' };
     }
     const result = await downloadXlsxFromBackend(settings, [{ name: 'Inventaire', rows }], finalName);
     if (!result.ok) throw new Error(`[XLSX RÉEL] ${result.error || 'Export impossible'}`);
-    return { outputs: { table, rows: result.rows ?? rows.length, workbook: finalName, downloaded: true, simulated: false }, source: 'live-flask' };
+    return { outputs: { table, rows: result.rows ?? rows.length, workbook: result.filename || finalName, downloaded: true, simulated: false }, source: 'live-flask' };
   }
   if (id === 'xl.readCell') {
     const filename = String(prm.filename || inp.path || '').trim();

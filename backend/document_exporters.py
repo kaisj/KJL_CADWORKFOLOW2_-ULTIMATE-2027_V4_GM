@@ -76,7 +76,7 @@ def build_xlsx(sheets: list[dict], filename: str) -> tuple[bytes, str, int]:
         if len(columns) > MAX_COLUMNS:
             raise ValueError(f"Trop de colonnes dans {clean_name} ({len(columns)} > {MAX_COLUMNS}).")
         for col_index, label in enumerate(columns, 1):
-            cell = ws.cell(row=1, column=col_index, value=label[:MAX_CELL_CHARS])
+            cell = ws.cell(row=1, column=col_index, value=_cell_value(label))
             cell.font = Font(bold=True)
         for row_index, row in enumerate(rows, 2):
             for col_index, label in enumerate(columns, 1):

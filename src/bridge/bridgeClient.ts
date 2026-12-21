@@ -364,19 +364,32 @@ export interface XlsxSheetPayload {
   rows: Record<string, string | number>[];
 }
 
+/** Assainit le nom du classeur attendu par l'endpoint (ASCII sûr, extension .xlsx, 80 caractères max). */
+export function sanitizeXlsxFilename(raw: string): string {
+  const base = String(raw || '').split(/[\\/]/).pop() || '';
+  const stem = base
+    .replace(/\.xlsx$/i, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^A-Za-z0-9_.-]+/g, '_')
+    .replace(/^[._-]+|[._-]+$/g, '');
+  return `${(stem || 'kjl_export').slice(0, 75)}.xlsx`;
+}
+
 /** Génère un vrai classeur via OpenPyXL puis déclenche son téléchargement dans le navigateur. */
 export async function downloadXlsxFromBackend(
   settings: BridgeSettings,
   sheets: XlsxSheetPayload[],
   filename: string,
-): Promise<{ ok: boolean; error?: string; rows?: number }> {
+): Promise<{ ok: boolean; error?: string; rows?: number; filename?: string }> {
+  const safeFilename = sanitizeXlsxFilename(filename);
   const ctrl = new AbortController();
   const timer = globalThis.setTimeout(() => ctrl.abort(), 30000);
   try {
     const resp = await fetch(`http://127.0.0.1:${settings.flaskPort}/api/bridge/export/xlsx`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', [DEFAULT_AUTH_HEADER]: settings.authToken },
-      body: JSON.stringify({ sheets, filename }),
+      body: JSON.stringify({ sheets, filename: safeFilename }),
       signal: ctrl.signal,
       cache: 'no-store',
     });
@@ -389,12 +402,12 @@ export async function downloadXlsxFromBackend(
     const url = URL.createObjectURL(blob);
     const anchor = document.createElement('a');
     anchor.href = url;
-    anchor.download = filename.toLowerCase().endsWith('.xlsx') ? filename : `${filename}.xlsx`;
+    anchor.download = safeFilename;
     document.body.appendChild(anchor);
     anchor.click();
     anchor.remove();
     globalThis.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    return { ok: true, rows: Number(resp.headers.get('X-KJL-Rows-Exported') || 0) };
+    return { ok: true, rows: Number(resp.headers.get('X-KJL-Rows-Exported') || 0), filename: safeFilename };
   } catch (err) {
     return { ok: false, error: err instanceof Error ? err.message : 'Export XLSX impossible.' };
   } finally {
