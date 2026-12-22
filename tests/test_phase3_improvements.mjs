@@ -29,6 +29,8 @@ await esbuild.build({
     'src/utils/blockOptions.ts',
     'src/utils/cadPattern.ts',
     'src/utils/sequenceChain.ts',
+    'src/utils/catalogService.ts',
+    'src/utils/nodeHelp.ts',
   ],
   outdir,
   bundle: true,
@@ -43,6 +45,9 @@ const { executeNode, executeNodeAsync, topoSort } = await imp('engine.js');
 const blockOpts = await imp('utils/blockOptions.js');
 const cadPat = await imp('utils/cadPattern.js');
 const seqChain = await imp('utils/sequenceChain.js');
+const catalogSvcMod = await imp('utils/catalogService.js');
+const { CatalogService, catalogService, validateParamDef } = catalogSvcMod;
+const nodeHelp = await imp('utils/nodeHelp.js');
 const { DEFAULT_BRIDGE_SETTINGS } = await imp('bridge/acadMatrix.js');
 const { analyzeSources } = await imp('bridge/verifier.js');
 const qa = await imp('utils/qaEngine.js');
@@ -979,6 +984,148 @@ try {
     assert.ok(helpSrc.includes("id: 'renommage-bloc-selectionne'"), 'un guide d’aide doit documenter le template');
     const bridgeSrc = fs.readFileSync('src/bridge/bridgeClient.ts', 'utf8');
     assert.ok(bridgeSrc.includes("path: '/api/v1/blocks/rename-selected'"), 'le client bridge doit lister l’endpoint rename-selected');
+  });
+
+  await test('Phase 1 catalogue : variantes typées, validateurs, CatalogService et non-régression des défauts', async () => {
+    const catSrc = fs.readFileSync('src/catalog.ts', 'utf8');
+    assert.ok(catSrc.includes('export type ParamValue') && catSrc.includes('export interface ParamValidatorDef') && catSrc.includes('export interface NodeVariantDef'), 'catalog.ts doit exposer les types de variantes et validateurs');
+    assert.ok(catSrc.includes('validator?: ParamValidatorDef') && catSrc.includes('variants?: NodeVariantDef[]'), 'ParamDef/NodeDef doivent accepter validateurs et variantes optionnels');
+
+    // 1. Intégrité complète du catalogue : défauts valides, variantes uniques et surcharges existantes
+    const integrity = catalogService.validateCatalog();
+    assert.equal(integrity.ok, true, `catalogue invalide : ${integrity.issues.map(i => i.message).join(' | ')}`);
+    assert.ok(catalogService.all().length >= cat.NODE_CATALOG.length, 'le service doit exposer tout le catalogue');
+
+    // 2. Variantes déclarées et résolution défauts → variante → surcharges
+    assert.ok(catalogService.getVariants('sel.interactive').some(v => v.id === 'all' && v.overrides.selectionMode === 'Tout le dessin (ALL automatique)'));
+    assert.ok(catalogService.getVariants('block.renameSelected').some(v => v.id === 'poteaux' && v.overrides.prefix === 'POT-' && v.overrides.padding === 3));
+    assert.ok(catalogService.getVariants('geo.lineIntersections').length >= 3 && catalogService.getVariants('create.table').length >= 3 && catalogService.getVariants('create.blocksAtPoints').length >= 3 && catalogService.getVariants('pipe.guard').length >= 3);
+
+    const defaults = catalogService.resolveParams('block.renameSelected');
+    assert.deepEqual(defaults, { prefix: 'BLOC-', suffix: '', start: 1, padding: 2, scale: 1, rotation: 0, offsetX: 0, offsetY: 0 });
+    const poteaux = catalogService.resolveParams('block.renameSelected', { variantId: 'poteaux' });
+    assert.equal(poteaux.prefix, 'POT-');
+    assert.equal(poteaux.padding, 3);
+    assert.equal(poteaux.scale, 1, 'la variante ne doit pas casser les autres défauts');
+    const overridden = catalogService.resolveParams('block.renameSelected', { variantId: 'poteaux', overrides: { padding: 4, suffix: '-Z' } });
+    assert.equal(overridden.prefix, 'POT-');
+    assert.equal(overridden.padding, 4);
+    assert.equal(overridden.suffix, '-Z');
+    assert.equal(catalogService.findMatchingVariant('block.renameSelected', poteaux)?.id, 'poteaux');
+    assert.equal(catalogService.findMatchingVariant('block.renameSelected', overridden), undefined, 'des paramètres personnalisés ne correspondent à aucune variante');
+    assert.equal(catalogService.resolveParams('block.renameSelected', { variantId: 'variante-inexistante' }).prefix, 'BLOC-', 'variante inconnue : les défauts restent intacts');
+
+    // 3. Validation par défaut : tous les défauts des nœuds déclarés passent
+    for (const node of cat.NODE_CATALOG) {
+      if (!(node.params || []).length) continue;
+      const res = catalogService.validateNodeParams(node.id, catalogService.getDefaultParams(node.id));
+      assert.equal(res.ok, true, `défauts invalides pour ${node.id} : ${res.issues.map(i => i.message).join(' | ')}`);
+    }
+
+    // 4. Erreurs typées : bornes, entier, type, option, requis, longueur
+    const badScale = catalogService.validateNodeParams('block.renameSelected', { ...defaults, scale: 0, padding: 5.5, start: -1 });
+    assert.equal(badScale.ok, false);
+    assert.ok(badScale.issues.some(i => i.code === 'exclusive-min' && i.paramKey === 'scale' && /strictement supérieur/.test(i.message)));
+    assert.ok(badScale.issues.some(i => i.code === 'integer' && i.paramKey === 'padding'));
+    assert.ok(badScale.issues.some(i => i.code === 'min' && i.paramKey === 'start'));
+    const badSelect = catalogService.validateParams('sel.interactive', { message: 'OK', selectionMode: 'Mode inconnu' });
+    assert.ok(badSelect.issues.some(i => i.code === 'option' && i.paramKey === 'selectionMode'));
+    const requiredMsg = catalogService.validateParams('sel.interactive', { message: '   ', selectionMode: 'Tout le dessin (ALL automatique)' });
+    assert.ok(requiredMsg.issues.some(i => i.code === 'required' && i.paramKey === 'message'));
+    const tooLong = catalogService.validateParams('block.renameSelected', { ...defaults, prefix: 'X'.repeat(40) });
+    assert.ok(tooLong.issues.some(i => i.code === 'max-length' && i.paramKey === 'prefix'));
+    const badType = catalogService.validateParams('create.blocksAtPoints', { scale: '2', rotation: 0 });
+    assert.ok(badType.issues.some(i => i.code === 'type' && i.paramKey === 'scale'));
+    const badDecimals = catalogService.validateParams('geo.lineIntersections', { tolerance: 0.001, decimals: 12 });
+    assert.ok(badDecimals.issues.some(i => i.code === 'max' && i.paramKey === 'decimals'));
+    const unknownVariant = catalogService.validateParams('block.renameSelected', defaults, { variantId: 'nope' });
+    assert.ok(unknownVariant.issues.some(i => i.code === 'unknown-variant'));
+    const unknownNode = catalogService.validateParams('node.inconnu', {});
+    assert.equal(unknownNode.ok, false);
+    assert.equal(unknownNode.issues[0].code, 'unknown-node');
+    const strictUnknown = catalogService.validateParams('block.renameSelected', { ...defaults, surchargeInconnue: 1 }, { strict: true });
+    assert.ok(strictUnknown.issues.some(i => i.code === 'unknown-param' && i.paramKey === 'surchargeInconnue'));
+
+    // 5. Validateur autonome : motif regex personnalisé
+    const patternParam = { key: 'code', label: 'Code', type: 'text', def: 'PT-12', validator: { pattern: '^[A-Z]{2}-\\d+$', patternMessage: 'Format attendu : XX-123.' } };
+    assert.equal(validateParamDef(patternParam, 'PT-12').length, 0);
+    const patternIssue = validateParamDef(patternParam, 'pt-12');
+    assert.equal(patternIssue[0].code, 'pattern');
+    assert.equal(patternIssue[0].message, 'Format attendu : XX-123.');
+
+    // 6. Contrôle d’intégrité d’un catalogue volontairement défectueux
+    const badSvc = new CatalogService([{
+      id: 'x', code: 'X', name: 'Test', cat: 'core', desc: '', ins: [], outs: [],
+      params: [{ key: 'n', label: 'N', type: 'number', def: 1, validator: { min: 0, integer: true } }],
+      variants: [
+        { id: 'v', label: 'V1', overrides: { missing: 1, n: -2 } },
+        { id: 'v', label: 'V2', overrides: { n: 2 } },
+      ],
+    }]);
+    const badIntegrity = badSvc.validateCatalog();
+    assert.equal(badIntegrity.ok, false);
+    const badCodes = badIntegrity.issues.map(i => i.code);
+    assert.ok(badCodes.includes('variant-override') && badCodes.includes('min') && badCodes.includes('duplicate-variant'));
+
+    // 7. Recherche : accents, catégorie, moteur, limite
+    const searchRenommer = catalogService.search('renommer blocs');
+    assert.ok(searchRenommer.some(n => n.id === 'block.renameSelected'));
+    const searchPoteaux = catalogService.search('poteaux');
+    assert.ok(searchPoteaux.some(n => n.id === 'geo.lineIntersections') && searchPoteaux.some(n => n.id === 'block.renameSelected'), 'la recherche doit couvrir les variantes');
+    const searchAccent = catalogService.search('selection interactive');
+    assert.ok(searchAccent.some(n => n.id === 'sel.interactive'));
+    const onlySelection = catalogService.search('', { category: 'selection' });
+    assert.ok(onlySelection.length > 0 && onlySelection.every(n => n.cat === 'selection'));
+    const onlyCore = catalogService.search('', { engine: 'Core', limit: 3 });
+    assert.ok(onlyCore.length > 0 && onlyCore.length <= 3 && onlyCore.every(n => n.engine === 'Core'));
+
+    // 8. Intégration UI : sélecteur de variante et affichage des erreurs dans l’inspecteur
+    const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+    assert.ok(appSrc.includes("from './utils/catalogService'") && appSrc.includes('findMatchingVariant') && appSrc.includes('const applyVariant'), 'App.tsx doit utiliser CatalogService pour les variantes');
+    assert.ok(appSrc.includes('Variante</span>') && appSrc.includes('applyVariant(selected.id') && appSrc.includes('selIssueByKey'), 'l’inspecteur doit proposer la variante et afficher les erreurs');
+    assert.ok(appSrc.includes('pushHistory();') && appSrc.includes('params: { ...n.params, ...variant.overrides }'), 'appliquer une variante doit être annulable et préserver les autres paramètres');
+
+    // 9. Non-régression : template renommage blocs exécuté avec les défauts résolus par le service
+    const mkNode = (id, defId, params = {}) => ({ id, defId, x: 0, y: 0, params, bricks: [], state: 'idle', outputs: {}, inputs: {} });
+    const src = mkNode('src', 'sel.all');
+    src.outputs = { selection: { __type: 'SelectionSet', entities: cat.INITIAL_ENTITIES, count: cat.INITIAL_ENTITIES.length } };
+    const rename = mkNode('rn', 'block.renameSelected', catalogService.resolveParams('block.renameSelected'));
+    const res = executeNode(rename, [{ id: 'e', from: 'src', fromPort: 'selection', to: 'rn', toPort: 'entities' }], new Map([['src', src], ['rn', rename]]), { entities: cat.INITIAL_ENTITIES, layers: cat.INITIAL_LAYERS, simulation: true });
+    assert.equal(res.table.rows[0]['Nouveau nom'], 'BLOC-01');
+    assert.ok(res.count > 0);
+  });
+
+  await test('Aide au survol des nœuds : descriptions de ports, note multi-sorties et overlay', () => {
+    const geo = cat.nodeDef('geo.lineIntersections');
+    const points = geo.outs.find(p => p.name === 'points');
+    assert.ok(points && points.desc, 'les sorties du nœud d’intersections doivent être documentées');
+    assert.match(nodeHelp.describePort(geo, 'out', points), /intersection/i);
+    assert.match(nodeHelp.describePort(cat.nodeDef('block.renameSelected'), 'in', cat.nodeDef('block.renameSelected').ins[0]), /blocs/i);
+
+    const fakeDef = {
+      id: 'x', code: 'X', name: 'Nœud test', cat: 'core', desc: '', ins: [{ name: 'document', type: 'CadDocument' }],
+      outs: [{ name: 'document', type: 'CadDocument' }, { name: 'portInconnu', type: 'String' }],
+    };
+    assert.equal(nodeHelp.describePort(fakeDef, 'in', fakeDef.ins[0]), 'Document AutoCAD avec lequel travailler.');
+    assert.equal(nodeHelp.describePort(fakeDef, 'out', fakeDef.outs[1]), 'Texte produit par « Nœud test ».');
+    assert.ok(nodeHelp.multipleOutputsHint(geo)?.includes('Plusieurs sorties'), 'les sorties multiples doivent être expliquées');
+    assert.equal(nodeHelp.multipleOutputsHint(fakeDef) !== null, true);
+    assert.equal(nodeHelp.multipleOutputsHint(cat.nodeDef('doc.active')), null, 'une sortie unique ne déclenche pas la note multi-sorties');
+    assert.equal(nodeHelp.multipleOutputsHint({ ...fakeDef, outs: [fakeDef.outs[0]] }), null);
+
+    const helpSrc = fs.readFileSync('src/components/NodeHoverHelp.tsx', 'utf8');
+    assert.ok(helpSrc.includes('describePort') && helpSrc.includes('multipleOutputsHint') && helpSrc.includes('data-multi-outputs'));
+    assert.ok(helpSrc.includes('pointer-events-none') && helpSrc.includes('role="tooltip"'));
+    assert.ok(helpSrc.includes('createPortal'), 'l’infobulle doit être portée hors du canvas transformé');
+
+    const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+    assert.ok(appSrc.includes("from './components/NodeHoverHelp'") && appSrc.includes('<NodeHoverHelp'));
+    assert.ok(appSrc.includes('scheduleHoverHelp') && appSrc.includes('hideHoverHelp') && appSrc.includes('onMouseEnter={e => scheduleHoverHelp(e, n.id)}'));
+    assert.ok(appSrc.includes('onMouseLeave={hideHoverHelp}'), 'l’infobulle doit se fermer quand la souris quitte le nœud');
+    assert.ok(appSrc.includes('const hoverHelpTimerRef = useRef<number | null>(null)') && appSrc.includes('hideHoverHelp();'), 'App.tsx doit gérer le timer et masquer l’infobulle');
+    assert.ok(/startNodeDrag[\s\S]{0,400}hideHoverHelp\(\)/.test(appSrc), 'le drag doit masquer l’infobulle');
+    assert.ok(appSrc.includes('if (hoverHelpTimerRef.current !== null) window.clearTimeout(hoverHelpTimerRef.current)'), 'le timer doit être nettoyé au démontage');
+    assert.ok(appSrc.includes('[draggingId, view.x, view.y, view.k]'), 'l’infobulle doit se masquer au drag et au zoom/pan');
   });
 
   console.log(`\n✓ Tous les tests Phase 3 ont réussi (${passed}/${passed}).\n`);

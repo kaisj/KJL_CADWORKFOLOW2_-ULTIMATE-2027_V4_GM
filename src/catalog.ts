@@ -13,17 +13,37 @@ export const TYPE_COLORS: Record<string, string> = {
   ExcelWorkbook: '#4ade80', FilePath: '#94a3b8', JSON: '#94a3b8', Null: '#64748b', Any: '#e2e8f0',
 };
 
-export interface PortDef { name: string; type: DataType; def?: string | number | boolean; required?: boolean }
+export type ParamValue = string | number | boolean;
+export interface PortDef { name: string; type: DataType; def?: ParamValue; required?: boolean; desc?: string }
+export interface ParamValidatorDef {
+  required?: boolean;
+  min?: number;
+  max?: number;
+  exclusiveMin?: number;
+  exclusiveMax?: number;
+  integer?: boolean;
+  minLength?: number;
+  maxLength?: number;
+  pattern?: string;
+  patternMessage?: string;
+}
 export interface ParamDef {
   key: string;
   label: string;
   type: 'text' | 'number' | 'select' | 'bool' | 'textarea' | 'block' | 'layer' | 'etype' | 'layerList' | 'etypeList' | 'mark';
-  def: string | number | boolean;
+  def: ParamValue;
   options?: string[];
+  validator?: ParamValidatorDef;
+}
+export interface NodeVariantDef {
+  id: string;
+  label: string;
+  description?: string;
+  overrides: Record<string, ParamValue>;
 }
 export interface NodeDef {
   id: string; code: string; name: string; cat: string; desc: string;
-  ins: PortDef[]; outs: PortDef[]; params?: ParamDef[]; destructive?: boolean; engine: 'AutoCAD' | 'Python' | 'C#' | 'Excel' | 'Core';
+  ins: PortDef[]; outs: PortDef[]; params?: ParamDef[]; variants?: NodeVariantDef[]; destructive?: boolean; engine: 'AutoCAD' | 'Python' | 'C#' | 'Excel' | 'Core';
 }
 
 export const CATEGORIES: { id: string; label: string; color: string }[] = [
@@ -47,12 +67,21 @@ export const CATEGORIES: { id: string; label: string; color: string }[] = [
 export const catColor = (id: string) => CATEGORIES.find(c => c.id === id)?.color || '#94a3b8';
 export const catLabel = (id: string) => CATEGORIES.find(c => c.id === id)?.label || id;
 
-const P = (name: string, type: DataType, def?: string | number | boolean, required?: boolean): PortDef => ({ name, type, def, required });
-const par = (key: string, label: string, type: ParamDef['type'], def: string | number | boolean, options?: string[]): ParamDef => ({ key, label, type, def, options });
+const P = (name: string, type: DataType, def?: ParamValue, required?: boolean, desc?: string): PortDef => (
+  desc ? { name, type, def, required, desc } : { name, type, def, required }
+);
+const par = (key: string, label: string, type: ParamDef['type'], def: ParamValue, options?: string[], validator?: ParamValidatorDef): ParamDef => {
+  const p: ParamDef = { key, label, type, def, options };
+  if (validator) p.validator = validator;
+  return p;
+};
+const V = (id: string, label: string, overrides: Record<string, ParamValue>, description?: string): NodeVariantDef => (
+  description ? { id, label, description, overrides } : { id, label, overrides }
+);
 
 export const NODE_CATALOG: NodeDef[] = [
   // DOCUMENT
-  { id: 'doc.active', code: 'Document.Active', name: 'Document actif', cat: 'document', engine: 'AutoCAD', desc: 'Récupère le DWG actif via le connecteur AutoCAD (handle + identité document, jamais d’ObjectId persistant).', ins: [], outs: [P('document', 'CadDocument')] },
+  { id: 'doc.active', code: 'Document.Active', name: 'Document actif', cat: 'document', engine: 'AutoCAD', desc: 'Récupère le DWG actif via le connecteur AutoCAD (handle + identité document, jamais d’ObjectId persistant).', ins: [], outs: [P('document', 'CadDocument', undefined, undefined, 'Référence du document DWG actif, point de départ des nœuds AutoCAD.')] },
   { id: 'doc.list', code: 'Document.OpenDocuments', name: 'Documents ouverts', cat: 'document', engine: 'AutoCAD', desc: 'Liste tous les DWG ouverts dans la session AutoCAD.', ins: [], outs: [P('documents', 'List')] },
   { id: 'doc.info', code: 'Document.Information', name: 'Informations DWG', cat: 'document', engine: 'AutoCAD', desc: 'Nom, chemin, unités, limites, espace actif, variables système.', ins: [P('document', 'CadDocument')], outs: [P('info', 'Dictionary')] },
   { id: 'doc.units', code: 'Document.Units', name: 'Unités du dessin', cat: 'document', engine: 'AutoCAD', desc: 'Unité INSUNITS du document actif (mm, m, inch…).', ins: [P('document', 'CadDocument')], outs: [P('units', 'String')] },
@@ -63,9 +92,15 @@ export const NODE_CATALOG: NodeDef[] = [
   { id: 'doc.regen', code: 'Document.Regenerate', name: 'Régénérer', cat: 'document', engine: 'AutoCAD', desc: 'REGEN du document actif.', ins: [P('document', 'CadDocument')], outs: [P('status', 'String')] },
   // SELECTION
   { id: 'sel.all', code: 'Selection.All', name: 'Tout sélectionner', cat: 'selection', engine: 'AutoCAD', desc: 'Toutes les entités de l’espace modèle.', ins: [P('document', 'CadDocument')], outs: [P('selection', 'SelectionSet')] },
-  { id: 'sel.interactive', code: 'Selection.Interactive', name: 'Sélection interactive', cat: 'selection', engine: 'AutoCAD', desc: 'Lance une vraie invite de sélection dans AutoCAD : clic, fenêtre, capture, ALL ou mode « Tout le dessin (ALL automatique) » (aucune sélection globale forcée).', ins: [P('document', 'CadDocument')], outs: [P('selection', 'SelectionSet'), P('status', 'String')], params: [
-    par('message', 'Invite AutoCAD', 'text', 'Sélectionnez les entités dans AutoCAD :'),
-    par('selectionMode', 'Mode de sélection', 'select', 'Interactif AutoCAD (clic, fenêtre, capture, ALL)', ['Interactif AutoCAD (clic, fenêtre, capture, ALL)', 'Tout le dessin (ALL automatique)']),
+  { id: 'sel.interactive', code: 'Selection.Interactive', name: 'Sélection interactive', cat: 'selection', engine: 'AutoCAD', desc: 'Lance une vraie invite de sélection dans AutoCAD : clic, fenêtre, capture, ALL ou mode « Tout le dessin (ALL automatique) » (aucune sélection globale forcée).', ins: [P('document', 'CadDocument')], outs: [
+    P('selection', 'SelectionSet', undefined, undefined, 'Entités choisies dans AutoCAD (clic, fenêtre, capture ou ALL).'),
+    P('status', 'String', undefined, undefined, 'Message de confirmation ou d’annulation de la sélection.'),
+  ], params: [
+    par('message', 'Invite AutoCAD', 'text', 'Sélectionnez les entités dans AutoCAD :', undefined, { required: true, minLength: 1, maxLength: 300 }),
+    par('selectionMode', 'Mode de sélection', 'select', 'Interactif AutoCAD (clic, fenêtre, capture, ALL)', ['Interactif AutoCAD (clic, fenêtre, capture, ALL)', 'Tout le dessin (ALL automatique)'], { required: true }),
+  ], variants: [
+    V('interactive', 'Sélection interactive AutoCAD', { message: 'Sélectionnez les entités dans AutoCAD :', selectionMode: 'Interactif AutoCAD (clic, fenêtre, capture, ALL)' }, 'L’utilisateur clique, trace une fenêtre ou répond ALL dans AutoCAD.'),
+    V('all', 'Tout le dessin (ALL automatique)', { selectionMode: 'Tout le dessin (ALL automatique)' }, 'Sélectionne automatiquement toutes les entités de l’espace modèle.'),
   ] },
   { id: 'sel.window', code: 'Selection.Window', name: 'Sélection fenêtre', cat: 'selection', engine: 'AutoCAD', desc: 'Entités entièrement dans la fenêtre X/Y définie.', ins: [P('document', 'CadDocument'), P('xMin', 'Float', 0), P('xMax', 'Float', 600), P('yMin', 'Float', 0), P('yMax', 'Float', 400)], outs: [P('selection', 'SelectionSet')] },
   { id: 'sel.crossing', code: 'Selection.Crossing', name: 'Sélection crossing', cat: 'selection', engine: 'AutoCAD', desc: 'Entités traversant la boîte de sélection.', ins: [P('document', 'CadDocument'), P('xMin', 'Float', 100), P('xMax', 'Float', 500), P('yMin', 'Float', 50), P('yMax', 'Float', 350)], outs: [P('selection', 'SelectionSet')] },
@@ -97,15 +132,60 @@ export const NODE_CATALOG: NodeDef[] = [
   { id: 'geo.closest', code: 'Geometry.ClosestPoint', name: 'Point le plus proche', cat: 'geometry', engine: 'Core', desc: 'Projette un point sur l’ensemble.', ins: [P('point', 'Point3D'), P('entities', 'CadEntityCollection')], outs: [P('point', 'Point3D')] },
   { id: 'geo.divide', code: 'Geometry.DivideSegment', name: 'Diviser un segment (pas fixe)', cat: 'geometry', engine: 'Core', desc: 'Calepinage / implantation : un point tous les N unités entre deux points (le point final est ajouté si un reste existe). Unité = unité du dessin. Pour une polyligne multi-sommets, utilisez « Sommets de polyligne ».', ins: [P('start', 'Point3D'), P('end', 'Point3D'), P('step', 'Float', 5)], outs: [P('points', 'List'), P('count', 'Integer'), P('labels', 'List')], params: [par('prefix', 'Préfixe des repères', 'text', 'PT-'), par('firstNumber', 'Numéro de départ', 'number', 1), par('includeEnd', 'Inclure le point final', 'bool', true)] },
   { id: 'geo.polylineVertices', code: 'Geometry.PolylineVertices', name: 'Sommets de polyligne', cat: 'geometry', engine: 'Core', desc: 'Extrait chaque sommet (X/Y/Z) des polylignes sélectionnées (LWPOLYLINE), dans l’ordre du tracé. À coupler avec « Insérer un bloc aux sommets ».', ins: [P('entities', 'CadEntityCollection')], outs: [P('points', 'List'), P('count', 'Integer'), P('polylines', 'Integer'), P('skipped', 'Integer')] },
-  { id: 'geo.lineIntersections', code: 'Geometry.LineIntersections', name: 'Intersections d’axes', cat: 'geometry', engine: 'Core', desc: 'Détecte toutes les intersections entre les lignes, polylignes et arcs de polyligne sélectionnés (axes poteaux, trame…), avec filtrage optionnel par calque/type, fusion paramétrable des croisements multiples et tableau de coordonnées prêt pour Excel ou tableau AutoCAD.', ins: [P('entities', 'CadEntityCollection')], outs: [P('points', 'List'), P('count', 'Integer'), P('table', 'DataTable'), P('entities', 'CadEntityCollection'), P('skipped', 'Integer')], params: [par('layerFilter', 'Calque(s) / motif (* ?)', 'text', ''), par('types', 'Types analysés', 'select', 'Lignes + polylignes', ['Lignes + polylignes', 'Lignes uniquement', 'Polylignes uniquement']), par('tolerance', 'Tolérance de fusion (unités du dessin)', 'number', 0.001), par('decimals', 'Décimales des coordonnées', 'number', 3), par('prefix', 'Préfixe des repères', 'text', 'POT-'), par('markerLayer', 'Calque des repères', 'text', 'AXES-POTEAUX')] },
+  { id: 'geo.lineIntersections', code: 'Geometry.LineIntersections', name: 'Intersections d’axes', cat: 'geometry', engine: 'Core', desc: 'Détecte toutes les intersections entre les lignes, polylignes et arcs de polyligne sélectionnés (axes poteaux, trame…), avec filtrage optionnel par calque/type, fusion paramétrable des croisements multiples et tableau de coordonnées prêt pour Excel ou tableau AutoCAD.', ins: [P('entities', 'CadEntityCollection', undefined, undefined, 'Lignes, polylignes et arcs servant d’axes à analyser.')], outs: [
+    P('points', 'List', undefined, undefined, 'Points d’intersection uniques, prêts pour l’insertion de blocs.'),
+    P('count', 'Integer', undefined, undefined, 'Nombre total d’intersections détectées.'),
+    P('table', 'DataTable', undefined, undefined, 'Tableau de coordonnées prêt pour Excel ou tableau AutoCAD.'),
+    P('entities', 'CadEntityCollection', undefined, undefined, 'Entités d’axe analysées, conservées pour la suite du flux.'),
+    P('skipped', 'Integer', undefined, undefined, 'Entités ignorées (non géométriques ou hors filtre).'),
+  ], params: [
+    par('layerFilter', 'Calque(s) / motif (* ?)', 'text', '', undefined, { maxLength: 200 }),
+    par('types', 'Types analysés', 'select', 'Lignes + polylignes', ['Lignes + polylignes', 'Lignes uniquement', 'Polylignes uniquement'], { required: true }),
+    par('tolerance', 'Tolérance de fusion (unités du dessin)', 'number', 0.001, undefined, { required: true, min: 0 }),
+    par('decimals', 'Décimales des coordonnées', 'number', 3, undefined, { required: true, integer: true, min: 0, max: 8 }),
+    par('prefix', 'Préfixe des repères', 'text', 'POT-', undefined, { maxLength: 24 }),
+    par('markerLayer', 'Calque des repères', 'text', 'AXES-POTEAUX', undefined, { maxLength: 100 }),
+  ], variants: [
+    V('axes-poteaux', 'Axes poteaux — POT- / tolérance 0,001', { layerFilter: '', types: 'Lignes + polylignes', tolerance: 0.001, decimals: 3, prefix: 'POT-', markerLayer: 'AXES-POTEAUX' }, 'Réglage de référence pour l’implantation de poteaux.'),
+    V('precision', 'Précision maximale (tolérance 0,0001)', { tolerance: 0.0001, decimals: 4, prefix: 'POT-', markerLayer: 'AXES-POTEAUX' }, 'Fusion fine des croisements et 4 décimales.'),
+    V('large', 'Tolérance large (0,05 / 2 décimales)', { tolerance: 0.05, decimals: 2, prefix: 'POT-', markerLayer: 'AXES-POTEAUX' }, 'Pour des plans approximatifs ou des croisements multiples.'),
+  ] },
   // CREATION
   { id: 'create.line', code: 'Entity.CreateLine', name: 'Créer une ligne', cat: 'creation', engine: 'AutoCAD', desc: 'Transaction C# — création dans le DWG actif.', ins: [P('start', 'Point3D'), P('end', 'Point3D'), P('layer', 'CadLayer', 'STRUCTURE')], outs: [P('entity', 'CadEntity')] },
   { id: 'create.polyline', code: 'Entity.CreatePolyline', name: 'Créer une polyligne', cat: 'creation', engine: 'AutoCAD', desc: 'Polyligne 2D fermée ou ouverte.', ins: [P('points', 'List'), P('closed', 'Boolean', true), P('layer', 'CadLayer', 'STRUCTURE')], outs: [P('entity', 'CadEntity')] },
   { id: 'create.circle', code: 'Entity.CreateCircle', name: 'Créer un cercle', cat: 'creation', engine: 'AutoCAD', desc: 'Cercle par centre et rayon.', ins: [P('center', 'Point3D'), P('radius', 'Float', 75)], outs: [P('entity', 'CadEntity')] },
   { id: 'create.text', code: 'Entity.CreateText', name: 'Créer un texte', cat: 'creation', engine: 'AutoCAD', desc: 'TEXT / MTEXT avec style et hauteur.', ins: [P('position', 'Point3D'), P('text', 'String', 'PT-201'), P('height', 'Float', 25)], outs: [P('entity', 'CadEntity')] },
   { id: 'create.blockref', code: 'Entity.InsertBlock', name: 'Insérer un bloc', cat: 'creation', engine: 'AutoCAD', desc: 'INSERT avec attributs initiaux.', ins: [P('block', 'CadBlock', 'PT-A1'), P('position', 'Point3D')], outs: [P('entity', 'CadEntity')] },
-  { id: 'create.blocksAtPoints', code: 'Entity.InsertBlockAtPoints', name: 'Insérer un bloc aux sommets', cat: 'creation', engine: 'AutoCAD', desc: 'Insère une référence du bloc choisi à chaque point d’une liste (ex. sommets d’une polyligne ou intersections d’axes) avec l’échelle et la rotation définies. En Dry-run, aperçu sans écriture ; en Live, un INSERT réel par point.', ins: [P('block', 'CadBlock', 'PT-A1'), P('points', 'List'), P('layer', 'CadLayer', 'STRUCTURE')], outs: [P('entities', 'CadEntityCollection'), P('count', 'Integer')], params: [par('scale', 'Échelle du bloc', 'number', 1), par('rotation', 'Rotation du bloc (°)', 'number', 0)] },
-  { id: 'create.table', code: 'Entity.CreateTable', name: 'Insérer un tableau AutoCAD', cat: 'creation', engine: 'AutoCAD', desc: 'Insère un objet TABLE natif dans AutoCAD à partir d’une DataTable : titre, ligne d’en-têtes de colonnes et données, avec point d’insertion cliqué dans AutoCAD ou coordonnées X/Y. En Dry-run, aperçu sans écriture ; en Live, création réelle du tableau.', ins: [P('table', 'DataTable')], outs: [P('table', 'DataTable'), P('rows', 'Integer'), P('status', 'String')], params: [par('pointMode', 'Point d’insertion', 'select', 'Point cliqué dans AutoCAD', ['Point cliqué dans AutoCAD', 'Coordonnées X/Y']), par('title', 'Titre du tableau', 'text', 'Coordonnées'), par('x', 'Coin X (mode X/Y ou aperçu)', 'number', 50), par('y', 'Coin Y (mode X/Y ou aperçu)', 'number', 40), par('layer', 'Calque du tableau', 'text', 'AXES-POTEAUX'), par('textHeight', 'Hauteur de texte', 'number', 2.5), par('rowHeight', 'Hauteur de ligne', 'number', 8), par('columnWidth', 'Largeur fixe des colonnes (0 = auto)', 'number', 0), par('includeHeader', 'Inclure les en-têtes de colonnes', 'bool', true)] },
+  { id: 'create.blocksAtPoints', code: 'Entity.InsertBlockAtPoints', name: 'Insérer un bloc aux sommets', cat: 'creation', engine: 'AutoCAD', desc: 'Insère une référence du bloc choisi à chaque point d’une liste (ex. sommets d’une polyligne ou intersections d’axes) avec l’échelle et la rotation définies. En Dry-run, aperçu sans écriture ; en Live, un INSERT réel par point.', ins: [P('block', 'CadBlock', 'PT-A1', undefined, 'Définition du bloc à insérer (chaque point crée une référence).'), P('points', 'List', undefined, undefined, 'Liste de points cibles (X/Y/Z) où insérer le bloc.'), P('layer', 'CadLayer', 'STRUCTURE', undefined, 'Calque d’insertion des références créées.')], outs: [
+    P('entities', 'CadEntityCollection', undefined, undefined, 'Références de blocs créées, prêtes pour l’export ou le tableau.'),
+    P('count', 'Integer', undefined, undefined, 'Nombre de blocs effectivement insérés.'),
+  ], params: [
+    par('scale', 'Échelle du bloc', 'number', 1, undefined, { required: true, exclusiveMin: 0 }),
+    par('rotation', 'Rotation du bloc (°)', 'number', 0, undefined, { required: true }),
+  ], variants: [
+    V('unit', 'Échelle 1 · rotation 0°', { scale: 1, rotation: 0 }),
+    V('rot90', 'Échelle 1 · rotation 90°', { scale: 1, rotation: 90 }),
+    V('half', 'Échelle 0,5 · rotation 0°', { scale: 0.5, rotation: 0 }),
+  ] },
+  { id: 'create.table', code: 'Entity.CreateTable', name: 'Insérer un tableau AutoCAD', cat: 'creation', engine: 'AutoCAD', desc: 'Insère un objet TABLE natif dans AutoCAD à partir d’une DataTable : titre, ligne d’en-têtes de colonnes et données, avec point d’insertion cliqué dans AutoCAD ou coordonnées X/Y. En Dry-run, aperçu sans écriture ; en Live, création réelle du tableau.', ins: [P('table', 'DataTable', undefined, undefined, 'Tableau de données à écrire dans AutoCAD (titre et en-têtes optionnels).')], outs: [
+    P('table', 'DataTable', undefined, undefined, 'Tableau transmis/renvoyé avec ses lignes, pour l’étape suivante.'),
+    P('rows', 'Integer', undefined, undefined, 'Nombre de lignes écrites dans le tableau.'),
+    P('status', 'String', undefined, undefined, 'Résultat de la création du tableau dans AutoCAD.'),
+  ], params: [
+    par('pointMode', 'Point d’insertion', 'select', 'Point cliqué dans AutoCAD', ['Point cliqué dans AutoCAD', 'Coordonnées X/Y'], { required: true }),
+    par('title', 'Titre du tableau', 'text', 'Coordonnées', undefined, { maxLength: 120 }),
+    par('x', 'Coin X (mode X/Y ou aperçu)', 'number', 50, undefined, { required: true }),
+    par('y', 'Coin Y (mode X/Y ou aperçu)', 'number', 40, undefined, { required: true }),
+    par('layer', 'Calque du tableau', 'text', 'AXES-POTEAUX', undefined, { required: true, minLength: 1, maxLength: 100 }),
+    par('textHeight', 'Hauteur de texte', 'number', 2.5, undefined, { required: true, exclusiveMin: 0 }),
+    par('rowHeight', 'Hauteur de ligne', 'number', 8, undefined, { required: true, exclusiveMin: 0 }),
+    par('columnWidth', 'Largeur fixe des colonnes (0 = auto)', 'number', 0, undefined, { required: true, min: 0 }),
+    par('includeHeader', 'Inclure les en-têtes de colonnes', 'bool', true),
+  ], variants: [
+    V('standard', 'Tableau standard (point cliqué)', { pointMode: 'Point cliqué dans AutoCAD', title: 'Coordonnées', x: 50, y: 40, layer: 'AXES-POTEAUX', textHeight: 2.5, rowHeight: 8, columnWidth: 0, includeHeader: true }),
+    V('xy', 'Tableau à coordonnées X/Y', { pointMode: 'Coordonnées X/Y', title: 'Coordonnées', x: 50, y: 40, layer: 'AXES-POTEAUX', textHeight: 2.5, rowHeight: 8, columnWidth: 0, includeHeader: true }, 'Insertion sans clic à partir des coordonnées saisies.'),
+    V('compact', 'Tableau compact', { pointMode: 'Point cliqué dans AutoCAD', title: 'Coordonnées', layer: 'AXES-POTEAUX', textHeight: 1.8, rowHeight: 6, columnWidth: 0, includeHeader: true }),
+  ] },
   { id: 'create.rectangle', code: 'Entity.CreateRectangle', name: 'Créer un rectangle', cat: 'creation', engine: 'AutoCAD', desc: 'Rectangle par coin opposé.', ins: [P('corner1', 'Point3D'), P('corner2', 'Point3D')], outs: [P('entity', 'CadEntity')] },
   // MODIFICATION
   { id: 'mod.move', code: 'Entity.Move', name: 'Déplacer', cat: 'modification', engine: 'AutoCAD', desc: 'Translation vectorielle (transaction).', ins: [P('entities', 'CadEntityCollection'), P('dx', 'Float', 100), P('dy', 'Float', 0)], outs: [P('entities', 'CadEntityCollection')] },
@@ -128,11 +208,24 @@ export const NODE_CATALOG: NodeDef[] = [
   { id: 'block.attributes', code: 'Block.ExtractAttributes', name: 'Extraire les attributs', cat: 'block', engine: 'AutoCAD', desc: 'Table MARK / TYPE / NIVEAU de chaque INSERT.', ins: [P('entities', 'CadEntityCollection')], outs: [P('table', 'DataTable')] },
   { id: 'block.unused', code: 'Block.FindUnused', name: 'Blocs inutilisés', cat: 'block', engine: 'AutoCAD', desc: 'Définitions sans référence dans le dessin.', ins: [P('document', 'CadDocument')], outs: [P('blocks', 'List')] },
   { id: 'block.replace', code: 'Block.Replace', name: 'Remplacer un bloc', cat: 'block', engine: 'AutoCAD', desc: '⚠ Remplacement en masse — confirmation requise.', ins: [P('entities', 'CadEntityCollection'), P('newBlock', 'CadBlock', 'PT-A2')], outs: [P('count', 'Integer')], destructive: true },
-  { id: 'block.renameSelected', code: 'Block.RenameSelected', name: 'Renommer blocs sélectionnés', cat: 'block', engine: 'AutoCAD', desc: 'Filtre les blocs (INSERT) de la sélection, les trie de haut en bas puis de gauche à droite et attribue un nom séquentiel à l’attribut MARK (créé si absent). Applique aussi échelle, rotation et décalage X/Y autour du point de base du bloc.', ins: [P('entities', 'CadEntityCollection')], outs: [P('table', 'DataTable'), P('count', 'Integer'), P('status', 'String'), P('entities', 'CadEntityCollection')], params: [
-    par('prefix', 'Préfixe', 'text', 'BLOC-'), par('suffix', 'Suffixe', 'text', ''),
-    par('start', 'N° de départ', 'number', 1), par('padding', 'Chiffres (zéro-padding)', 'number', 2),
-    par('scale', 'Échelle (facteur, 1 = inchangé)', 'number', 1), par('rotation', 'Rotation ajoutée (°)', 'number', 0),
-    par('offsetX', 'Décalage X du point de base', 'number', 0), par('offsetY', 'Décalage Y du point de base', 'number', 0),
+  { id: 'block.renameSelected', code: 'Block.RenameSelected', name: 'Renommer blocs sélectionnés', cat: 'block', engine: 'AutoCAD', desc: 'Filtre les blocs (INSERT) de la sélection, les trie de haut en bas puis de gauche à droite et attribue un nom séquentiel à l’attribut MARK (créé si absent). Applique aussi échelle, rotation et décalage X/Y autour du point de base du bloc.', ins: [P('entities', 'CadEntityCollection', undefined, undefined, 'Sélection contenant les blocs (INSERT) à renommer ; les autres entités sont ignorées.')], outs: [
+    P('table', 'DataTable', undefined, undefined, 'Journal détaillé : handle, ancien/nouveau nom, X/Y, échelle et rotation.'),
+    P('count', 'Integer', undefined, undefined, 'Nombre de blocs effectivement renommés.'),
+    P('status', 'String', undefined, undefined, 'Résumé texte du renommage et des transformations appliquées.'),
+    P('entities', 'CadEntityCollection', undefined, undefined, 'Blocs renommés et transformés, réutilisables ensuite.'),
+  ], params: [
+    par('prefix', 'Préfixe', 'text', 'BLOC-', undefined, { maxLength: 32 }),
+    par('suffix', 'Suffixe', 'text', '', undefined, { maxLength: 32 }),
+    par('start', 'N° de départ', 'number', 1, undefined, { required: true, integer: true, min: 0, max: 999999 }),
+    par('padding', 'Chiffres (zéro-padding)', 'number', 2, undefined, { required: true, integer: true, min: 1, max: 8 }),
+    par('scale', 'Échelle (facteur, 1 = inchangé)', 'number', 1, undefined, { required: true, exclusiveMin: 0 }),
+    par('rotation', 'Rotation ajoutée (°)', 'number', 0, undefined, { required: true }),
+    par('offsetX', 'Décalage X du point de base', 'number', 0, undefined, { required: true }),
+    par('offsetY', 'Décalage Y du point de base', 'number', 0, undefined, { required: true }),
+  ], variants: [
+    V('standard', 'Nommage standard BLOC-01', { prefix: 'BLOC-', suffix: '', start: 1, padding: 2, scale: 1, rotation: 0, offsetX: 0, offsetY: 0 }, 'Repérage séquentiel sans transformation géométrique.'),
+    V('poteaux', 'Repérage poteaux POT-001', { prefix: 'POT-', suffix: '', start: 1, padding: 3, scale: 1, rotation: 0, offsetX: 0, offsetY: 0 }),
+    V('transforms', 'Nommage + échelle 2 / rotation 90°', { prefix: 'BLOC-', suffix: '', start: 1, padding: 2, scale: 2, rotation: 90, offsetX: 0, offsetY: 0 }, 'Exemple de transformation appliquée autour du point de base.'),
   ] },
   // ANNOTATION
   { id: 'anno.findReplace', code: 'Annotation.FindReplace', name: 'Rechercher / remplacer', cat: 'annotation', engine: 'AutoCAD', desc: 'Texte dans TEXT, MTEXT et attributs.', ins: [P('entities', 'CadEntityCollection'), P('find', 'String', 'PT-'), P('replace', 'String', 'PT-NEW-')], outs: [P('count', 'Integer')] },
@@ -173,7 +266,18 @@ export const NODE_CATALOG: NodeDef[] = [
   { id: 'pipe.transaction', code: 'Pipeline.Transaction', name: 'Bloc Transactionnel', cat: 'pipeline', engine: 'C#', desc: 'Encapsule ses briques dans LockDocument + Transaction unique (UNDO _BE/_E, rollback garanti si erreur).', ins: [P('entities', 'CadEntityCollection')], outs: [P('entities', 'SelectionSet'), P('status', 'String')], params: [par('name', 'Nom transaction', 'text', 'TX-KJL'), par('rollbackOnError', 'Rollback sur erreur', 'bool', true)] },
   { id: 'pipe.branch', code: 'Pipeline.Branch', name: 'Aiguillage (Match / Reste)', cat: 'pipeline', engine: 'Core', desc: 'Sépare un SelectionSet en deux branches : entités conformes et entités rejetées (jokers * ? supportés).', ins: [P('entities', 'CadEntityCollection')], outs: [P('matched', 'SelectionSet'), P('rejected', 'SelectionSet')], params: [par('field', 'Champ', 'select', 'layer', ['layer', 'type', 'block', 'mark']), par('op', 'Condition', 'select', 'equals', ['equals', 'wildcard', 'startsWith', 'contains', 'notEmpty']), par('value', 'Valeur / motif (* ?)', 'text', 'STRUCTURE')] },
   { id: 'pipe.merge', code: 'Pipeline.Merge', name: 'Fusionner sélections', cat: 'pipeline', engine: 'Core', desc: 'Combine deux sélections par Handle : Union (Ajouter), Intersection ou Différence (Retirer).', ins: [P('a', 'CadEntityCollection'), P('b', 'CadEntityCollection')], outs: [P('selection', 'SelectionSet')], params: [par('mode', 'Opération', 'select', 'Union', ['Union', 'Intersection', 'Différence (A−B)'])] },
-  { id: 'pipe.guard', code: 'Pipeline.Guard', name: 'Garde / Validation', cat: 'pipeline', engine: 'Core', desc: 'Bloque ou avertit le pipeline si le nombre d’entités est hors bornes [min, max].', ins: [P('entities', 'CadEntityCollection')], outs: [P('entities', 'SelectionSet'), P('valid', 'Boolean')], params: [par('min', 'Min', 'number', 1), par('max', 'Max (0=∞)', 'number', 0), par('onFail', 'Si échec', 'select', 'Bloquer', ['Bloquer', 'Avertir'])] },
+  { id: 'pipe.guard', code: 'Pipeline.Guard', name: 'Garde / Validation', cat: 'pipeline', engine: 'Core', desc: 'Bloque ou avertit le pipeline si le nombre d’entités est hors bornes [min, max].', ins: [P('entities', 'CadEntityCollection', undefined, undefined, 'Sélection à contrôler avant de poursuivre le pipeline.')], outs: [
+    P('entities', 'SelectionSet', undefined, undefined, 'Entités transmises à l’étape suivante si la garde est valide.'),
+    P('valid', 'Boolean', undefined, undefined, 'Vrai si le nombre d’entités respecte les bornes configurées.'),
+  ], params: [
+    par('min', 'Min', 'number', 1, undefined, { required: true, integer: true, min: 0 }),
+    par('max', 'Max (0=∞)', 'number', 0, undefined, { required: true, integer: true, min: 0 }),
+    par('onFail', 'Si échec', 'select', 'Bloquer', ['Bloquer', 'Avertir'], { required: true }),
+  ], variants: [
+    V('strict', 'Au moins 2 entités (bloquer)', { min: 2, max: 0, onFail: 'Bloquer' }, 'Exige au moins deux entités avant de poursuivre.'),
+    V('warn', 'Avertir seulement (min 0)', { min: 0, max: 0, onFail: 'Avertir' }),
+    V('max500', 'Plafonné à 500 entités', { min: 1, max: 500, onFail: 'Bloquer' }, 'Protège les traitements lourds.'),
+  ] },
   { id: 'pipe.confirm', code: 'Pipeline.Confirm', name: 'Pause / Confirmation', cat: 'pipeline', engine: 'Core', desc: 'Met le workflow en attente (WaitingForUser) : l’utilisateur doit confirmer avant une opération destructive. En dry-run, auto-validée (désactivable). Un refus arrête le workflow à cet endroit.', ins: [P('entities', 'CadEntityCollection')], outs: [P('entities', 'SelectionSet'), P('confirmed', 'Boolean')], params: [par('message', 'Message de confirmation', 'text', 'Confirmer l’étape critique ?'), par('autoApproveDryRun', 'Auto-valider en dry-run', 'bool', true)] },
   { id: 'pipe.foreach', code: 'Pipeline.ForEachLayer', name: 'Boucle par calque', cat: 'pipeline', engine: 'Core', desc: 'Exécute les briques attachées séparément sur chaque calque avec rollback global atomique et tableau de synthèse.', ins: [P('entities', 'CadEntityCollection')], outs: [P('entities', 'SelectionSet'), P('summary', 'DataTable'), P('ok', 'Boolean')], params: [par('rollbackOnError', 'Rollback global atomique', 'bool', true)] },
   { id: 'pipe.forEachList', code: 'Pipeline.ForEachList', name: 'Boucle sur liste (atomique)', cat: 'pipeline', engine: 'AutoCAD', desc: 'Itère les briques attachées sur chaque élément d’une liste (calques, blocs, motifs jokers * ? ou entrée amont) avec rollback global atomique en cas d’échec.', ins: [P('entities', 'CadEntityCollection'), P('list', 'List')], outs: [P('entities', 'SelectionSet'), P('summary', 'DataTable'), P('ok', 'Boolean')], params: [
@@ -192,7 +296,10 @@ export const NODE_CATALOG: NodeDef[] = [
   { id: 'aux.overkill', code: 'Aux.Overkill', name: 'Dédupliquer (OVERKILL)', cat: 'pipeline', engine: 'AutoCAD', desc: 'Fonction auxiliaire : élimine les entités superposées selon une tolérance.', ins: [P('entities', 'CadEntityCollection')], outs: [P('entities', 'SelectionSet'), P('removed', 'Integer')], params: [par('tolerance', 'Tolérance', 'number', 0.01), par('ignoreLayer', 'Ignorer calque', 'bool', false)] },
   { id: 'aux.flatten', code: 'Aux.Flatten', name: 'Aplatir 2D (FLATTEN)', cat: 'pipeline', engine: 'AutoCAD', desc: 'Fonction auxiliaire : projette toutes les entités à Z=0 (ou élévation cible).', ins: [P('entities', 'CadEntityCollection')], outs: [P('entities', 'SelectionSet')], params: [par('targetZ', 'Z cible', 'number', 0)] },
   // EXCEL
-  { id: 'xl.export', code: 'Excel.ExportEntities', name: 'Exporter vers Excel', cat: 'excel', engine: 'Excel', desc: 'Génère un classeur XLSX (OpenPyXL) — jamais d’écrasement silencieux.', ins: [P('entities', 'CadEntityCollection'), P('path', 'FilePath', 'C:\\Rapports\\inventaire.xlsx')], outs: [P('workbook', 'ExcelWorkbook'), P('rows', 'Integer')] },
+  { id: 'xl.export', code: 'Excel.ExportEntities', name: 'Exporter vers Excel', cat: 'excel', engine: 'Excel', desc: 'Génère un classeur XLSX (OpenPyXL) — jamais d’écrasement silencieux.', ins: [P('entities', 'CadEntityCollection', undefined, undefined, 'Entités ou tableau à exporter vers Excel.'), P('path', 'FilePath', 'C:\\Rapports\\inventaire.xlsx', undefined, 'Chemin du classeur XLSX à générer.')], outs: [
+    P('workbook', 'ExcelWorkbook', undefined, undefined, 'Classeur Excel généré, avec son chemin et ses feuilles.'),
+    P('rows', 'Integer', undefined, undefined, 'Nombre de lignes exportées dans le classeur.'),
+  ] },
   { id: 'xl.table', code: 'Excel.CreateTable', name: 'Créer un tableau', cat: 'excel', engine: 'Excel', desc: 'DataTable structurée prête pour XL / CSV / JSON.', ins: [P('entities', 'CadEntityCollection')], outs: [P('table', 'DataTable')] },
   { id: 'xl.readCell', code: 'Excel.ReadCell', name: 'Lire une cellule', cat: 'excel', engine: 'Excel', desc: 'Lecture cellule / plage nommée (OpenPyXL sur fichier exports/ ou tableau en session).', ins: [P('cell', 'String', 'B4')], outs: [P('value', 'Any')], params: [par('filename', 'Fichier XLSX (exports/)', 'text', ''), par('sheet', 'Feuille', 'text', '')] },
   { id: 'xl.merge', code: 'Excel.MergeReport', name: 'Rapport consolidé', cat: 'excel', engine: 'Excel', desc: 'Fusionne plusieurs tableaux pour un rapport.', ins: [P('tables', 'List')], outs: [P('workbook', 'ExcelWorkbook')] },

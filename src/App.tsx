@@ -14,6 +14,7 @@ import {
   NODE_CATALOG, CATEGORIES, TYPE_COLORS, DOCUMENT, INITIAL_ENTITIES, INITIAL_LAYERS,
   CadEnt, LayerRow, NodeDef, catColor, catLabel, nodeDef, fmtVal,
 } from './catalog';
+import { catalogService } from './utils/catalogService';
 import {
   BRICK_CATALOG, BRICK_KIND_META, BrickKind, BrickTrace, NodeBrick, brickDef, getAcadCommandName, makeBrick,
 } from './bricks';
@@ -33,6 +34,7 @@ import { ProjectManagerModal } from './components/ProjectManagerModal';
 import { HelpCenter } from './components/HelpCenter';
 import { GuidedTour } from './components/GuidedTour';
 import { HelpTip } from './components/HelpTip';
+import { NodeHoverHelp, type HoverHelpAnchor } from './components/NodeHoverHelp';
 import { NodeStatusButton, type NodeStatusKey } from './components/NodeStatusButton';
 import { WorkflowVariablesPanel } from './components/WorkflowVariablesPanel';
 import { IssuesPanel } from './components/IssuesPanel';
@@ -701,6 +703,8 @@ export default function App() {
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
+  const [hoverHelp, setHoverHelp] = useState<{ nodeId: string; anchor: HoverHelpAnchor } | null>(null);
+  const hoverHelpTimerRef = useRef<number | null>(null);
   const [waitingNodeId, setWaitingNodeId] = useState<string | null>(null);
   const [receivingNodeId, setReceivingNodeId] = useState<string | null>(null);
   const [flowingEdgeIds, setFlowingEdgeIds] = useState<Set<string>>(() => new Set());
@@ -759,7 +763,29 @@ export default function App() {
   useEffect(() => () => {
     Object.values(justTimersRef.current).forEach(t => window.clearTimeout(t));
     if (followTimerRef.current !== null) window.clearTimeout(followTimerRef.current);
+    if (hoverHelpTimerRef.current !== null) window.clearTimeout(hoverHelpTimerRef.current);
   }, []);
+
+  const clearHoverHelpTimer = () => {
+    if (hoverHelpTimerRef.current !== null) {
+      window.clearTimeout(hoverHelpTimerRef.current);
+      hoverHelpTimerRef.current = null;
+    }
+  };
+  const hideHoverHelp = () => {
+    clearHoverHelpTimer();
+    setHoverHelp(null);
+  };
+  const scheduleHoverHelp = (e: React.MouseEvent, nodeId: string) => {
+    clearHoverHelpTimer();
+    const target = e.currentTarget as HTMLElement;
+    const rect = target.getBoundingClientRect();
+    hoverHelpTimerRef.current = window.setTimeout(() => {
+      hoverHelpTimerRef.current = null;
+      setHoverHelp({ nodeId, anchor: { left: rect.left, top: rect.top, width: rect.width, height: rect.height } });
+    }, 380);
+  };
+  useEffect(() => { hideHoverHelp(); }, [draggingId, view.x, view.y, view.k]);
 
   const triggerJustState = (nodeId: string, kind: 'success' | 'error') => {
     if (!prefsRef.current.smartAnimations || prefsRef.current.motion === 'reduced') return;
@@ -1047,6 +1073,10 @@ export default function App() {
 
   const selected = selectedIds.length === 1 ? (nodes.find(n => n.id === selectedIds[0]) || null) : null;
   const selDef: NodeDef | null = selected ? nodeDef(selected.defId) : null;
+  const selVariants = selDef?.variants || [];
+  const selVariantId = selected && selDef ? (catalogService.findMatchingVariant(selected.defId, selected.params || {})?.id || '') : '';
+  const selParamIssues = selected && selDef ? catalogService.validateNodeParams(selected.defId, selected.params || {}).issues : [];
+  const selIssueByKey = new Map(selParamIssues.map(i => [i.paramKey, i]));
 
   const availableBlockOptions = useMemo(
     () => buildAvailableBlockOptions({ blocks, entities, isLive: bridgeSettings.runMode === 'live' }),
@@ -1234,6 +1264,15 @@ export default function App() {
     log(`${labelSummary} décompacté${validPairs.length > 1 ? 's' : ''} (${restoredIds.length} nœuds restaurés${linkInfo})${missInfo}.`, missingCount > 0 ? 'warn' : 'success');
   };
   const uncompactSubWorkflowNode = (wrapperNodeId: string) => uncompactSubWorkflowNodes([wrapperNodeId]);
+  const applyVariant = (id: string, variantId: string) => {
+    const target = nodes.find(n => n.id === id);
+    if (!target) return;
+    const variant = catalogService.getVariant(target.defId, variantId);
+    if (!variant) return;
+    pushHistory();
+    setNodes(ns => ns.map(n => n.id === id ? { ...n, params: { ...n.params, ...variant.overrides }, state: n.state === 'success' ? 'ready' : n.state } : n));
+    log(`Variante « ${variant.label} » appliquée sur ${nodeDef(target.defId).name}`, 'success');
+  };
   const updateParam = (id: string, key: string, val: string | number | boolean) => {
     const target = nodes.find(n => n.id === id);
     if (target?.defId === 'core.subworkflow' && key === 'label' && typeof val === 'string') {
@@ -1761,6 +1800,7 @@ export default function App() {
   const startNodeDrag = (e: React.PointerEvent, n: WNode) => {
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('[data-port],[data-nodrag]')) return;
+    hideHoverHelp();
     e.preventDefault();
     setSelectedEdgeId(null);
     setCtxMenu(null);
@@ -3081,6 +3121,8 @@ export default function App() {
                   return (
                     <div key={n.id} data-node="1" data-nodeid={n.id}
                       onPointerDown={e => startNodeDrag(e, n)}
+                      onMouseEnter={e => scheduleHoverHelp(e, n.id)}
+                      onMouseLeave={hideHoverHelp}
                       onDoubleClick={() => void executeGraph('selected', n.id)}
                       onDragOver={e => { if (e.dataTransfer.types.includes('brick-def')) { e.preventDefault(); e.stopPropagation(); if (brickDropTarget !== n.id) setBrickDropTarget(n.id); } }}
                       onDragLeave={() => { if (brickDropTarget === n.id) setBrickDropTarget(null); }}
@@ -3948,6 +3990,24 @@ export default function App() {
                     />
                   )}
                   {inspTab === 'params' && (<>
+                  {selVariants.length > 0 && (
+                    <section className="rounded-lg border border-cyan-500/25 bg-cyan-500/5 p-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10px] font-black uppercase tracking-wider text-cyan-300/90">Variante</span>
+                        <span className="text-[9.5px] text-slate-500">Applique un préréglage sans changer le reste du workflow</span>
+                      </div>
+                      <select
+                        className={inpCls + ' mt-1.5'}
+                        value={selVariantId}
+                        onChange={e => { if (e.target.value) applyVariant(selected.id, e.target.value); }}
+                        title="Appliquer une variante prédéfinie au nœud"
+                      >
+                        {!selVariantId && <option value="" disabled>Personnalisée (paramètres actuels)</option>}
+                        {selVariants.map(v => <option key={v.id} value={v.id}>{v.label}</option>)}
+                      </select>
+                      {(() => { const v = selVariants.find(x => x.id === selVariantId); return v?.description ? <p className="text-[10px] text-slate-400 mt-1 leading-snug">{v.description}</p> : null; })()}
+                    </section>
+                  )}
                   {(selDef.params || []).length === 0 && !selDef.ins.some(p => p.def !== undefined) && (
                     <div className="text-[11px] text-slate-500 text-center py-6">Aucun paramètre direct sur ce nœud. Utilisez l’onglet <button onClick={() => setInspTab('bricks')} className="text-teal-300 underline font-bold">Briques</button> pour ajouter des options AutoCAD.</div>
                   )}
@@ -3955,15 +4015,22 @@ export default function App() {
                     <section>
                       <div className="flex items-center justify-between pb-1.5">
                         <span className="text-[10px] font-black uppercase tracking-wider text-slate-500">Paramètres</span>
-                        {selected.defId === 'core.subworkflow' && (
-                          <button
-                            type="button"
-                            onClick={() => uncompactSubWorkflowNode(selected.id)}
-                            className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-300 hover:underline"
-                          >
-                            <Maximize2 size={10} /> Décompacter
-                          </button>
-                        )}
+                        <div className="flex items-center gap-2">
+                          {selParamIssues.length > 0 && (
+                            <span title={selParamIssues.map(i => i.message).join(' · ')} className="text-[9.5px] font-bold text-rose-300">
+                              {selParamIssues.length} paramètre{selParamIssues.length > 1 ? 's' : ''} à corriger
+                            </span>
+                          )}
+                          {selected.defId === 'core.subworkflow' && (
+                            <button
+                              type="button"
+                              onClick={() => uncompactSubWorkflowNode(selected.id)}
+                              className="inline-flex items-center gap-1 text-[10px] font-semibold text-amber-300 hover:underline"
+                            >
+                              <Maximize2 size={10} /> Décompacter
+                            </button>
+                          )}
+                        </div>
                       </div>
                       <div className="space-y-2">
                         {selDef.params!.map(p => {
@@ -3982,6 +4049,9 @@ export default function App() {
                               </div>
                             );
                           }
+                          const paramIssue = selIssueByKey.get(p.key);
+                          const errMsg = paramIssue?.message;
+                          const errBorder = errMsg ? ' !border-rose-500/70' : '';
                           let targetSpec: { kind: CadTargetKind; multi: boolean; defaultMode: 'exact' | 'prefix' | 'contains' } | null = null;
                           if (p.type === 'block') {
                             targetSpec = { kind: 'block', multi: true, defaultMode: selected.defId === 'sel.byBlock' || p.key === 'blockPrefix' ? 'prefix' : 'exact' };
@@ -4016,7 +4086,7 @@ export default function App() {
                               <span className="block text-[11px] text-slate-400 font-semibold">{p.label}</span>
                               {targetSpec ? (
                                 <CadTargetCombobox
-                                  className="mt-1"
+                                  className={`mt-1${errMsg ? ' rounded-md ring-1 ring-rose-500/70' : ''}`}
                                   kind={targetSpec.kind}
                                   multi={targetSpec.multi}
                                   defaultMode={targetSpec.defaultMode}
@@ -4027,14 +4097,15 @@ export default function App() {
                                   connected={cadSelectorCtx.connected}
                                   onRefresh={cadSelectorCtx.onRefreshLive}
                                 />
-                              ) : p.type === 'select' ? <select className={inpCls + ' mt-1'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)}>{(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}</select>
-                                : p.type === 'number' ? <input type="number" className={inpCls + ' mt-1 font-mono'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value === '' ? '' : Number(e.target.value))} />
+                              ) : p.type === 'select' ? <select className={inpCls + ' mt-1' + errBorder} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)}>{(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}</select>
+                                : p.type === 'number' ? <input type="number" className={inpCls + ' mt-1 font-mono' + errBorder} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value === '' ? '' : Number(e.target.value))} />
                                 : p.type === 'bool' ? <input type="checkbox" checked={Boolean(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.checked)} className="mt-1 accent-cyan-400 w-4 h-4 block" />
                                 : p.type === 'textarea' ? <>
-                                  <textarea rows={4} spellCheck={false} className={inpCls + ' mt-1 font-mono text-[11px] leading-relaxed'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)} />
+                                  <textarea rows={4} spellCheck={false} className={inpCls + ' mt-1 font-mono text-[11px] leading-relaxed' + errBorder} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)} />
                                   <button onClick={() => setMode('python')} className="text-[10.5px] text-cyan-300 font-bold mt-1 inline-flex items-center gap-1"><Code size={11} />Ouvrir le Python Studio complet</button>
                                 </>
-                                : <input className={inpCls + ' mt-1 font-mono'} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)} placeholder="(vide = critère ignoré)" />}
+                                : <input className={inpCls + ' mt-1 font-mono' + errBorder} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)} placeholder="(vide = critère ignoré)" />}
+                              {errMsg && <div className="mt-1 text-[10px] font-semibold text-rose-300 leading-snug">{errMsg}</div>}
                             </div>
                           );
                         })}
@@ -4401,6 +4472,16 @@ export default function App() {
           onClose={() => setShowCadManager(false)}
         />
       )}
+      {(() => {
+        if (!hoverHelp || draggingId) return null;
+        const hoveredNode = nodes.find(n => n.id === hoverHelp.nodeId);
+        if (!hoveredNode) return null;
+        const hdef = nodeDef(hoveredNode.defId);
+        const hoveredTitle = hoveredNode.defId === 'core.subworkflow'
+          ? (String(hoveredNode.params?.label || '').trim() || subWorkflows.find(x => x.id === String(hoveredNode.params?.subworkflowId || ''))?.name || hdef.name)
+          : hdef.name;
+        return <NodeHoverHelp def={hdef} nodeTitle={hoveredTitle} currentParams={hoveredNode.params} anchor={hoverHelp.anchor} />;
+      })()}
       <ConfirmModal />
       <ToastStack />
     </div>
