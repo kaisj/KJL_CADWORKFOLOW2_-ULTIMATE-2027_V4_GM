@@ -465,9 +465,18 @@ function toFiniteNumber(value: unknown, fallback = 0): number {
   return fallback;
 }
 
-export function mapDtoToCadEnt(raw: Record<string, unknown>): CadEnt {
+function readPoint3(v: unknown): { x: number; y: number; z: number } | undefined {
+  if (!isRecord(v)) return undefined;
+  const x = toFiniteNumber(v.x, Number.NaN);
+  const y = toFiniteNumber(v.y, Number.NaN);
+  const z = toFiniteNumber(v.z, 0);
+  return Number.isFinite(x) && Number.isFinite(y) ? { x, y, z } : undefined;
+}
+
+export function mapDtoToCadEnt(raw: Record<string, unknown>, layerColor?: string): CadEnt {
   const ci = Math.trunc(toFiniteNumber(raw.colorIndex, 7));
   const type = String(raw.type || 'LINE').toUpperCase();
+  const layerName = typeof raw.layer === 'string' && raw.layer.trim() ? raw.layer.trim() : '0';
   const hText = toFiniteNumber(raw.hText, Number.NaN);
   const points = Array.isArray(raw.points)
     ? raw.points
@@ -480,20 +489,23 @@ export function mapDtoToCadEnt(raw: Record<string, unknown>): CadEnt {
         ...(p.bulge !== undefined ? { bulge: toFiniteNumber(p.bulge, 0) } : {}),
       }))
     : undefined;
-  const readVec = (v: unknown) => {
-    if (!isRecord(v)) return undefined;
-    const x = toFiniteNumber(v.x, Number.NaN);
-    const y = toFiniteNumber(v.y, Number.NaN);
-    const z = toFiniteNumber(v.z, 0);
-    return Number.isFinite(x) && Number.isFinite(y) ? { x, y, z } : undefined;
-  };
-  const start = readVec(raw.start);
-  const end = readVec(raw.end);
+  const start = readPoint3(raw.start);
+  const end = readPoint3(raw.end);
   const closedRaw = typeof raw.closed === 'boolean' ? raw.closed : (typeof raw.isClosed === 'boolean' ? raw.isClosed : undefined);
+  const radius = toFiniteNumber(raw.radius, Number.NaN);
+  const cx = toFiniteNumber(raw.cx, Number.NaN);
+  const cy = toFiniteNumber(raw.cy, Number.NaN);
+  const startAngle = toFiniteNumber(raw.startAngle, Number.NaN);
+  const endAngle = toFiniteNumber(raw.endAngle, Number.NaN);
+  const rawBounds = isRecord(raw.bounds) ? raw.bounds : null;
+  const bMin = rawBounds ? readPoint3(rawBounds.min) : undefined;
+  const bMax = rawBounds ? readPoint3(rawBounds.max) : undefined;
+  const bounds = bMin && bMax ? { min: { x: bMin.x, y: bMin.y }, max: { x: bMax.x, y: bMax.y } } : undefined;
+  const fallbackColor = ci === 256 || ci === 0 ? (layerColor || '#38bdf8') : aciToHex(ci);
   return {
     handle: typeof raw.handle === 'string' && raw.handle.trim() ? raw.handle.trim() : '0',
     type,
-    layer: typeof raw.layer === 'string' && raw.layer.trim() ? raw.layer.trim() : '0',
+    layer: layerName,
     block: typeof raw.block === 'string' && raw.block ? raw.block : undefined,
     text: raw.text !== undefined && raw.text !== '' ? String(raw.text) : (type === 'TEXT' ? '' : undefined),
     mark: typeof raw.mark === 'string' && raw.mark ? raw.mark : undefined,
@@ -505,11 +517,15 @@ export function mapDtoToCadEnt(raw: Record<string, unknown>): CadEnt {
     rot: toFiniteNumber(raw.rot, 0),
     ...(raw.scale !== undefined ? { scale: toFiniteNumber(raw.scale, 1) } : {}),
     hText: Number.isFinite(hText) ? hText : undefined,
-    color: typeof raw.color === 'string' && raw.color.startsWith('#') ? raw.color : (ci === 256 || ci === 0 ? '#38bdf8' : aciToHex(ci)),
+    color: typeof raw.color === 'string' && raw.color.startsWith('#') ? raw.color : fallbackColor,
     lt: typeof raw.lt === 'string' && raw.lt ? raw.lt : 'Continuous',
     ...(points && points.length ? { points } : {}),
     ...(start && end ? { start, end } : {}),
     ...(closedRaw !== undefined ? { closed: closedRaw } : {}),
+    ...(Number.isFinite(radius) && radius > 0 ? { radius } : {}),
+    ...(Number.isFinite(cx) && Number.isFinite(cy) ? { cx, cy } : {}),
+    ...(Number.isFinite(startAngle) && Number.isFinite(endAngle) ? { startAngle, endAngle } : {}),
+    ...(bounds ? { bounds } : {}),
   };
 }
 
@@ -524,10 +540,15 @@ export interface LiveBlockRow {
 }
 
 export interface LiveDwgSnapshot {
-  document: { name: string; path: string; identity: string; units: string; layout: string; modelSpaceCount: number };
+  document: {
+    name: string; path: string; identity: string; units: string; layout: string; modelSpaceCount: number;
+    extentsMin?: { x: number; y: number; z: number };
+    extentsMax?: { x: number; y: number; z: number };
+  };
   layers: LayerRow[];
   entities: CadEnt[];
   blocks: LiveBlockRow[];
+  entityPage?: { returned: number; totalMatched: number; truncated: boolean };
 }
 
 /** Synchronise le vrai DWG actif depuis AutoCAD via le bridge HTTP (aucun fallback mock). */
@@ -539,7 +560,7 @@ export async function syncDocumentFromLiveBridge(
   const [docRes, layRes, selRes, blkRes] = await Promise.all([
     callLiveEndpoint(settings, 'GET', '/api/v1/document/active', undefined, viaFlask, undefined, 6000, signal),
     callLiveEndpoint(settings, 'GET', '/api/v1/layers', undefined, viaFlask, undefined, 6000, signal),
-    callLiveEndpoint(settings, 'POST', '/api/v1/selection/query', JSON.stringify({ space: 'Model', limit: 1000 }), viaFlask, undefined, 6000, signal),
+    callLiveEndpoint(settings, 'POST', '/api/v1/selection/query', JSON.stringify({ space: 'Model', limit: 5000 }), viaFlask, undefined, 6000, signal),
     callLiveEndpoint(settings, 'GET', '/api/v1/blocks', undefined, viaFlask, undefined, 6000, signal),
   ]);
   if (!docRes.ok || !layRes.ok || !selRes.ok) {
@@ -564,23 +585,29 @@ export async function syncDocumentFromLiveBridge(
     return { ok: false, error: 'Réponse invalide du bridge : liste layers manquante.' };
   }
   const rawEnts = (selRes.data as { entities: unknown[] }).entities;
-  const entities = rawEnts
-    .filter((e): e is Record<string, unknown> => isRecord(e) && typeof e.handle === 'string' && e.handle.trim().length > 0)
-    .map(mapDtoToCadEnt);
   const rawLayers = (layRes.data as { layers: unknown[] }).layers;
-  const layers: LayerRow[] = rawLayers
-    .filter((l): l is Record<string, unknown> => isRecord(l) && typeof l.name === 'string' && l.name.trim().length > 0)
-    .map(l => {
-      const name = String(l.name).trim();
-      return {
-        name,
-        color: aciToHex(Math.trunc(toFiniteNumber(l.colorIndex, 7))),
-        on: l.on !== false,
-        locked: Boolean(l.locked),
-        frozen: Boolean(l.frozen),
-        count: entities.filter(e => e.layer === name).length,
-      };
-    });
+  const layerRecords = rawLayers.filter((l): l is Record<string, unknown> => isRecord(l) && typeof l.name === 'string' && l.name.trim().length > 0);
+  const layerColorByName = new Map<string, string>();
+  for (const l of layerRecords) {
+    const name = String(l.name).trim();
+    layerColorByName.set(name.toLowerCase(), aciToHex(Math.trunc(toFiniteNumber(l.colorIndex, 7))));
+  }
+  const entityRecords = rawEnts.filter((e): e is Record<string, unknown> => isRecord(e) && typeof e.handle === 'string' && e.handle.trim().length > 0);
+  const entities = entityRecords.map(e => {
+    const layerName = typeof e.layer === 'string' ? e.layer.trim() : '0';
+    return mapDtoToCadEnt(e, layerColorByName.get(layerName.toLowerCase()));
+  });
+  const layers: LayerRow[] = layerRecords.map(l => {
+    const name = String(l.name).trim();
+    return {
+      name,
+      color: aciToHex(Math.trunc(toFiniteNumber(l.colorIndex, 7))),
+      on: l.on !== false,
+      locked: Boolean(l.locked),
+      frozen: Boolean(l.frozen),
+      count: entities.filter(e => e.layer === name).length,
+    };
+  });
   let rawBlocks: unknown[] = [];
   if (blkRes.ok) {
     if (!isRecord(blkRes.data) || !Array.isArray(blkRes.data.blocks)) {
@@ -603,6 +630,15 @@ export async function syncDocumentFromLiveBridge(
         unused: b.unused !== undefined ? Boolean(b.unused) : count === 0,
       };
     });
+  const selData = selRes.data as Record<string, unknown>;
+  const totalMatched = Math.max(entities.length, Math.trunc(toFiniteNumber(selData.totalMatched, entities.length)));
+  const entityPage = {
+    returned: entities.length,
+    totalMatched,
+    truncated: Boolean(selData.truncated) || totalMatched > entities.length,
+  };
+  const extentsMin = readPoint3(doc.extentsMin);
+  const extentsMax = readPoint3(doc.extentsMax);
   return {
     ok: true,
     snapshot: {
@@ -613,10 +649,13 @@ export async function syncDocumentFromLiveBridge(
         units: typeof doc.units === 'string' && doc.units ? doc.units : 'Millimeters',
         layout: typeof doc.layout === 'string' && doc.layout ? doc.layout : 'Model',
         modelSpaceCount: Math.max(0, Math.trunc(toFiniteNumber(doc.modelSpaceCount, entities.length))),
+        ...(extentsMin ? { extentsMin } : {}),
+        ...(extentsMax ? { extentsMax } : {}),
       },
       layers,
       entities,
       blocks,
+      entityPage,
     },
   };
 }

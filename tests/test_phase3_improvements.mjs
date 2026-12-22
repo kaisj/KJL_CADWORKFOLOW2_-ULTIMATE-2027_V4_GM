@@ -32,6 +32,7 @@ await esbuild.build({
     'src/utils/catalogService.ts',
     'src/utils/nodeHelp.ts',
     'src/utils/templateContext.ts',
+    'src/utils/cadPreview.ts',
   ],
   outdir,
   bundle: true,
@@ -50,6 +51,7 @@ const catalogSvcMod = await imp('utils/catalogService.js');
 const { CatalogService, catalogService, validateParamDef } = catalogSvcMod;
 const nodeHelp = await imp('utils/nodeHelp.js');
 const templateCtx = await imp('utils/templateContext.js');
+const cadPreview = await imp('utils/cadPreview.js');
 const { DEFAULT_BRIDGE_SETTINGS } = await imp('bridge/acadMatrix.js');
 const { analyzeSources } = await imp('bridge/verifier.js');
 const qa = await imp('utils/qaEngine.js');
@@ -1199,6 +1201,111 @@ try {
     assert.ok(appSrc.includes('detectTemplateContext({ name: workflowName, nodes, edges }') && appSrc.includes('buildTemplateCandidate(spec, built.name'));
     assert.ok(appSrc.includes('const TEMPLATE_SPECS: TemplateSpec[]') && appSrc.includes("id: 'implantation-poteaux'"), 'le registre unique des templates doit rester intact');
     assert.ok(appSrc.includes('TEMPLATE_SPECS.map(spec =>') && appSrc.includes('onSelect: () => loadTemplate(spec.build())'), 'les tuiles de templates doivent utiliser le registre unique');
+  });
+
+  await test('Aperçu DWG réel : projection, extents dynamiques, géométrie exacte, calques et surbrillance', () => {
+    const baseLayers = [
+      { name: '0', color: '#38bdf8', on: true, locked: false, frozen: false, count: 3 },
+      { name: 'HID', color: '#38bdf8', on: false, locked: false, frozen: false, count: 1 },
+      { name: 'FROZEN', color: '#38bdf8', on: true, locked: false, frozen: true, count: 1 },
+    ];
+    const line = {
+      handle: 'L1', type: 'LINE', layer: '0', x: 0, y: 0, z: 0, length: 100, area: 0, color: '#ff0000', lt: 'Continuous', rot: 0,
+      start: { x: 0, y: 0, z: 0 }, end: { x: 100, y: 0, z: 0 },
+    };
+    const scene = cadPreview.buildCadPreviewScene([line], {
+      width: 324, height: 168, padding: 12,
+      extentsMin: { x: 0, y: 0 }, extentsMax: { x: 100, y: 100 }, units: 'Millimeters',
+    });
+    assert.deepEqual(scene.docBounds, { minX: 0, minY: 0, maxX: 100, maxY: 100 });
+    assert.deepEqual(scene.geometryBounds, { minX: 0, minY: 0, maxX: 100, maxY: 0 });
+    assert.equal(scene.label, 'EXTMIN (0,0) — EXTMAX (100,100) · mm');
+    assert.equal(scene.visibleCount, 1);
+    assert.equal(scene.hiddenCount, 0);
+    assert.equal(scene.primitives.length, 1);
+    assert.equal(scene.primitives[0].d, 'M90 156L234 156', 'la ligne doit être projetée selon les extents réels (100×100)');
+    assert.equal(scene.primitives[0].color, '#ff0000');
+
+    // Les extents du document et la géométrie sont fusionnés (ici géométrie hors EXTMAX).
+    const beyond = cadPreview.buildCadPreviewScene([{ ...line, handle: 'L2', start: { x: 300, y: 0, z: 0 }, end: { x: 300, y: 50, z: 0 } }], {
+      extentsMin: { x: 0, y: 0 }, extentsMax: { x: 100, y: 100 }, units: 'Millimètres (mm)',
+    });
+    assert.equal(beyond.label, 'EXTMIN (0,0) — EXTMAX (300,100) · mm');
+    for (const p of beyond.primitives) {
+      for (const m of String(p.d).matchAll(/(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/g)) {
+        const x = Number(m[1]), y = Number(m[2]);
+        assert.ok(x >= 0 && x <= 324 && y >= 0 && y <= 168, `coordonnées projetées hors cadre : ${x},${y}`);
+      }
+    }
+
+    // Calques OFF/gelés masqués (insensible à la casse) + surbrillance prioritaire en dernier.
+    const hiddenScene = cadPreview.buildCadPreviewScene([
+      { ...line, handle: 'H1', layer: 'hid' },
+      { ...line, handle: 'F1', layer: 'FROZEN' },
+      { ...line, handle: 'VIS' },
+    ], { layers: baseLayers, highlighted: new Set(['VIS']), units: 'Millimeters' });
+    assert.equal(hiddenScene.visibleCount, 1);
+    assert.equal(hiddenScene.hiddenCount, 2);
+    assert.deepEqual(hiddenScene.primitives.map(p => p.handle), ['VIS']);
+    assert.equal(hiddenScene.primitives[0].highlighted, true);
+    assert.equal(hiddenScene.primitives[0].strokeWidth, 2.4);
+
+    // Polyligne avec bulge (arc), cercle déduit de l'aire et ARC centre/rayon/angles.
+    const poly = {
+      handle: 'P1', type: 'LWPOLYLINE', layer: '0', x: 0, y: 0, z: 0, length: 0, area: 0, color: '#00ff00', lt: 'Continuous', rot: 0, closed: false,
+      points: [
+        { x: 0, y: 0, z: 0, bulge: 1 },
+        { x: 10, y: 0, z: 0, bulge: 0 },
+        { x: 10, y: 10, z: 0, bulge: 0 },
+      ],
+    };
+    const circle = { handle: 'C1', type: 'CIRCLE', layer: '0', x: 20, y: 0, z: 0, length: 0, area: Math.PI * 9, color: '#0000ff', lt: 'Continuous', rot: 0 };
+    const arc = { handle: 'A1', type: 'ARC', layer: '0', x: 5, y: 0, z: 0, length: 0, area: 0, color: '#ffff00', lt: 'Continuous', rot: 0, radius: 5, cx: 0, cy: 0, startAngle: 0, endAngle: 90 };
+    const curves = cadPreview.buildCadPreviewScene([poly, circle, arc], { width: 324, height: 168, units: 'Millimeters' });
+    assert.ok(curves.geometryBounds.minY <= -4.9 && curves.geometryBounds.minY >= -5.1, `borne basse de l'arc bulge incorrecte : ${curves.geometryBounds.minY}`);
+    assert.ok(Math.abs(curves.geometryBounds.minX) < 1e-6 && curves.geometryBounds.maxX === 23, `bornes X incorrectes : ${curves.geometryBounds.minX}..${curves.geometryBounds.maxX}`);
+    assert.ok(Math.abs(curves.geometryBounds.maxY - 10) < 1e-6);
+    const polyPrim = curves.primitives.find(p => p.handle === 'P1');
+    const circlePrim = curves.primitives.find(p => p.handle === 'C1');
+    const arcPrim = curves.primitives.find(p => p.handle === 'A1');
+    assert.match(polyPrim.d, /^M[\d.]+ [\d.]+A[\d.]+ [\d.]+ 0 [01] 0 /, 'le bulge positif doit produire un arc SVG orienté correctement');
+    assert.match(circlePrim.d, /^M[\d.]+ [\d.]+A[\d.]+ [\d.]+ 0 1 1 /, 'le cercle doit être rendu avec son rayon réel (déduit de l’aire)');
+    assert.match(arcPrim.d, /^M[\d.]+ [\d.]+A[\d.]+ [\d.]+ 0 0 0 /, 'l’ARC doit être rendu depuis centre/rayon/angles');
+
+    // Entités masquées / document vide.
+    const empty = cadPreview.buildCadPreviewScene([], { extentsMin: { x: 0, y: 0 }, extentsMax: { x: 0, y: 0 }, units: 'Meters' });
+    assert.equal(empty.label, 'Aucune géométrie DWG · m');
+    assert.equal(empty.hasGeometry, false);
+    assert.equal(empty.primitives.length, 0);
+    assert.ok(Number.isFinite(empty.bounds.minX) && Number.isFinite(empty.bounds.maxX));
+
+    const allHidden = cadPreview.buildCadPreviewScene([{ ...line, layer: 'HID' }], { layers: baseLayers });
+    assert.equal(allHidden.visibleCount, 0);
+    assert.equal(allHidden.hiddenCount, 1);
+    assert.equal(allHidden.label, 'Aucune géométrie DWG · unités');
+    assert.equal(cadPreview.formatCadCoord(1234.567), '1234.6');
+    assert.equal(cadPreview.formatCadCoord(12.345), '12.35');
+    assert.equal(cadPreview.formatCadCoord(-0.001), '0');
+    assert.equal(cadPreview.shortUnitsLabel('Millimeters'), 'mm');
+
+    // Intégration UI et bridge : pas de retour au rendu schématique fixe.
+    const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+    assert.ok(appSrc.includes("from './utils/cadPreview'"));
+    assert.ok(appSrc.includes('buildCadPreviewScene(entities,') && appSrc.includes('data-cad-preview={isLive ? \'live\' : \'demo\'}'));
+    assert.ok(appSrc.includes('layers={layers}') && appSrc.includes('extentsMin={activeDoc.extentsMin}') && appSrc.includes('isLive={activeDoc.isLive}'));
+    assert.ok(appSrc.includes('Aperçu réel du DWG actif') && appSrc.includes('Aperçu démo local') && appSrc.includes('Aperçu réel plafonné'));
+    assert.ok(!appSrc.includes('Surbrillance temps réel des sélections DWG.'), 'le pied de l’aperçu ne doit plus promettre un temps réel en mode démo');
+    assert.ok(!appSrc.includes('EXTMIN (0,0) — EXTMAX (600,400)'), 'les extents du label ne doivent plus être codés en dur');
+    assert.ok(appSrc.includes('liveEntityPage') && appSrc.includes('setLiveEntityPage(snapRes.snapshot.entityPage'));
+
+    const clientSrc = fs.readFileSync('src/bridge/bridgeClient.ts', 'utf8');
+    assert.ok(clientSrc.includes('limit: 5000') && clientSrc.includes('entityPage') && clientSrc.includes('extentsMin'));
+    assert.ok(clientSrc.includes('layerColorByName') && clientSrc.includes('raw.radius') && clientSrc.includes('raw.bounds'));
+    const csSrc = fs.readFileSync('autocad_plugin/KJLAutomationStudioBridge/Services/CadBridgeService.cs', 'utf8');
+    assert.ok(csSrc.includes('circleEnt.Center') && csSrc.includes('arcEnt.StartAngle') && csSrc.includes('GetPointAtParameter'));
+    assert.ok(csSrc.includes('dto["bounds"]') && csSrc.includes('IsFinitePoint') && csSrc.includes('dto["radius"]'));
+    const catalogSrc = fs.readFileSync('src/catalog.ts', 'utf8');
+    assert.ok(catalogSrc.includes('radius?: number') && catalogSrc.includes('startAngle?: number') && catalogSrc.includes('bounds?:'));
   });
 
   console.log(`\n✓ Tous les tests Phase 3 ont réussi (${passed}/${passed}).\n`);

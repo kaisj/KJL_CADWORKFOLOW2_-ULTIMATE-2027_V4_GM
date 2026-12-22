@@ -3012,6 +3012,12 @@ namespace KJL.AutomationStudio.Bridge.Services
             bool hasEndpoints = false;
             Point3d startPt = Point3d.Origin;
             Point3d endPt = Point3d.Origin;
+            double radius = 0.0;
+            double cx = double.NaN;
+            double cy = double.NaN;
+            double startAngleDeg = 0.0;
+            double endAngleDeg = 0.0;
+            bool hasArc = false;
 
             var br = ent as BlockReference;
             if (br != null)
@@ -3060,6 +3066,26 @@ namespace KJL.AutomationStudio.Bridge.Services
                     {
                         try { isClosed = polyClosed.Closed; if (isClosed) area = polyClosed.Area; } catch { }
                     }
+                    var circleEnt = ent as Circle;
+                    if (circleEnt != null)
+                    {
+                        try { pos = circleEnt.Center; radius = circleEnt.Radius; } catch { }
+                    }
+                    var arcEnt = ent as Arc;
+                    if (arcEnt != null)
+                    {
+                        try
+                        {
+                            pos = arcEnt.StartPoint;
+                            radius = arcEnt.Radius;
+                            cx = arcEnt.Center.X;
+                            cy = arcEnt.Center.Y;
+                            startAngleDeg = arcEnt.StartAngle * 180.0 / Math.PI;
+                            endAngleDeg = arcEnt.EndAngle * 180.0 / Math.PI;
+                            hasArc = true;
+                        }
+                        catch { hasArc = false; }
+                    }
                 }
                 else if (ent.Bounds.HasValue)
                 {
@@ -3088,6 +3114,34 @@ namespace KJL.AutomationStudio.Bridge.Services
                     }
                 }
                 catch { polyPoints.Clear(); }
+            }
+            if (polyPoints.Count == 0)
+            {
+                var sampledCurve = ent as Curve;
+                if (sampledCurve != null && !(ent is Line) && !(ent is Polyline) && !(ent is Circle) && !(ent is Arc))
+                {
+                    try
+                    {
+                        double p0 = sampledCurve.StartParam;
+                        double p1 = sampledCurve.EndParam;
+                        if (!double.IsNaN(p0) && !double.IsNaN(p1) && Math.Abs(p1 - p0) > 1e-9)
+                        {
+                            const int steps = 48;
+                            for (int i = 0; i <= steps; i++)
+                            {
+                                double t = p0 + (p1 - p0) * ((double)i / steps);
+                                Point3d sp = sampledCurve.GetPointAtParameter(t);
+                                polyPoints.Add(new Dictionary<string, object>
+                                {
+                                    { "x", Math.Round(sp.X, 3) },
+                                    { "y", Math.Round(sp.Y, 3) },
+                                    { "z", Math.Round(sp.Z, 3) }
+                                });
+                            }
+                        }
+                    }
+                    catch { polyPoints.Clear(); }
+                }
             }
 
             var dto = new Dictionary<string, object>
@@ -3125,6 +3179,28 @@ namespace KJL.AutomationStudio.Bridge.Services
                     { "z", Math.Round(endPt.Z, 3) }
                 };
             }
+            if (!double.IsNaN(radius) && !double.IsInfinity(radius) && radius > 0)
+                dto["radius"] = Math.Round(radius, 3);
+            if (hasArc && !double.IsNaN(cx) && !double.IsNaN(cy))
+            {
+                dto["cx"] = Math.Round(cx, 3);
+                dto["cy"] = Math.Round(cy, 3);
+                dto["startAngle"] = Math.Round(startAngleDeg, 4);
+                dto["endAngle"] = Math.Round(endAngleDeg, 4);
+            }
+            try
+            {
+                var ext = ent.Bounds;
+                if (ext.HasValue && IsFinitePoint(ext.Value.MinPoint) && IsFinitePoint(ext.Value.MaxPoint))
+                {
+                    dto["bounds"] = new Dictionary<string, object>
+                    {
+                        { "min", Pt(ext.Value.MinPoint) },
+                        { "max", Pt(ext.Value.MaxPoint) }
+                    };
+                }
+            }
+            catch { }
             dto["closed"] = isClosed;
             return dto;
         }
@@ -3265,6 +3341,12 @@ namespace KJL.AutomationStudio.Bridge.Services
         private static Dictionary<string, object> Pt(Point3d p)
         {
             return new Dictionary<string, object> { { "x", Math.Round(p.X, 3) }, { "y", Math.Round(p.Y, 3) }, { "z", Math.Round(p.Z, 3) } };
+        }
+
+        private static bool IsFinitePoint(Point3d p)
+        {
+            return !double.IsNaN(p.X) && !double.IsNaN(p.Y) && !double.IsNaN(p.Z)
+                && !double.IsInfinity(p.X) && !double.IsInfinity(p.Y) && !double.IsInfinity(p.Z);
         }
 
         private static string GetString(Dictionary<string, object> d, string k, string def)

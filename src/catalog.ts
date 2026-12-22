@@ -316,7 +316,7 @@ export const NODE_CATALOG: NodeDef[] = [
 export const nodeDef = (id: string) => NODE_CATALOG.find(n => n.id === id)!;
 
 /* ---------- MOCK DWG ---------- */
-export interface CadEnt { handle: string; type: string; layer: string; block?: string; text?: string; x: number; y: number; z: number; length: number; area: number; color: string; lt: string; mark?: string; rot: number; scale?: number; hText?: number; points?: { x: number; y: number; z: number; bulge?: number }[]; start?: { x: number; y: number; z: number }; end?: { x: number; y: number; z: number }; closed?: boolean }
+export interface CadEnt { handle: string; type: string; layer: string; block?: string; text?: string; x: number; y: number; z: number; length: number; area: number; color: string; lt: string; mark?: string; rot: number; scale?: number; hText?: number; points?: { x: number; y: number; z: number; bulge?: number }[]; start?: { x: number; y: number; z: number }; end?: { x: number; y: number; z: number }; closed?: boolean; radius?: number; cx?: number; cy?: number; startAngle?: number; endAngle?: number; bounds?: { min: { x: number; y: number }; max: { x: number; y: number } } }
 export interface LayerRow { name: string; color: string; on: boolean; locked: boolean; frozen: boolean; count: number }
 
 export const DOCUMENT = {

@@ -321,7 +321,7 @@ export function SelectionStudio({
       log(`Selection Studio AutoCAD : ${res.error}`, 'error');
       return;
     }
-    const mapped = (res.data.entities || []).map(mapDtoToCadEnt);
+    const mapped = (res.data.entities || []).map(raw => mapDtoToCadEnt(raw));
     setLiveRows(mapped);
     const handles = mapped.map(e => e.handle);
     onApply(handles, `AutoCAD : ${res.data.totalMatched ?? mapped.length} entité(s) sélectionnée(s) et mise(s) en surbrillance (${res.elapsedMs} ms)`);
@@ -348,7 +348,7 @@ export function SelectionStudio({
       log(String(res.data.status || 'Sélection interactive annulée dans AutoCAD.'), 'warn');
       return;
     }
-    const mapped = (res.data.entities || []).map(mapDtoToCadEnt);
+    const mapped = (res.data.entities || []).map(raw => mapDtoToCadEnt(raw));
     setLiveRows(mapped);
     onApply(mapped.map(e => e.handle), `Sélection ${kind === 'interactive' ? 'interactive' : 'précédente'} AutoCAD : ${mapped.length} entité(s)`);
     log(`${kind === 'interactive' ? 'GetSelection' : 'SelectPrevious'} AutoCAD : ${mapped.length} entité(s) (${res.elapsedMs} ms)`, 'success');

@@ -37,6 +37,7 @@ import { HelpTip } from './components/HelpTip';
 import { NodeHoverHelp, type HoverHelpAnchor } from './components/NodeHoverHelp';
 import { TemplateContextBanner } from './components/TemplateContextBanner';
 import { buildTemplateCandidate, detectTemplateContext } from './utils/templateContext';
+import { buildCadPreviewScene, type CadPreviewPrimitive } from './utils/cadPreview';
 import { NodeStatusButton, type NodeStatusKey } from './components/NodeStatusButton';
 import { WorkflowVariablesPanel } from './components/WorkflowVariablesPanel';
 import { IssuesPanel } from './components/IssuesPanel';
@@ -466,34 +467,94 @@ const LIGHT_ENTITY_COLOR: Record<string, string> = {
   '#a3e635': '#4d7c0f', '#38bdf8': '#0284c7', '#fb923c': '#c2410c',
   '#f472b6': '#be185d', '#f87171': '#b91c1c', '#34d399': '#047857',
 };
-function CadPreview({ entities, highlighted, isLight, tall }: { entities: CadEnt[]; highlighted: Set<string>; isLight: boolean; tall?: boolean }) {
+function CadPreview({
+  entities, layers, highlighted, isLight, tall, extentsMin, extentsMax, units, isLive,
+}: {
+  entities: CadEnt[];
+  layers: LayerRow[];
+  highlighted: Set<string>;
+  isLight: boolean;
+  tall?: boolean;
+  extentsMin?: { x: number; y: number } | null;
+  extentsMax?: { x: number; y: number } | null;
+  units?: string;
+  isLive?: boolean;
+}) {
+  const width = tall ? 460 : 324;
+  const height = tall ? 260 : 168;
+  const showAnnotations = entities.length <= 160;
+  const scene = useMemo(() => buildCadPreviewScene(entities, {
+    width, height, padding: 12, highlighted, layers, extentsMin, extentsMax, units, showAnnotations,
+  }), [entities, layers, highlighted, width, height, extentsMin, extentsMax, units, showAnnotations]);
   const hasHl = highlighted.size > 0;
+  const colorOf = (p: CadPreviewPrimitive) => {
+    if (p.highlighted) return 'var(--kjl-accent)';
+    return isLight ? (LIGHT_ENTITY_COLOR[p.color.toLowerCase()] || p.color) : p.color;
+  };
+  const paths = scene.primitives.filter(p => p.kind === 'path');
+  const texts = scene.primitives.filter(p => p.kind === 'text');
+  const grouped = paths.length > 750;
+  const groups: { key: string; d: string; color: string; width: number; opacity: number; dash?: string }[] = [];
+  if (grouped) {
+    const byKey = new Map<string, { key: string; d: string; color: string; width: number; opacity: number; dash?: string }>();
+    for (const p of paths) {
+      const color = colorOf(p);
+      const opacity = hasHl && !p.highlighted ? 0.28 : 1;
+      const widthPx = p.highlighted ? Math.max(2.1, p.strokeWidth) : p.strokeWidth;
+      const key = `${color}|${opacity}|${widthPx}|${p.dash || ''}`;
+      const existing = byKey.get(key);
+      if (existing) existing.d += ` ${p.d || ''}`;
+      else byKey.set(key, { key, d: p.d || '', color, width: widthPx, opacity, ...(p.dash ? { dash: p.dash } : {}) });
+    }
+    groups.push(...byKey.values());
+  }
+  const gridX = Math.ceil(width / 28);
+  const gridY = Math.ceil(height / 28);
   return (
-    <svg viewBox="0 0 620 420" className={`w-full transition-all duration-200 ${tall ? 'h-[260px]' : 'h-[168px]'}`} onClick={e => e.stopPropagation()}>
-      <rect width="620" height="420" fill="var(--kjl-cad-bg)" />
-      {Array.from({ length: 16 }).map((_, i) => <line key={`v${i}`} x1={i * 40} y1="0" x2={i * 40} y2="420" stroke="var(--kjl-cad-grid)" strokeWidth="1" />)}
-      {Array.from({ length: 11 }).map((_, i) => <line key={`h${i}`} x1="0" y1={i * 40} x2="620" y2={i * 40} stroke="var(--kjl-cad-grid)" strokeWidth="1" />)}
-      <rect x="2" y="2" width="616" height="416" fill="none" stroke="var(--kjl-cad-frame)" strokeDasharray="6 4" />
-      <text x="8" y="16" fill="var(--kjl-cad-label)" fontSize="9" fontFamily="monospace">EXTMIN (0,0) — EXTMAX (600,400) · mm</text>
-      {entities.map(e => {
-        const hl = highlighted.has(e.handle);
-        const baseCol = isLight ? (LIGHT_ENTITY_COLOR[e.color.toLowerCase()] || e.color) : e.color;
-        const col = hl ? 'var(--kjl-accent)' : baseCol;
-        const op = hasHl && !hl ? 0.32 : 1;
-        const y = 420 - e.y;
-        const el = (() => {
-          switch (e.type) {
-            case 'LINE': return <line x1={e.x} y1={y} x2={Math.min(615, e.x + Math.max(e.length * 0.55, 8))} y2={y} stroke={col} strokeWidth={hl ? 2.6 : 1.4} />;
-            case 'LWPOLYLINE': { const w = Math.max(e.length / 3.1, 30), hh = Math.max(e.area / w, 18); return <rect x={e.x - w / 2} y={y - hh / 2} width={w} height={hh} fill="none" stroke={col} strokeWidth={hl ? 2.6 : 1.4} />; }
-            case 'CIRCLE': return <circle cx={e.x} cy={y} r={16} fill="none" stroke={col} strokeWidth={hl ? 2.6 : 1.4} />;
-            case 'INSERT': return (<g><circle cx={e.x} cy={y} r={9} fill="none" stroke={col} strokeWidth={hl ? 2.6 : 1.4} /><path d={`M${e.x - 9} ${y}h18M${e.x} ${y - 9}v18`} stroke={col} strokeWidth="1" /><text x={e.x + 12} y={y + 3} fill={col} fontSize="8.5" fontFamily="monospace">{e.block}</text></g>);
-            case 'TEXT': return <text x={e.x} y={y} fill={col} fontSize="11" fontFamily="monospace">{e.text || '∅ vide'}</text>;
-            case 'DIMENSION': return (<g><line x1={e.x} y1={y} x2={e.x + 300} y2={y} stroke={col} strokeWidth="1" /><path d={`M${e.x} ${y - 5}v10M${e.x + 300} ${y - 5}v10`} stroke={col} /><text x={e.x + 130} y={y - 5} fill={col} fontSize="9">{e.text}</text></g>);
-            default: return <circle cx={e.x} cy={y} r={3} fill={col} />;
+    <svg viewBox={`0 0 ${width} ${height}`} preserveAspectRatio="xMidYMid meet" data-cad-preview={isLive ? 'live' : 'demo'} className={`w-full transition-all duration-200 ${tall ? 'h-[260px]' : 'h-[168px]'}`} onClick={e => e.stopPropagation()}>
+      <title>{scene.label}</title>
+      <rect width={width} height={height} fill="var(--kjl-cad-bg)" />
+      {Array.from({ length: gridX + 1 }).map((_, i) => <line key={`v${i}`} x1={i * 28} y1="0" x2={i * 28} y2={height} stroke="var(--kjl-cad-grid)" strokeWidth="1" />)}
+      {Array.from({ length: gridY + 1 }).map((_, i) => <line key={`h${i}`} x1="0" y1={i * 28} x2={width} y2={i * 28} stroke="var(--kjl-cad-grid)" strokeWidth="1" />)}
+      <rect x="1.5" y="1.5" width={width - 3} height={height - 3} fill="none" stroke="var(--kjl-cad-frame)" strokeDasharray="5 4" />
+      <text x="7" y="12" fill="var(--kjl-cad-label)" fontSize="8" fontFamily="monospace">{scene.label}</text>
+      {scene.visibleCount === 0 && (
+        <text x={width / 2} y={height / 2} textAnchor="middle" fill="var(--kjl-cad-label)" fontSize="9" fontFamily="monospace">
+          {entities.length === 0 ? 'DWG sans entité visible' : 'Entités masquées (calques OFF/gelés)'}
+        </text>
+      )}
+      {grouped ? (
+        <>
+          {groups.map(g => (
+            <path key={g.key} d={g.d} fill="none" stroke={g.color} strokeWidth={g.width} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={g.dash} opacity={g.opacity} />
+          ))}
+          {texts.map((p, i) => (
+            <g key={`${p.handle}-t-${i}`} opacity={hasHl && !p.highlighted ? 0.28 : 1}>
+              <title>{p.title}</title>
+              <text x={p.x} y={p.y} fill={colorOf(p)} fontSize={p.fontSize} fontFamily="monospace" textAnchor={p.anchor || 'start'} transform={p.rotate ? `rotate(${p.rotate} ${p.x} ${p.y})` : undefined}>{p.text}</text>
+            </g>
+          ))}
+        </>
+      ) : (
+        scene.primitives.map((p, i) => {
+          const color = colorOf(p);
+          const opacity = hasHl && !p.highlighted ? 0.28 : 1;
+          if (p.kind === 'text') {
+            return (
+              <g key={`${p.handle}-${i}`} opacity={opacity}>
+                <title>{p.title}</title>
+                <text x={p.x} y={p.y} fill={color} fontSize={p.fontSize} fontFamily="monospace" textAnchor={p.anchor || 'start'} transform={p.rotate ? `rotate(${p.rotate} ${p.x} ${p.y})` : undefined}>{p.text}</text>
+              </g>
+            );
           }
-        })();
-        return <g key={e.handle} opacity={op}><title>{`${e.handle} · ${e.type} · ${e.layer}${e.block ? ' · ' + e.block : ''}${e.mark ? ' · MARK=' + e.mark : ''}`}</title>{el}{hl && <circle cx={e.x} cy={y} r={4} fill="var(--kjl-accent)" />}</g>;
-      })}
+          return (
+            <g key={`${p.handle}-${i}`} opacity={opacity}>
+              <title>{p.title}</title>
+              <path d={p.d} fill="none" stroke={color} strokeWidth={p.highlighted ? Math.max(2.1, p.strokeWidth) : p.strokeWidth} strokeLinecap="round" strokeLinejoin="round" strokeDasharray={p.dash} />
+            </g>
+          );
+        })
+      )}
     </svg>
   );
 }
@@ -632,9 +693,15 @@ export default function App() {
   const [favorites, setFavorites] = useState<Set<string>>(new Set(['pipe.chain', 'sel.advanced', 'cs.bridgeVerify', 'xl.export', 'qa.audit']));
   const [simulation, setSimulation] = useState(true);
   const [connected, setConnected] = useState(false); // true uniquement après vraie réponse HTTP /health (simulated !== true)
-  const [activeDoc, setActiveDoc] = useState<{ name: string; path: string; identity: string; units: string; layout: string; isLive: boolean }>({
+  const [activeDoc, setActiveDoc] = useState<{
+    name: string; path: string; identity: string; units: string; layout: string; isLive: boolean;
+    extentsMin?: { x: number; y: number; z?: number };
+    extentsMax?: { x: number; y: number; z?: number };
+  }>({
     name: DOCUMENT.name, path: DOCUMENT.path, identity: 'DEMO-9F3C-LOCAL', units: DOCUMENT.units, layout: DOCUMENT.layout, isLive: false,
+    extentsMin: DOCUMENT.extentsMin, extentsMax: DOCUMENT.extentsMax,
   });
+  const [liveEntityPage, setLiveEntityPage] = useState<{ returned: number; totalMatched: number; truncated: boolean } | null>(null);
   const [showConnector, setShowConnector] = useState(false);
   const [bridgeSettings, setBridgeSettings] = useState<BridgeSettings>(() => {
     try {
@@ -935,6 +1002,7 @@ export default function App() {
     let inFlight = false;
     let prevStatusKey = '';
     let lastSyncedKey = '';
+    let lastSyncAt = 0;
     let tickCount = 0;
     let knownPorts: number[] = [];
     const lastActivityByPort = new Map<number, number>();
@@ -974,6 +1042,7 @@ export default function App() {
         if (sessions.length === 0) {
           setConnected(false);
           setLiveDocName(null);
+          setLiveEntityPage(null);
           const conflict = disc.conflicts[0];
           const unbCount = disc.unbridgedProcesses.length;
           const nextKey = conflict
@@ -1050,14 +1119,20 @@ export default function App() {
         }
 
         const syncKey = `${chosen.port}|${chosen.activeDocument ?? ''}|${chosen.activeIdentity ?? ''}`;
-        if (liveReady && chosen.activeDocument && syncKey !== lastSyncedKey) {
+        if (liveReady && chosen.activeDocument && (syncKey !== lastSyncedKey || (forceFull && Date.now() - lastSyncAt > 2500))) {
           const scopedSettings: BridgeSettings = { ...bridgeSettings, port: chosen.port };
           const snapRes = await syncDocumentFromLiveBridge(scopedSettings, viaFlask);
           if (alive && snapRes.ok) {
             lastSyncedKey = syncKey;
+            lastSyncAt = Date.now();
             setEntities(snapRes.snapshot.entities);
             setLayers(snapRes.snapshot.layers);
             setBlocks(snapRes.snapshot.blocks);
+            setLiveEntityPage(snapRes.snapshot.entityPage ?? {
+              returned: snapRes.snapshot.entities.length,
+              totalMatched: snapRes.snapshot.entities.length,
+              truncated: false,
+            });
             setActiveDoc({ ...snapRes.snapshot.document, isLive: true });
             log(`DWG actif synchronisé (${chosen.year ? `AutoCAD ${chosen.year}` : `:${chosen.port}`}) : ${snapRes.snapshot.document.name} (${snapRes.snapshot.entities.length} ent., ${snapRes.snapshot.layers.length} calques, ${snapRes.snapshot.blocks.length} blocs)`, 'success');
           }
@@ -1447,6 +1522,11 @@ export default function App() {
     setLayers(snap.layers);
     setBlocks(snap.blocks);
     setLiveDocName(snap.document.name);
+    setLiveEntityPage(snap.entityPage ?? {
+      returned: snap.entities.length,
+      totalMatched: snap.entities.length,
+      truncated: false,
+    });
     setActiveDoc({ ...snap.document, isLive: true });
     setConnected(true);
   };
@@ -1469,8 +1549,10 @@ export default function App() {
     setBlocks([]);
     setLiveDocName(null);
     setLiveSessions([]);
+    setLiveEntityPage(null);
     setActiveDoc({
       name: DOCUMENT.name, path: DOCUMENT.path, identity: 'DEMO-9F3C-LOCAL', units: DOCUMENT.units, layout: DOCUMENT.layout, isLive: false,
+      extentsMin: DOCUMENT.extentsMin, extentsMax: DOCUMENT.extentsMax,
     });
   };
   const handleSelectSessionOrDoc = async (targetSession: LiveCadSession, doc?: LiveOpenDoc) => {
@@ -3566,7 +3648,7 @@ export default function App() {
                     <FileText size={13} className="text-cyan-300 shrink-0" />
                     <div className="flex-1 min-w-0 leading-tight">
                       <div className="text-[10.5px] font-bold font-mono text-slate-100 truncate">{activeDoc.name}</div>
-                      <div className="text-[9px] text-slate-500 truncate tabular-nums">{activeDoc.units} · {activeDoc.isLive ? 'DWG RÉEL' : 'démo locale'} · {entities.length} ent.</div>
+                      <div className="text-[9px] text-slate-500 truncate tabular-nums">{activeDoc.units} · {activeDoc.isLive ? 'DWG RÉEL' : 'démo locale'} · {activeDoc.isLive && liveEntityPage ? (liveEntityPage.truncated ? `${liveEntityPage.returned}/${liveEntityPage.totalMatched} ent.` : `${liveEntityPage.returned} ent.`) : `${entities.length} ent.`}</div>
                     </div>
                     <span className={`text-[8.5px] font-black px-1.5 py-0.5 rounded-full tabular-nums ${highlighted.size ? 'bg-cyan-500/20 text-cyan-200 border border-cyan-500/35' : 'bg-slate-800 text-slate-400'}`}>{highlighted.size ? `${highlighted.size} sel.` : 'DWG'}</span>
                     {isLiveMode && (
@@ -3581,10 +3663,14 @@ export default function App() {
                       <X size={11} />
                     </button>
                   </div>
-                  <CadPreview entities={entities} highlighted={highlighted} isLight={isLight} tall={cadExpanded} />
+                  <CadPreview entities={entities} layers={layers} highlighted={highlighted} isLight={isLight} tall={cadExpanded} extentsMin={activeDoc.extentsMin} extentsMax={activeDoc.extentsMax} units={activeDoc.units} isLive={activeDoc.isLive} />
                   <div className="flex items-center gap-2 px-2.5 py-1 border-t border-slate-800 text-[9px] text-slate-500">
                     <GitBranch size={10} className="text-slate-500 shrink-0" />
-                    <span className="truncate">Surbrillance temps réel des sélections DWG.</span>
+                    <span className="truncate">
+                      {activeDoc.isLive
+                        ? (liveEntityPage?.truncated ? `Aperçu réel plafonné à ${liveEntityPage.returned} / ${liveEntityPage.totalMatched} entités.` : 'Aperçu réel du DWG actif · calques et couleurs ByLayer.')
+                        : 'Aperçu démo local — synchronisez un DWG réel pour le reflet exact.'}
+                    </span>
                     {highlighted.size > 0 && <button onClick={() => setHighlighted(new Set())} className="ml-auto shrink-0 text-cyan-300 font-bold hover:text-cyan-200">Effacer</button>}
                   </div>
                 </div>)}
