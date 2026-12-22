@@ -296,10 +296,10 @@ try {
     assert.equal(res.ok, true);
     const ents = res.outputs.entities.entities;
     assert.deepEqual(ents.map(e => [e.x, e.y]), [[0, 300], [100, 300], [200, 300], [100, 100]]);
-    assert.deepEqual(ents.map(e => e.attrs.AXE_LABEL), ['A', '1', 'B', '2']);
+    assert.deepEqual(ents.map(e => e.attrs.AXE_LABEL), ['A', '1', 'A', '1']);
     assert.deepEqual(ents.map(e => e.rot), [90, 0, 90, 0]);
     assert.ok(ents.every(e => e.attrs.MARK === '' && e.attrs.TYPE === '' && e.attrs.NIVEAU === ''));
-    assert.deepEqual(ents.map(e => e.mark), ['A', '1', 'B', '2']);
+    assert.deepEqual(ents.map(e => e.mark), ['A', '1', 'A', '1']);
 
     const reverse = runBlocks(points, {
       sortOrder: 'Haut → bas, gauche → droite',
@@ -316,15 +316,101 @@ try {
     assert.deepEqual(rotated.outputs.entities.entities.map(e => e.rot), [105, 15, 105, 15]);
   });
 
-  await test('Alphabet des axes : exclut I, O et Q', () => {
-    const points = Array.from({ length: 10 }, (_, i) => ({ x: i * 10, y: 0, z: 0 }));
-    const details = points.map(p => ({ ...p, orientation: 'H', side: 'vertex' }));
+  await test('Alphabet des axes : A→Z standard (I, O, Q inclus)', () => {
+    const points = Array.from({ length: 10 }, (_, i) => ({ x: 0, y: i * 10, z: 0 }));
+    const details = points.map((p, i) => ({ ...p, orientation: 'H', side: 'vertex', axisCoord: i * 10 }));
     const res = runBlocks(points, {
       sortOrder: 'Haut → bas, gauche → droite',
       attributeTag: 'MARK', numberPrefix: '', numberPadding: 0,
       horizontalLabelType: 'Alphabétique (lettres)', orientationRotation: 'Auto : vertical 0° / horizontal 90°',
     }, details);
-    assert.deepEqual(res.outputs.entities.entities.map(e => e.attrs.MARK), ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'J', 'K']);
+    assert.deepEqual(res.outputs.entities.entities.map(e => e.attrs.MARK), ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J']);
+  });
+
+  await test('Numérotation par axe : exemple grille (vertical A→K gauche→droite, horizontal 1→3 haut→bas)', () => {
+    const entities = [];
+    for (let i = 0; i < 11; i++) {
+      const x = i * 100;
+      entities.push(line(`V${i}`, 'AXES', x, 0, x, 300));
+    }
+    for (let i = 0; i < 3; i++) {
+      const y = (i + 1) * 100;
+      entities.push(line(`H${i}`, 'AXES', -50, y, 1050, y));
+    }
+    const verts = runVerts(entities, {
+      sourceTypes: 'Lignes + polylignes',
+      pointMode: 'Sommets / extrémités',
+      sideMode: 'Tous les sommets',
+    }).outputs;
+    assert.equal(verts.count, 28);
+    assert.ok(verts.details.every(d => d.axisId && (d.orientation === 'V' || d.orientation === 'H')));
+
+    const params = {
+      sortOrder: 'Haut → bas, gauche → droite',
+      attributeTag: 'AXE_LABEL', numberPrefix: '', numberSuffix: '', numberStart: 1, numberPadding: 0,
+      verticalLabelType: 'Alphabétique (lettres)', horizontalLabelType: 'Numérique (chiffres)',
+      orientationRotation: 'Auto : vertical 0° / horizontal 90°', fillMissingAttrs: true,
+    };
+    const res = runBlocks(verts.points, params, verts.details);
+    assert.equal(res.outputs.count, 28);
+    const ents = res.outputs.entities.entities;
+    for (const e of ents) {
+      const isVertical = e.attrs.AXE_LABEL.length === 1 && /[A-Z]/.test(e.attrs.AXE_LABEL);
+      assert.equal(e.rot, isVertical ? 0 : 90, `rotation ${e.attrs.AXE_LABEL} en (${e.x},${e.y})`);
+    }
+    const verticalLabels = new Map(ents.filter(e => /[A-Z]/.test(e.attrs.AXE_LABEL)).map(e => [e.x, e.attrs.AXE_LABEL]));
+    assert.deepEqual([...Array(11)].map((_, i) => verticalLabels.get(i * 100)), ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K']);
+    const horizontalLabels = new Map(ents.filter(e => /^\d+$/.test(e.attrs.AXE_LABEL)).map(e => [e.y, e.attrs.AXE_LABEL]));
+    assert.deepEqual([...Array(3)].map((_, i) => horizontalLabels.get((i + 1) * 100)), ['3', '2', '1']);
+
+    const reverse = runBlocks(verts.points, {
+      ...params,
+      sortOrder: 'Bas → haut, droite → gauche',
+    }, verts.details);
+    const revEnts = reverse.outputs.entities.entities;
+    const revVertical = new Map(revEnts.filter(e => /[A-Z]/.test(e.attrs.AXE_LABEL)).map(e => [e.x, e.attrs.AXE_LABEL]));
+    assert.equal(revVertical.get(1000), 'A');
+    assert.equal(revVertical.get(0), 'K');
+    const revHorizontal = new Map(revEnts.filter(e => /^\d+$/.test(e.attrs.AXE_LABEL)).map(e => [e.y, e.attrs.AXE_LABEL]));
+    assert.equal(revHorizontal.get(100), '1');
+    assert.equal(revHorizontal.get(300), '3');
+  });
+
+  await test('Ancien workflow sans port details : métadonnées d’axe conservées dans les points', () => {
+    const entities = [
+      line('V2', 'AXES', 200, 0, 200, 200),
+      line('V1', 'AXES', 100, 0, 100, 200),
+      line('H1', 'AXES', 0, 100, 300, 100),
+      line('H2', 'AXES', 0, 200, 300, 200),
+    ];
+    const verts = runVerts(entities, { sideMode: 'Tous les sommets' }).outputs;
+    assert.deepEqual(verts.points.map(p => Object.keys(p).sort()), [
+      ['x', 'y', 'z'], ['x', 'y', 'z'], ['x', 'y', 'z'], ['x', 'y', 'z'],
+      ['x', 'y', 'z'], ['x', 'y', 'z'], ['x', 'y', 'z'], ['x', 'y', 'z'],
+    ]);
+    const res = runBlocks(verts.points, {
+      sortOrder: 'Haut → bas, gauche → droite',
+      attributeTag: 'MARK', numberPrefix: '', numberPadding: 0,
+      verticalLabelType: 'Alphabétique (lettres)', horizontalLabelType: 'Numérique (chiffres)',
+      orientationRotation: 'Auto : vertical 0° / horizontal 90°',
+    });
+    const ents = res.outputs.entities.entities;
+    assert.deepEqual(ents.filter(e => /[A-Z]/.test(e.attrs.MARK)).map(e => [e.x, e.attrs.MARK]).sort((a, b) => a[0] - b[0]), [
+      [100, 'A'], [100, 'A'], [200, 'B'], [200, 'B'],
+    ]);
+    assert.deepEqual(ents.filter(e => /^\d+$/.test(e.attrs.MARK)).map(e => [e.y, e.attrs.MARK]).sort((a, b) => b[0] - a[0]), [
+      [200, '1'], [200, '1'], [100, '2'], [100, '2'],
+    ]);
+  });
+
+  await test('Détection V/H par coordonnées : axes légèrement inclinés et polylignes', () => {
+    const skewedV = line('SV', 'AXES', 100, 0, 115, 300);
+    const skewedH = line('SH', 'AXES', 0, 50, 300, 60);
+    const polyV = poly('PV', 'AXES', [{ x: 200, y: 0 }, { x: 200, y: 150 }, { x: 200, y: 300 }]);
+    const diag = line('DG', 'AXES', 0, 0, 200, 200);
+    const verts = runVerts([skewedV, skewedH, polyV, diag], { sideMode: 'Début et fin uniquement' }).outputs;
+    assert.deepEqual(verts.details.map(d => d.orientation), ['V', 'V', 'H', 'H', 'V', 'V', 'D', 'D']);
+    assert.deepEqual(verts.details.filter(d => d.orientation === 'V' && d.handle === 'PV').map(d => d.axisId), ['PV', 'PV']);
   });
 
   await test('Détection des attributs de bloc : démo BLOCK_ROWS et définitions AutoCAD', () => {
@@ -378,7 +464,7 @@ try {
     assert.equal(res.outputs.simulation, true);
     const ents = res.outputs.entities.entities;
     assert.deepEqual(ents.map(e => [e.x, e.y]), [[0, 300], [100, 300], [100, 100]]);
-    assert.deepEqual(ents.map(e => e.attrs.MARK), ['A', '1', '2']);
+    assert.deepEqual(ents.map(e => e.attrs.MARK), ['A', '1', '1']);
     assert.deepEqual(ents.map(e => e.rot), [90, 0, 0]);
   });
 
@@ -391,8 +477,8 @@ try {
     assert.ok(app.includes("attributeTag: 'MARK'"));
     assert.ok(app.includes('fillMissingAttrs: true'));
     assert.ok(app.includes("orientationRotation: 'Auto : vertical 0° / horizontal 90°'"));
-    assert.ok(app.includes("verticalLabelType: 'Numérique (chiffres)'"));
-    assert.ok(app.includes("horizontalLabelType: 'Alphabétique (lettres)'"));
+    assert.ok(app.includes("verticalLabelType: 'Alphabétique (lettres)'"));
+    assert.ok(app.includes("horizontalLabelType: 'Numérique (chiffres)'"));
     assert.ok(app.includes("E(c.id, 'details', d.id, 'details')"));
 
     const cs = read('autocad_plugin/KJLAutomationStudioBridge/Services/CadBridgeService.cs');

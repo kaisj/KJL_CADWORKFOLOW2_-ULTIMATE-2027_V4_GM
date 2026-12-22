@@ -7,6 +7,7 @@ import { compileBricksToPipelinePayload } from '../bricks';
 import { topoSort, type WEdge, type WNode } from '../engine';
 import type { XlsxSheetPayload } from '../bridge/bridgeClient';
 import { describeBusinessRule, describeBusinessRuleParams, type BusinessRule } from './businessRules';
+import { layerColorPayload } from './colorValue';
 import {
   BUILTIN_QA_PROFILES,
   type QaIssue,
@@ -191,7 +192,7 @@ export function compileWorkflowToBatchSpec(
       isMutating = true;
       pushStep('layer_create', `${def.code} — Créer calque ${String(prm.name || 'STD')}`, {
         name: String(prm.name || 'KJL-STD'),
-        colorIndex: Number(prm.colorIndex ?? 4),
+        ...layerColorPayload(prm.color ?? prm.colorIndex ?? 'aci:4'),
       });
       supportedNodeCodes.push(def.code);
       continue;

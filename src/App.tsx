@@ -84,6 +84,8 @@ import {
 import { loadRenamePresets, saveCustomRenamePresets } from './utils/blockRenameEngine';
 import { BlockNameCombobox } from './components/BlockNameCombobox';
 import { CadTargetCombobox } from './components/CadTargetCombobox';
+import { ColorPickerField } from './components/ColorPickerField';
+import { ColorPickerModal } from './design/components/ColorPickerModal';
 import { buildAvailableBlockOptions } from './utils/blockOptions';
 import {
   type CadSelectorContext, type CadTargetKind, blockOptionsToTargetOptions,
@@ -352,7 +354,7 @@ function tplBlockAtPolylineVertices(): Template {
     orientationRotation: 'Auto : vertical 0° / horizontal 90°',
     sortOrder: 'Haut → bas, gauche → droite',
     attributeTag: 'MARK', numberPrefix: '', numberSuffix: '', numberStart: 1, numberPadding: 0,
-    verticalLabelType: 'Numérique (chiffres)', horizontalLabelType: 'Alphabétique (lettres)',
+    verticalLabelType: 'Alphabétique (lettres)', horizontalLabelType: 'Numérique (chiffres)',
     fillMissingAttrs: true,
   });
   const e = makeNode('core.watch', 1440, 50);
@@ -4327,6 +4329,14 @@ export default function App() {
                                       : <>Aucun attribut détecté pour « <span className="font-semibold text-slate-300">{chosenBlockName}</span> »{cadSelectorCtx.isLive ? ' — synchronisez le DWG ou vérifiez le bloc.' : ' (bloc de démo ou sans attribut).'}</>}
                                   </div>
                                 </>
+                              ) : p.type === 'color' ? (
+                                <ColorPickerField
+                                  className="mt-1 w-full justify-between"
+                                  value={selected.params[p.key] ?? p.def}
+                                  onChange={val => updateParam(selected.id, p.key, val)}
+                                  title="Couleur du calque AutoCAD"
+                                  subtitle="Choisissez un index ACI (1–255) ou une couleur vraie RGB pour le calque créé"
+                                />
                               ) : p.type === 'select' ? <select className={inpCls + ' mt-1' + errBorder} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)}>{(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}</select>
                                 : p.type === 'number' ? <input type="number" className={inpCls + ' mt-1 font-mono' + errBorder} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value === '' ? '' : Number(e.target.value))} />
                                 : p.type === 'bool' ? <input type="checkbox" checked={Boolean(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.checked)} className="mt-1 accent-cyan-400 w-4 h-4 block" />
@@ -4363,18 +4373,32 @@ export default function App() {
                                 onRefreshBlocks={bridgeSettings.runMode === 'live' ? () => syncLiveDwg() : undefined}
                               />
                             ) : p.type === 'CadLayer' ? (
-                              <CadTargetCombobox
-                                className="flex-1 min-w-0"
-                                kind="layer"
-                                allowWildcards={false}
-                                disabled={isConn}
-                                value={String(selected.params[key] ?? p.def)}
-                                onChange={val => updateParam(selected.id, key, val)}
-                                options={availableLayerOptions}
-                                isLive={cadSelectorCtx.isLive}
-                                connected={cadSelectorCtx.connected}
-                                onRefresh={cadSelectorCtx.onRefreshLive}
-                              />
+                              <div className="flex-1 min-w-0 flex items-start gap-1.5">
+                                <CadTargetCombobox
+                                  className="flex-1 min-w-0"
+                                  kind="layer"
+                                  allowWildcards={false}
+                                  disabled={isConn}
+                                  value={String(selected.params[key] ?? p.def)}
+                                  onChange={val => updateParam(selected.id, key, val)}
+                                  options={availableLayerOptions}
+                                  isLive={cadSelectorCtx.isLive}
+                                  connected={cadSelectorCtx.connected}
+                                  onRefresh={cadSelectorCtx.onRefreshLive}
+                                />
+                                {selDef.cat === 'creation' && (
+                                  <ColorPickerField
+                                    className="mt-1.5"
+                                    swatchOnly
+                                    compact
+                                    disabled={isConn}
+                                    value={selected.params.layerColor ?? 'aci:7'}
+                                    onChange={val => updateParam(selected.id, 'layerColor', val)}
+                                    title="Couleur du calque destination"
+                                    subtitle="Couleur appliquée si le calque saisi n’existe pas et est créé automatiquement dans AutoCAD"
+                                  />
+                                )}
+                              </div>
                             ) : (
                               <input disabled={isConn} className={inpCls + ' font-mono !py-1 disabled:opacity-40'} value={String(selected.params[key] ?? p.def)} onChange={e => updateParam(selected.id, key, typeof p.def === 'number' ? (e.target.value === '' ? '' : Number(e.target.value)) : e.target.value)} />
                             )}
@@ -4713,6 +4737,7 @@ export default function App() {
         return <NodeHoverHelp def={hdef} nodeTitle={hoveredTitle} currentParams={hoveredNode.params} anchor={hoverHelp.anchor} />;
       })()}
       <ConfirmModal />
+      <ColorPickerModal />
       <ToastStack />
     </div>
   );

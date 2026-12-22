@@ -30,7 +30,7 @@ export interface ParamValidatorDef {
 export interface ParamDef {
   key: string;
   label: string;
-  type: 'text' | 'number' | 'select' | 'bool' | 'textarea' | 'block' | 'layer' | 'etype' | 'layerList' | 'etypeList' | 'mark';
+  type: 'text' | 'number' | 'select' | 'bool' | 'textarea' | 'block' | 'layer' | 'color' | 'etype' | 'layerList' | 'etypeList' | 'mark';
   def: ParamValue;
   options?: string[];
   validator?: ParamValidatorDef;
@@ -187,15 +187,15 @@ export const NODE_CATALOG: NodeDef[] = [
     par('numberSuffix', 'Suffixe de numérotation', 'text', '', undefined, { maxLength: 40 }),
     par('numberStart', 'Numéro de départ', 'number', 1, undefined, { required: true, integer: true }),
     par('numberPadding', 'Chiffres de remplissage (001)', 'number', 3, undefined, { required: true, integer: true, min: 0, max: 10 }),
-    par('verticalLabelType', 'Type de libellé — axes verticaux', 'select', 'Numérique (chiffres)', ['Numérique (chiffres)', 'Alphabétique (lettres)'], { required: true }),
-    par('horizontalLabelType', 'Type de libellé — axes horizontaux', 'select', 'Alphabétique (lettres)', ['Numérique (chiffres)', 'Alphabétique (lettres)'], { required: true }),
+    par('verticalLabelType', 'Type de libellé — axes verticaux', 'select', 'Alphabétique (lettres)', ['Numérique (chiffres)', 'Alphabétique (lettres)'], { required: true }),
+    par('horizontalLabelType', 'Type de libellé — axes horizontaux', 'select', 'Numérique (chiffres)', ['Numérique (chiffres)', 'Alphabétique (lettres)'], { required: true }),
     par('fillMissingAttrs', 'Créer aussi les attributs vides manquants', 'bool', false),
   ], variants: [
     V('unit', 'Échelle 1 · rotation 0°', { scale: 1, rotation: 0 }),
     V('rot90', 'Échelle 1 · rotation 90°', { scale: 1, rotation: 90 }),
     V('half', 'Échelle 0,5 · rotation 0°', { scale: 0.5, rotation: 0 }),
     V('numbered-mark', 'Numérotation automatique MARK (PT-001)', { sortOrder: 'Haut → bas, gauche → droite', attributeTag: 'MARK', numberPrefix: 'PT-', numberSuffix: '', numberStart: 1, numberPadding: 3 }, 'Trie les points et renseigne l’attribut MARK dans l’ordre choisi.'),
-    V('axes-labels', 'Axes : vertical chiffres / horizontal lettres + rotation auto', { sortOrder: 'Haut → bas, gauche → droite', attributeTag: 'MARK', numberPrefix: '', numberSuffix: '', numberStart: 1, numberPadding: 0, verticalLabelType: 'Numérique (chiffres)', horizontalLabelType: 'Alphabétique (lettres)', orientationRotation: 'Auto : vertical 0° / horizontal 90°' }, 'Numérote les axes verticaux en 1, 2, 3…, les horizontaux en A, B, C… et tourne le bloc selon l’orientation.'),
+    V('axes-labels', 'Axes : vertical lettres / horizontal chiffres + rotation auto', { sortOrder: 'Haut → bas, gauche → droite', attributeTag: 'MARK', numberPrefix: '', numberSuffix: '', numberStart: 1, numberPadding: 0, verticalLabelType: 'Alphabétique (lettres)', horizontalLabelType: 'Numérique (chiffres)', orientationRotation: 'Auto : vertical 0° / horizontal 90°' }, 'Numérote les axes verticaux en A, B, C…, les horizontaux en 1, 2, 3… et tourne le bloc selon l’orientation.'),
   ] },
   { id: 'create.table', code: 'Entity.CreateTable', name: 'Insérer un tableau AutoCAD', cat: 'creation', engine: 'AutoCAD', desc: 'Insère un objet TABLE natif dans AutoCAD à partir d’une DataTable : titre, ligne d’en-têtes de colonnes et données, avec point d’insertion cliqué dans AutoCAD ou coordonnées X/Y. En Dry-run, aperçu sans écriture ; en Live, création réelle du tableau.', ins: [P('table', 'DataTable', undefined, undefined, 'Tableau de données à écrire dans AutoCAD (titre et en-têtes optionnels).')], outs: [
     P('table', 'DataTable', undefined, undefined, 'Tableau transmis/renvoyé avec ses lignes, pour l’étape suivante.'),
@@ -227,7 +227,7 @@ export const NODE_CATALOG: NodeDef[] = [
   { id: 'mod.mirror', code: 'Entity.Mirror', name: 'Miroir (MIRROR)', cat: 'modification', engine: 'AutoCAD', desc: 'Symétrie par rapport à un axe (ajoutez [Pb] Point de base et [Ef] Effacer source).', ins: [P('entities', 'CadEntityCollection'), P('mirrorX', 'Float', 300), P('mirrorY', 'Float', 200)], outs: [P('entities', 'CadEntityCollection')], params: [par('axis', 'Axe', 'select', 'Vertical (X)', ['Vertical (X)', 'Horizontal (Y)'])] },
   // LAYER
   { id: 'layer.list', code: 'Layer.GetLayers', name: 'Lister les calques', cat: 'layer', engine: 'AutoCAD', desc: 'Tous les calques du document + états.', ins: [P('document', 'CadDocument')], outs: [P('layers', 'List')] },
-  { id: 'layer.create', code: 'Layer.Create', name: 'Créer un calque', cat: 'layer', engine: 'AutoCAD', desc: 'Crée un calque avec couleur/linetype.', ins: [P('name', 'String', 'KJL-NOUVEAU')], outs: [P('layer', 'CadLayer')] },
+  { id: 'layer.create', code: 'Layer.Create', name: 'Créer un calque', cat: 'layer', engine: 'AutoCAD', desc: 'Crée un calque avec couleur ACI ou RGB (couleur vraie) et type de ligne.', ins: [P('name', 'String', 'KJL-NOUVEAU')], outs: [P('layer', 'CadLayer')], params: [par('color', 'Couleur du calque (ACI ou RGB)', 'color', 'aci:4')] },
   { id: 'layer.current', code: 'Layer.SetCurrent', name: 'Calque courant', cat: 'layer', engine: 'AutoCAD', desc: 'Définit le calque courant CLAYER.', ins: [P('layer', 'CadLayer', 'STRUCTURE')], outs: [P('status', 'String')] },
   { id: 'layer.audit', code: 'Layer.AuditStandards', name: 'Auditer les standards', cat: 'layer', engine: 'AutoCAD', desc: 'Compare aux profils de standards configurables.', ins: [P('document', 'CadDocument')], outs: [P('issues', 'List')] },
   { id: 'layer.groupBy', code: 'Layer.GroupEntitiesByLayer', name: 'Grouper par calque', cat: 'layer', engine: 'AutoCAD', desc: 'Dictionnaire calque → entités.', ins: [P('entities', 'CadEntityCollection')], outs: [P('groups', 'Dictionary')] },

@@ -9,6 +9,7 @@ import {
 } from '../bricks';
 import type { NodeDef } from '../catalog';
 import { AciColorField } from './AciColorField';
+import { ColorPickerField } from './ColorPickerField';
 import { CadTargetCombobox } from './CadTargetCombobox';
 import { CadSelectorContext, CadTargetKind, getTargetOptionsByKind } from '../utils/cadPattern';
 
@@ -268,6 +269,14 @@ export function BrickInspector({ def, bricks, traces = [], cadSelector, onChange
                                     isLive={cadSelector.isLive}
                                     connected={cadSelector.connected}
                                     onRefresh={cadSelector.onRefreshLive}
+                                  />
+                                ) : p.type === 'color' ? (
+                                  <ColorPickerField
+                                    className="w-full"
+                                    value={b.params[p.key] ?? p.def}
+                                    onChange={encoded => setParam(b.id, p.key, encoded)}
+                                    title="Couleur du calque AutoCAD"
+                                    subtitle="Choisissez un index ACI (1–255) ou une couleur vraie RGB pour le calque créé"
                                   />
                                 ) : p.type === 'select' ? (
                                   <select className={inp} value={String(b.params[p.key] ?? p.def)} onChange={e => setParam(b.id, p.key, e.target.value)}>

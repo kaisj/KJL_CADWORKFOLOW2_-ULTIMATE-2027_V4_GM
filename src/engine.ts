@@ -8,6 +8,7 @@ import type { BridgeSettings } from './bridge/acadMatrix';
 import { BridgeCallResult, callFlaskDeployer, callLiveEndpoint, downloadXlsxFromBackend, mapDtoToCadEnt, sanitizeXlsxFilename } from './bridge/bridgeClient';
 import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import { hasWildcard, matchesAnyCadPattern } from './utils/cadPattern';
+import { decodeColorValue, layerAutoCreateColorPayload, layerColorPayload } from './utils/colorValue';
 import { compileUserRegex } from './utils/safeRegex';
 import { computeLineIntersections } from './utils/intersections';
 import {
@@ -47,6 +48,21 @@ export const asEnts = (v: unknown): CadEnt[] => {
 };
 export const asList = (v: unknown): unknown[] => Array.isArray(v) ? v : v == null || v === '' ? [] : [v];
 const num = (v: unknown, d = 0): number => (typeof v === 'number' && isFinite(v) ? v : v != null && String(v).trim() !== '' && !isNaN(Number(v)) ? Number(v) : d);
+
+function pickAutoCreateLayerColor(
+  prm: Record<string, unknown>,
+  bOpts: Record<string, unknown>,
+): { layerColorIndex: number; layerTrueColor?: string } {
+  if (prm.layerColor !== undefined && String(prm.layerColor).trim() !== '') {
+    return layerAutoCreateColorPayload(prm.layerColor);
+  }
+  if (bOpts.layerColorIndex !== undefined) {
+    const aci = Math.max(0, Math.min(256, Math.round(num(bOpts.layerColorIndex, 7))));
+    const tc = typeof bOpts.layerTrueColor === 'string' && bOpts.layerTrueColor.trim() ? bOpts.layerTrueColor.trim() : undefined;
+    return tc ? { layerColorIndex: aci, layerTrueColor: tc } : { layerColorIndex: aci };
+  }
+  return layerAutoCreateColorPayload('aci:7');
+}
 const pt = (v: unknown, fallback = { x: 250, y: 180, z: 0 }) => {
   if (v && typeof v === 'object' && 'x' in (v as object)) { const o = v as { x: number; y: number; z?: number }; return { x: num(o.x), y: num(o.y), z: num(o.z) }; }
   if (typeof v === 'string') { const m = v.match(/-?\d+(\.\d+)?/g); if (m && m.length >= 2) return { x: +m[0], y: +m[1], z: +(m[2] || 0) }; }
@@ -78,11 +94,13 @@ function formatBlockRename(cfg: BlockRenameConfig, index: number): string {
 }
 interface TargetPoint { x: number; y: number; z: number }
 type AxisOrientation = 'V' | 'H' | 'D' | 'I';
-interface PointMeta { orientation?: AxisOrientation; side?: string; handle?: string }
+interface PointMeta { orientation?: AxisOrientation; side?: string; handle?: string; axisId?: string; axisCoord?: number }
 interface TargetPointDetail extends TargetPoint {
   orientation: AxisOrientation;
   side: string;
   handle?: string;
+  axisId?: string;
+  axisCoord?: number;
 }
 interface TargetEntry { point: TargetPoint; meta: PointMeta }
 interface BlockPlanItem {
@@ -92,6 +110,16 @@ interface BlockPlanItem {
   rotation?: number;
   orientation?: AxisOrientation;
   side?: string;
+}
+interface AxisGroup {
+  orientation: 'V' | 'H';
+  axisId?: string;
+  coord: number;
+  coordSum: number;
+  coordCount: number;
+  explicitCoord: boolean;
+  firstIndex: number;
+  indexes: number[];
 }
 
 function readTargetVec(raw: unknown): TargetPoint | null {
@@ -107,29 +135,64 @@ function readTargetVec(raw: unknown): TargetPoint | null {
 function readPointMeta(raw: unknown): PointMeta {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
   const o = raw as Record<string, unknown>;
-  const rawOrient = String(o.orientation ?? o.axisOrientation ?? o.axis ?? '').trim().toUpperCase();
+  const hiddenRaw = o.__axisMeta;
+  const hidden = hiddenRaw && typeof hiddenRaw === 'object' && !Array.isArray(hiddenRaw)
+    ? hiddenRaw as Record<string, unknown>
+    : {};
+  const field = (key: string): unknown => (o[key] !== undefined ? o[key] : hidden[key]);
+  const rawOrient = String(field('orientation') ?? field('axisOrientation') ?? field('axis') ?? '').trim().toUpperCase();
   let orientation: AxisOrientation | undefined;
   if (rawOrient === 'V' || rawOrient.includes('VERT')) orientation = 'V';
   else if (rawOrient === 'H' || rawOrient.includes('HORIZ')) orientation = 'H';
   else if (rawOrient === 'I') orientation = 'I';
   else if (rawOrient === 'D') orientation = 'D';
-  const side = typeof o.side === 'string' && o.side.trim() ? o.side.trim() : undefined;
-  const handle = typeof o.handle === 'string' && o.handle.trim() ? o.handle.trim() : undefined;
+  const side = typeof field('side') === 'string' && String(field('side')).trim() ? String(field('side')).trim() : undefined;
+  const handle = typeof field('handle') === 'string' && String(field('handle')).trim() ? String(field('handle')).trim() : undefined;
+  const rawAxisId = field('axisId') ?? field('entityId') ?? field('sourceId');
+  const axisId = typeof rawAxisId === 'string' && rawAxisId.trim() ? rawAxisId.trim() : undefined;
+  const rawAxisCoord = field('axisCoord');
+  const axisCoord = rawAxisCoord === undefined || rawAxisCoord === null || rawAxisCoord === ''
+    ? undefined
+    : num(rawAxisCoord, Number.NaN);
   return {
     ...(orientation ? { orientation } : {}),
     ...(side ? { side } : {}),
     ...(handle ? { handle } : {}),
+    ...(axisId ? { axisId } : {}),
+    ...(axisCoord !== undefined && Number.isFinite(axisCoord) ? { axisCoord } : {}),
   };
 }
 
-function axisOrientationFromDelta(dx: number, dy: number): AxisOrientation {
-  const len = Math.hypot(dx, dy);
-  if (len <= 1e-9) return 'D';
-  const angle = Math.abs(Math.atan2(dy, dx)) * 180 / Math.PI;
-  const tolDeg = 0.5;
-  if (Math.abs(angle - 90) <= tolDeg) return 'V';
-  if (Math.min(angle, 180 - angle) <= tolDeg) return 'H';
+// Métadonnées non énumérables : les points restent strictement {x,y,z} pour les nœuds et tests existants.
+function withPointMeta(point: TargetPoint, meta: PointMeta): TargetPoint {
+  try {
+    Object.defineProperty(point, '__axisMeta', { value: meta, enumerable: false, configurable: true, writable: true });
+  } catch { /* ignore */ }
+  return point;
+}
+
+const AXIS_ANGLE_TOLERANCE_DEG = 5;
+
+function axisOrientationFromDelta(dx: number, dy: number, tolDeg = AXIS_ANGLE_TOLERANCE_DEG): AxisOrientation {
+  const ax = Math.abs(dx);
+  const ay = Math.abs(dy);
+  if (Math.hypot(ax, ay) <= 1e-9) return 'D';
+  const deg = Math.atan2(ay, ax) * 180 / Math.PI;
+  if (Math.abs(90 - deg) <= tolDeg) return 'V';
+  if (deg <= tolDeg) return 'H';
   return 'D';
+}
+
+function axisOrientationFromPoints(pts: TargetPoint[]): AxisOrientation {
+  if (pts.length < 2) return 'D';
+  let minX = pts[0].x, maxX = pts[0].x, minY = pts[0].y, maxY = pts[0].y;
+  for (const p of pts) {
+    if (p.x < minX) minX = p.x;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.y > maxY) maxY = p.y;
+  }
+  return axisOrientationFromDelta(maxX - minX, maxY - minY);
 }
 
 function readLineTargetPoints(e: CadEnt): [TargetPoint, TargetPoint] {
@@ -211,7 +274,8 @@ function extractTargetPoints(
   let skipped = 0;
   const vertexEntries: TargetEntry[] = [];
 
-  for (const e of list) {
+  for (let entityIndex = 0; entityIndex < list.length; entityIndex++) {
+    const e = list[entityIndex];
     const type = String(e?.type || '').toUpperCase();
     const isLine = /^LINE$/.test(type);
     const isPoly = /POLYLINE$/.test(type);
@@ -222,16 +286,25 @@ function extractTargetPoints(
       skipped++; continue;
     }
     const handle = String(e.handle || '');
+    const axisId = handle || `E${entityIndex}`;
     if (isLine) {
       lines++;
       filtered.push(e);
       if (wantVertices) {
         const [a, b] = readLineTargetPoints(e);
         const orientation = axisOrientationFromDelta(b.x - a.x, b.y - a.y);
-        const entries: TargetEntry[] = [
-          { point: { ...a }, meta: { orientation, side: 'start', handle } },
-          { point: { ...b }, meta: { orientation, side: 'end', handle } },
-        ];
+        const axisCoord = orientation === 'V'
+          ? (a.x + b.x) / 2
+          : orientation === 'H' ? (a.y + b.y) / 2 : undefined;
+        const baseMeta: Omit<PointMeta, 'side'> = {
+          orientation, handle, axisId,
+          ...(axisCoord !== undefined ? { axisCoord } : {}),
+        };
+        const entries: TargetEntry[] = (['start', 'end'] as const).map((side, i) => {
+          const srcPoint = i === 0 ? a : b;
+          const meta: PointMeta = { ...baseMeta, side };
+          return { point: withPointMeta({ ...srcPoint }, meta), meta };
+        });
         vertexEntries.push(...pickSideEntries(entries, sideMode));
       }
     } else if (isPoly) {
@@ -241,27 +314,30 @@ function extractTargetPoints(
       filtered.push(e);
       if (wantVertices) {
         const closed = e.closed === true;
-        const orientationAt = (i: number): AxisOrientation => {
-          if (pts.length < 2) return 'D';
-          let aIdx: number;
-          let bIdx: number;
-          if (i === 0) { aIdx = 0; bIdx = 1; }
-          else if (i === pts.length - 1) { aIdx = pts.length - 2; bIdx = pts.length - 1; }
-          else { aIdx = i - 1; bIdx = i; }
-          const primary = axisOrientationFromDelta(pts[bIdx].x - pts[aIdx].x, pts[bIdx].y - pts[aIdx].y);
-          if (primary !== 'D' || i === 0 || i === pts.length - 1) return primary;
-          const next = axisOrientationFromDelta(pts[i + 1].x - pts[i].x, pts[i + 1].y - pts[i].y);
-          return next;
+        const orientation = axisOrientationFromPoints(pts);
+        let minX = pts[0].x, maxX = pts[0].x, minY = pts[0].y, maxY = pts[0].y;
+        for (const p of pts) {
+          if (p.x < minX) minX = p.x;
+          if (p.x > maxX) maxX = p.x;
+          if (p.y < minY) minY = p.y;
+          if (p.y > maxY) maxY = p.y;
+        }
+        const axisCoord = orientation === 'V'
+          ? (minX + maxX) / 2
+          : orientation === 'H' ? (minY + maxY) / 2 : undefined;
+        const baseMeta: Omit<PointMeta, 'side'> = {
+          orientation, handle, axisId,
+          ...(axisCoord !== undefined ? { axisCoord } : {}),
         };
         const sideAt = (i: number): string => {
           if (!closed && i === 0) return 'start';
           if (!closed && i === pts.length - 1) return 'end';
           return 'vertex';
         };
-        const entries: TargetEntry[] = pts.map((p, i) => ({
-          point: { x: p.x, y: p.y, z: p.z },
-          meta: { orientation: orientationAt(i), side: sideAt(i), handle },
-        }));
+        const entries: TargetEntry[] = pts.map((p, i) => {
+          const meta: PointMeta = { ...baseMeta, side: sideAt(i) };
+          return { point: withPointMeta({ x: p.x, y: p.y, z: p.z }, meta), meta };
+        });
         vertexEntries.push(...pickSideEntries(entries, sideMode));
       }
     }
@@ -307,17 +383,24 @@ function extractTargetPoints(
     orientation: e.meta.orientation || 'D',
     side: e.meta.side || 'vertex',
     ...(e.meta.handle ? { handle: e.meta.handle } : {}),
+    ...(e.meta.axisId ? { axisId: e.meta.axisId } : {}),
+    ...(e.meta.axisCoord !== undefined ? { axisCoord: e.meta.axisCoord } : {}),
   }));
   return { points, details, polylines, lines, intersections, skipped };
 }
 
-function sortTargetEntries(entries: TargetEntry[], orderRaw: string): TargetEntry[] {
+function parseSortDirections(orderRaw: string): { xDir: number; yDir: number } {
   const order = String(orderRaw ?? '').toLowerCase();
-  if (!order || order.includes('extraction') || order.includes('aucun')) return entries;
+  if (!order || order.includes('extraction') || order.includes('aucun')) return { xDir: 0, yDir: 0 };
   let yDir = 0;
   let xDir = 0;
   if (order.includes('haut') && order.includes('bas')) yDir = order.indexOf('haut') < order.indexOf('bas') ? -1 : 1;
   if (order.includes('gauche') && order.includes('droite')) xDir = order.indexOf('gauche') < order.indexOf('droite') ? 1 : -1;
+  return { xDir, yDir };
+}
+
+function sortTargetEntries(entries: TargetEntry[], orderRaw: string): TargetEntry[] {
+  const { xDir, yDir } = parseSortDirections(orderRaw);
   if (!yDir && !xDir) return entries;
   const eps = 1e-9;
   return entries
@@ -376,7 +459,7 @@ function formatSequentialLabel(
       start: Math.max(1, Math.trunc(start)),
       padding: Math.max(1, pad),
       alphaOverflow: 'spreadsheet',
-      excludedLetters: 'I, O, Q',
+      excludedLetters: '',
     };
     return formatGridAxisLabel(scheme, ordinal);
   }
@@ -424,11 +507,76 @@ function buildBlockPointPlan(
   const rotMode = parseOrientationRotationMode(prm.orientationRotation);
   const baseRot = rotationOverride !== undefined ? rotationOverride : num(prm.rotation, 0);
   const defAttrs = fillMissing ? blockAttrNames(block) : [];
-  let verticalOrdinal = 0;
-  let horizontalOrdinal = 0;
-  let otherOrdinal = 0;
+  const { xDir, yDir } = parseSortDirections(String(prm.sortOrder ?? ''));
+  const labelsByIndex: (string | undefined)[] = new Array(sorted.length);
 
-  return sorted.map(entry => {
+  const axisGroups: AxisGroup[] = [];
+  const axisCoordEps = 1e-3;
+  for (let i = 0; i < sorted.length; i++) {
+    const entry = sorted[i];
+    const orientation = entry.meta.orientation;
+    if (orientation !== 'V' && orientation !== 'H') continue;
+    const explicitCoord = entry.meta.axisCoord !== undefined && Number.isFinite(entry.meta.axisCoord);
+    const coordHint = explicitCoord
+      ? entry.meta.axisCoord!
+      : orientation === 'V' ? entry.point.x : entry.point.y;
+    let group = entry.meta.axisId
+      ? axisGroups.find(g => g.orientation === orientation && g.axisId === entry.meta.axisId)
+      : axisGroups.find(g => g.orientation === orientation && !g.axisId && Math.abs(g.coord - coordHint) <= axisCoordEps);
+    if (!group) {
+      group = {
+        orientation,
+        ...(entry.meta.axisId ? { axisId: entry.meta.axisId } : {}),
+        coord: coordHint,
+        coordSum: coordHint,
+        coordCount: 1,
+        explicitCoord,
+        firstIndex: i,
+        indexes: [],
+      };
+      axisGroups.push(group);
+    } else if (!group.explicitCoord) {
+      group.coordSum += coordHint;
+      group.coordCount++;
+      group.coord = group.coordSum / group.coordCount;
+    }
+    group.indexes.push(i);
+  }
+
+  const sortGroups = (groups: AxisGroup[], dir: number): AxisGroup[] =>
+    groups
+      .map((group, i) => ({ group, i }))
+      .sort((A, B) => {
+        if (dir) {
+          const d = (A.group.coord - B.group.coord) * dir;
+          if (Math.abs(d) > 1e-9) return d;
+        }
+        return A.group.firstIndex - B.group.firstIndex;
+      })
+      .map(x => x.group);
+
+  if (tag) {
+    const verticalGroups = sortGroups(axisGroups.filter(g => g.orientation === 'V'), xDir);
+    const horizontalGroups = sortGroups(axisGroups.filter(g => g.orientation === 'H'), yDir);
+    let verticalOrdinal = 0;
+    for (const group of verticalGroups) {
+      const label = formatSequentialLabel(verticalType, verticalOrdinal++, start, pad, prefix, suffix);
+      for (const index of group.indexes) labelsByIndex[index] = label;
+    }
+    let horizontalOrdinal = 0;
+    for (const group of horizontalGroups) {
+      const label = formatSequentialLabel(horizontalType, horizontalOrdinal++, start, pad, prefix, suffix);
+      for (const index of group.indexes) labelsByIndex[index] = label;
+    }
+    let otherOrdinal = 0;
+    for (let i = 0; i < sorted.length; i++) {
+      const orientation = sorted[i].meta.orientation;
+      if (orientation === 'V' || orientation === 'H') continue;
+      labelsByIndex[i] = formatSequentialLabel('numeric', otherOrdinal++, start, pad, prefix, suffix);
+    }
+  }
+
+  return sorted.map((entry, index) => {
     const { point, meta } = entry;
     const orientation = meta.orientation;
     const item: BlockPlanItem = {
@@ -438,14 +586,7 @@ function buildBlockPointPlan(
       ...(meta.side ? { side: meta.side } : {}),
     };
     if (tag) {
-      let label: string;
-      if (orientation === 'V') {
-        label = formatSequentialLabel(verticalType, verticalOrdinal++, start, pad, prefix, suffix);
-      } else if (orientation === 'H') {
-        label = formatSequentialLabel(horizontalType, horizontalOrdinal++, start, pad, prefix, suffix);
-      } else {
-        label = formatSequentialLabel('numeric', otherOrdinal++, start, pad, prefix, suffix);
-      }
+      const label = labelsByIndex[index] ?? formatSequentialLabel('numeric', 0, start, pad, prefix, suffix);
       item.label = label;
       const attrs: Record<string, string> = {};
       for (const name of defAttrs) attrs[name] = '';
@@ -838,7 +979,9 @@ async function tryExecuteLive(
     return { outputs: { layers: isObj(r.data) ? (r.data.layers || []) : [] }, source: src };
   }
   if (id === 'layer.create') {
-    const r = await callWithRetry(settings, 'POST', '/api/v1/layers', { name: String(inp.name || 'KJL-NOUVEAU'), simulation: ctx.simulation, ...bOpts }, bricks);
+    const rawColor = prm.color ?? bOpts.layerColor ?? 'aci:4';
+    const color = layerColorPayload(rawColor);
+    const r = await callWithRetry(settings, 'POST', '/api/v1/layers', { ...bOpts, name: String(inp.name || 'KJL-NOUVEAU'), simulation: ctx.simulation, ...color }, bricks);
     return { outputs: { layer: r.data }, source: src };
   }
   if (id === 'layer.current') {
@@ -1138,6 +1281,8 @@ async function tryExecuteLive(
       payload.x = c.x; payload.y = c.y; payload.z = c.z;
       payload.rotation = itemRot;
       payload.scale = scale;
+      payload.autoCreateLayer = bOpts.autoCreateLayer !== undefined ? Boolean(bOpts.autoCreateLayer) : true;
+      Object.assign(payload, pickAutoCreateLayerColor(prm, bOpts));
       if (item.attrs && Object.keys(item.attrs).length) payload.attributes = item.attrs;
       if (fillMissing) payload.fillMissingAttrs = true;
       const r = await callWithRetry(settings, 'POST', '/api/v1/entities/create', payload, bricks);
@@ -1173,6 +1318,8 @@ async function tryExecuteLive(
       ...bOpts,
       simulation: ctx.simulation,
     };
+    payload.autoCreateLayer = bOpts.autoCreateLayer !== undefined ? Boolean(bOpts.autoCreateLayer) : Boolean(String(inp.layer || '').trim());
+    Object.assign(payload, pickAutoCreateLayerColor(prm, bOpts));
     const r = await callWithRetry(settings, 'POST', '/api/v1/entities/create', payload, bricks);
     const d = isObj(r.data) ? r.data : {};
     return {
@@ -1715,7 +1862,11 @@ function executeCoreLocal(
     }
     case 'mod.erase': out.status = ctx.simulation ? 'SIMULATION — suppression non appliquée (0 entité supprimée)' : `Supprimé : ${firstEntInput().length} entité(s)`; break;
     case 'layer.list': out.layers = layers.map(l => ({ ...l })); break;
-    case 'layer.create': out.layer = { name: String(inp.name || 'KJL-NOUVEAU'), color: ACI_HEX[num(bOpts.colorIndex, 4)] || '#22d3ee', on: true, locked: false, frozen: false, count: 0 }; break;
+    case 'layer.create': {
+      const col = decodeColorValue(prm.color ?? 'aci:4');
+      out.layer = { name: String(inp.name || 'KJL-NOUVEAU'), color: col.hex, on: true, locked: false, frozen: false, count: 0 };
+      break;
+    }
     case 'layer.current': out.status = `CLAYER = ${inp.layer || bOpts.layer || 'STRUCTURE'}`; break;
     case 'layer.audit': out.issues = [{ rule: 'LAY-01', msg: 'Calque « 0 » utilisé pour une polyligne (zone)', severity: 'Majeure' }, { rule: 'LAY-02', msg: 'DEFPOINTS présent avec entité', severity: 'Mineure' }]; break;
     case 'layer.groupBy': { const g: Record<string, number> = {}; firstEntInput().forEach(e => { g[e.layer] = (g[e.layer] || 0) + 1; }); out.groups = g; break; }

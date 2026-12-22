@@ -12,7 +12,7 @@ import {
   LiveBlockRow, callFlaskDeployer, callStudioBridge, downloadXlsxFromBackend, mapDtoToCadEnt,
 } from '../bridge/bridgeClient';
 import { dialogService } from '../design/DialogService';
-import { aciToHex } from '../utils/cadColors';
+import { colorPickerService } from '../design/ColorPickerService';
 import type { WEdge, WNode } from '../engine';
 import {
   EXCEL_FORMULA_EXAMPLES,
@@ -44,7 +44,8 @@ import {
   DEMO_BATCH_FILES, buildBatchExportSheets, buildBatchProcessPayload,
   compileWorkflowToBatchSpec, evaluateDemoBatchFile,
 } from '../utils/batchWorkflow';
-import { AciColorField } from './AciColorField';
+import { colorFromAci, colorFromRgb, decodeColorValue, encodeColorValue, hexToRgb, layerColorPayload } from '../utils/colorValue';
+import { ColorPickerField } from './ColorPickerField';
 
 export type StudioLogKind = 'info' | 'success' | 'error' | 'warn' | 'node';
 
@@ -538,7 +539,7 @@ export function LayerStudio({
 }) {
   const isLive = settings.runMode === 'live';
   const [newName, setNewName] = useState('');
-  const [newColorIndex, setNewColorIndex] = useState(4);
+  const [newColor, setNewColor] = useState('aci:4');
   const [currentLayer, setCurrentLayer] = useState<string>('STRUCTURE');
   const [issues, setIssues] = useState<{ rule: string; handle: string; severity: string; msg: string }[]>([]);
   const [busy, setBusy] = useState(false);
@@ -550,15 +551,18 @@ export function LayerStudio({
       log(`Le calque ${clean} existe déjà.`, 'warn');
       return;
     }
+    const colorSel = decodeColorValue(newColor);
+    const colorPayload = layerColorPayload(newColor);
+    const colorText = colorSel.trueColor ? `RGB ${colorSel.r}, ${colorSel.g}, ${colorSel.b} (${colorSel.hex})` : `ACI ${colorSel.aci}`;
     if (!isLive) {
-      setLayers(ls => [...ls, { name: clean, color: aciToHex(newColorIndex), on: true, locked: false, frozen: false, count: 0 }]);
-      log(`Calque créé localement : ${clean} (aperçu Démo — aucune transaction AutoCAD)`, 'success');
+      setLayers(ls => [...ls, { name: clean, color: colorSel.hex, on: true, locked: false, frozen: false, count: 0 }]);
+      log(`Calque créé localement : ${clean} (${colorText}) — aperçu Démo — aucune transaction AutoCAD`, 'success');
       setNewName('');
       return;
     }
     setBusy(true);
     const res = await callStudioBridge<{ created?: boolean; simulation?: boolean; message?: string; handle?: string }>(
-      settings, 'POST', '/api/v1/layers', { name: clean, colorIndex: newColorIndex, simulation },
+      settings, 'POST', '/api/v1/layers', { name: clean, ...colorPayload, simulation },
     );
     setBusy(false);
     if (!res.ok) {
@@ -571,7 +575,41 @@ export function LayerStudio({
     }
     setNewName('');
     await onRefreshLiveDwg();
-    log(`Calque ${clean} créé dans AutoCAD (handle ${res.data.handle || '—'}, ACI ${newColorIndex})`, 'success');
+    log(`Calque ${clean} créé dans AutoCAD (handle ${res.data.handle || '—'}, ${colorText})`, 'success');
+  };
+
+  const editLayerColor = async (name: string, currentHex: string) => {
+    const rgb = hexToRgb(currentHex);
+    const initial = rgb ? colorFromRgb(rgb.r, rgb.g, rgb.b) : colorFromAci(7);
+    const picked = await colorPickerService.pick({
+      title: 'Choisir une couleur ACI ou RGB pour le calque',
+      subtitle: `Calque « ${name} » — index ACI 1–255 ou couleur vraie RGB`,
+      initial,
+      allowInherited: false,
+    });
+    if (!picked) return;
+    const colorText = picked.trueColor ? `RGB ${picked.r}, ${picked.g}, ${picked.b} (${picked.hex})` : `ACI ${picked.aci}`;
+    if (!isLive) {
+      setLayers(ls => ls.map(l => l.name === name ? { ...l, color: picked.hex } : l));
+      log(`Couleur du calque ${name} mise à jour localement : ${colorText}`, 'success');
+      return;
+    }
+    setBusy(true);
+    const res = await callStudioBridge<{ simulation?: boolean }>(
+      settings, 'POST', '/api/v1/layers/state',
+      { name, ...layerColorPayload(encodeColorValue(picked)), simulation },
+    );
+    setBusy(false);
+    if (!res.ok) {
+      log(`Modification couleur du calque ${name} : ${res.error}`, 'error');
+      return;
+    }
+    if (res.data.simulation) {
+      log(`Dry-run AutoCAD sur ${name} : couleur ${colorText} non appliquée — activez « ÉCRITURE DWG »`, 'warn');
+      return;
+    }
+    setLayers(ls => ls.map(l => l.name === name ? { ...l, color: picked.hex } : l));
+    log(`Couleur du calque ${name} appliquée : ${colorText}`, 'success');
   };
 
   const toggleState = async (name: string, patch: { on?: boolean; locked?: boolean; frozen?: boolean; setCurrent?: boolean }) => {
@@ -685,9 +723,15 @@ export function LayerStudio({
           <span className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold">Nouveau calque</span>
           <input className={inpCls + ' mt-1'} value={newName} onChange={e => setNewName(e.target.value)} placeholder="Nom du nouveau calque (ex. PT-NOUVEAU)…" />
         </div>
-        <div className="w-44">
-          <span className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold block mb-1">Couleur ACI</span>
-          <AciColorField value={newColorIndex} onChange={setNewColorIndex} />
+        <div className="w-52">
+          <span className="text-[10px] uppercase tracking-wide text-slate-500 font-semibold block mb-1">Couleur du calque</span>
+          <ColorPickerField
+            className="w-full justify-between"
+            value={newColor}
+            onChange={setNewColor}
+            title="Choisir une couleur ACI ou RGB pour le nouveau calque"
+            subtitle="Index des couleurs AutoCAD (ACI 1–255) ou couleur vraie RGB"
+          />
         </div>
         <button className={btnPrimary} disabled={busy || !newName.trim()} onClick={() => void createLayer()}>
           {busy ? <Loader2 size={13} className="animate-spin" /> : <Plus size={13} />} Créer
@@ -707,7 +751,14 @@ export function LayerStudio({
                 <tr key={l.name} className="border-t border-slate-800/60 hover:bg-slate-800/30">
                   <td className="px-3 py-2">
                     <span className="inline-flex items-center gap-2 font-semibold text-slate-200">
-                      <span className="w-3 h-3 rounded-sm border border-white/15" style={{ background: l.color }} />
+                      <button
+                        type="button"
+                        disabled={busy}
+                        title={`Modifier la couleur du calque (${l.color})`}
+                        onClick={() => void editLayerColor(l.name, l.color)}
+                        className="w-3.5 h-3.5 rounded-sm border border-white/20 hover:ring-2 hover:ring-cyan-400/70 disabled:opacity-40"
+                        style={{ background: l.color }}
+                      />
                       {l.name}
                       {isCur && <span className="text-[9px] font-mono px-1.5 py-0.5 rounded bg-cyan-500/20 text-cyan-300">COURANT</span>}
                     </span>

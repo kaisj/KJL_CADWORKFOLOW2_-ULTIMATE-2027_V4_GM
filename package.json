@@ -14,7 +14,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "tsc --noEmit",
-    "test": "node tests/test_design_system.mjs && node tests/test_nlp_assistant.mjs && node tests/test_bridge_and_bricks.mjs && node tests/test_phase2_features.mjs && node tests/test_phase3_improvements.mjs && node tests/test_qa_smart_features.mjs && node tests/test_execution_diagnostics.mjs && node tests/test_grid_axes.mjs && node tests/test_vertices_numbering.mjs",
+    "test": "node tests/test_design_system.mjs && node tests/test_nlp_assistant.mjs && node tests/test_bridge_and_bricks.mjs && node tests/test_phase2_features.mjs && node tests/test_phase3_improvements.mjs && node tests/test_qa_smart_features.mjs && node tests/test_execution_diagnostics.mjs && node tests/test_grid_axes.mjs && node tests/test_vertices_numbering.mjs && node tests/test_color_picker.mjs",
     "test:python": "node scripts/run-python-tests.mjs",
     "deploy:plugin": "node scripts/deploy-plugin.mjs",
     "deploy:plugin:verify": "node scripts/deploy-plugin.mjs --verify-only",

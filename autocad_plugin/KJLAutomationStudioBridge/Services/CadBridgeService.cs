@@ -216,17 +216,20 @@ namespace KJL.AutomationStudio.Bridge.Services
                 {
                     if (id.IsErased) continue;
                     var ltr = (LayerTableRecord)tr.GetObject(id, OpenMode.ForRead);
-                    layers.Add(new Dictionary<string, object>
+                    var row = new Dictionary<string, object>
                     {
                         { "handle", ltr.Handle.Value.ToString("X", CultureInfo.InvariantCulture) },
                         { "name", ltr.Name },
-                        { "colorIndex", ltr.Color.ColorIndex },
+                        { "colorIndex", ltr.Color != null ? ltr.Color.ColorIndex : 7 },
                         { "on", !ltr.IsOff },
                         { "locked", ltr.IsLocked },
                         { "frozen", ltr.IsFrozen },
                         { "isPlottable", ltr.IsPlottable },
                         { "isCurrent", id == doc.Database.Clayer }
-                    });
+                    };
+                    string trueColorHex = ColorToTrueColorHex(ltr.Color);
+                    if (!string.IsNullOrEmpty(trueColorHex)) row["trueColor"] = trueColorHex;
+                    layers.Add(row);
                 }
                 tr.Commit();
             }
@@ -240,6 +243,7 @@ namespace KJL.AutomationStudio.Bridge.Services
             bool simulation = GetBool(req, "simulation", true);
             bool setCurrent = GetBool(req, "setCurrent", false);
             short colorIndex = (short)Math.Max(1, Math.Min(255, (int)GetDouble(req, "colorIndex", 4)));
+            string trueColor = GetString(req, "trueColor", "").Trim();
 
             Document doc = RequireDocument();
             using (doc.LockDocument())
@@ -260,7 +264,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                 }
                 EnsureOperationActive();
                 lt.UpgradeOpen();
-                var ltr = new LayerTableRecord { Name = name, Color = Color.FromColorIndex(ColorMethod.ByAci, colorIndex) };
+                var ltr = new LayerTableRecord { Name = name, Color = BuildCadColor(colorIndex, trueColor) };
                 ObjectId newId = lt.Add(ltr);
                 tr.AddNewlyCreatedDBObject(ltr, true);
                 if (setCurrent) doc.Database.Clayer = newId;
@@ -289,10 +293,13 @@ namespace KJL.AutomationStudio.Bridge.Services
                     if (req.ContainsKey("on")) ltr.IsOff = !GetBool(req, "on", true);
                     if (req.ContainsKey("locked")) ltr.IsLocked = GetBool(req, "locked", false);
                     if (req.ContainsKey("frozen") && lid != doc.Database.Clayer) ltr.IsFrozen = GetBool(req, "frozen", false);
-                    if (HasNumber(req, "colorIndex"))
+                    string trueColor = GetString(req, "trueColor", "").Trim();
+                    if (HasNumber(req, "colorIndex") || !string.IsNullOrEmpty(trueColor))
                     {
-                        short ci = (short)Math.Max(1, Math.Min(255, (int)GetDouble(req, "colorIndex", 7)));
-                        ltr.Color = Color.FromColorIndex(ColorMethod.ByAci, ci);
+                        short ci = HasNumber(req, "colorIndex")
+                            ? (short)Math.Max(1, Math.Min(255, (int)GetDouble(req, "colorIndex", 7)))
+                            : (short)(ltr.Color != null ? Math.Max(1, Math.Min(255, ltr.Color.ColorIndex)) : 7);
+                        ltr.Color = BuildCadColor(ci, trueColor);
                     }
                     if (GetBool(req, "setCurrent", false) && !ltr.IsFrozen) doc.Database.Clayer = lid;
                     SafeCommit(tr);
@@ -588,7 +595,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                 if (autoCreateLayer && !string.IsNullOrEmpty(layer) && !lt.Has(layer))
                 {
                     lt.UpgradeOpen();
-                    var ltr = new LayerTableRecord { Name = layer };
+                    var ltr = new LayerTableRecord { Name = layer, Color = BuildAutoLayerColor(req) };
                     lt.Add(ltr);
                     tr.AddNewlyCreatedDBObject(ltr, true);
                 }
@@ -917,7 +924,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                 if (!simulation && autoCreateLayer && !string.IsNullOrEmpty(targetLayer) && !lt.Has(targetLayer))
                 {
                     lt.UpgradeOpen();
-                    var nl = new LayerTableRecord { Name = targetLayer };
+                    var nl = new LayerTableRecord { Name = targetLayer, Color = BuildAutoLayerColor(req) };
                     lt.Add(nl);
                     tr.AddNewlyCreatedDBObject(nl, true);
                 }
@@ -3144,8 +3151,8 @@ namespace KJL.AutomationStudio.Bridge.Services
                                             lt.UpgradeOpen();
                                             var ltr = new LayerTableRecord();
                                             ltr.Name = newLayer;
-                                            int ci = (int)GetDouble(sp, "colorIndex", 4);
-                                            if (ci >= 1 && ci <= 255) ltr.Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(Autodesk.AutoCAD.Colors.ColorMethod.ByAci, (short)ci);
+                                            short ci = (short)Math.Max(1, Math.Min(255, (int)GetDouble(sp, "colorIndex", GetDouble(sp, "layerColorIndex", 4))));
+                                            ltr.Color = BuildCadColor(ci, GetString(sp, "trueColor", GetString(sp, "layerTrueColor", "")));
                                             lt.Add(ltr);
                                             tr.AddNewlyCreatedDBObject(ltr, true);
                                             layerCount++;
@@ -3914,6 +3921,40 @@ namespace KJL.AutomationStudio.Bridge.Services
         private static string GetString(Dictionary<string, object> d, string k, string def)
         {
             return d != null && d.ContainsKey(k) && d[k] != null ? Convert.ToString(d[k], CultureInfo.InvariantCulture) : def;
+        }
+
+        private static bool TryParseTrueColorHex(string raw, out byte r, out byte g, out byte b)
+        {
+            r = 0; g = 0; b = 0;
+            string s = (raw ?? "").Trim().TrimStart('#');
+            if (s.Length == 3) s = new string(new[] { s[0], s[0], s[1], s[1], s[2], s[2] });
+            if (s.Length != 6) return false;
+            byte rr, gg, bb;
+            if (!byte.TryParse(s.Substring(0, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out rr)) return false;
+            if (!byte.TryParse(s.Substring(2, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out gg)) return false;
+            if (!byte.TryParse(s.Substring(4, 2), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out bb)) return false;
+            r = rr; g = gg; b = bb;
+            return true;
+        }
+
+        private static Color BuildCadColor(short fallbackAci, string trueColorHex)
+        {
+            byte r, g, b;
+            if (!string.IsNullOrWhiteSpace(trueColorHex) && TryParseTrueColorHex(trueColorHex, out r, out g, out b))
+                return Color.FromRgb(r, g, b);
+            return Color.FromColorIndex(ColorMethod.ByAci, (short)Math.Max(1, Math.Min(255, fallbackAci)));
+        }
+
+        private static Color BuildAutoLayerColor(Dictionary<string, object> req)
+        {
+            short ci = (short)Math.Max(1, Math.Min(255, (int)GetDouble(req, "layerColorIndex", 7)));
+            return BuildCadColor(ci, GetString(req, "layerTrueColor", ""));
+        }
+
+        private static string ColorToTrueColorHex(Color color)
+        {
+            if (color == null || color.IsByAci || color.ColorMethod == ColorMethod.ByAci) return null;
+            return string.Format(CultureInfo.InvariantCulture, "#{0:X2}{1:X2}{2:X2}", color.Red, color.Green, color.Blue);
         }
 
         private static bool GetBool(Dictionary<string, object> d, string k, bool def)

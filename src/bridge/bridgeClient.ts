@@ -1,5 +1,6 @@
 import { BLOCK_ROWS, CadEnt, DOCUMENT, LayerRow } from '../catalog';
 import { aciToHex } from '../utils/cadColors';
+import { parseBridgeTrueColor } from '../utils/colorValue';
 import { ACAD_RELEASES, BridgeSettings, DEFAULT_AUTH_HEADER } from './acadMatrix';
 
 export interface BridgeEndpointSpec {
@@ -509,7 +510,8 @@ export function mapDtoToCadEnt(raw: Record<string, unknown>, layerColor?: string
   const bMin = rawBounds ? readPoint3(rawBounds.min) : undefined;
   const bMax = rawBounds ? readPoint3(rawBounds.max) : undefined;
   const bounds = bMin && bMax ? { min: { x: bMin.x, y: bMin.y }, max: { x: bMax.x, y: bMax.y } } : undefined;
-  const fallbackColor = ci === 256 || ci === 0 ? (layerColor || '#38bdf8') : aciToHex(ci);
+  const dtoTrueColor = parseBridgeTrueColor(raw.trueColor);
+  const fallbackColor = dtoTrueColor || (ci === 256 || ci === 0 ? (layerColor || '#38bdf8') : aciToHex(ci));
   const rawAttrs = isRecord(raw.attributes) ? raw.attributes : isRecord(raw.attrs) ? raw.attrs : null;
   const attrs: Record<string, string> = {};
   if (rawAttrs) {
@@ -631,10 +633,12 @@ export async function syncDocumentFromLiveBridge(
   const rawEnts = (selRes.data as { entities: unknown[] }).entities;
   const rawLayers = (layRes.data as { layers: unknown[] }).layers;
   const layerRecords = rawLayers.filter((l): l is Record<string, unknown> => isRecord(l) && typeof l.name === 'string' && l.name.trim().length > 0);
+  const layerHexColor = (l: Record<string, unknown>) =>
+    parseBridgeTrueColor(l.trueColor) || aciToHex(Math.trunc(toFiniteNumber(l.colorIndex, 7)));
   const layerColorByName = new Map<string, string>();
   for (const l of layerRecords) {
     const name = String(l.name).trim();
-    layerColorByName.set(name.toLowerCase(), aciToHex(Math.trunc(toFiniteNumber(l.colorIndex, 7))));
+    layerColorByName.set(name.toLowerCase(), layerHexColor(l));
   }
   const entityRecords = rawEnts.filter((e): e is Record<string, unknown> => isRecord(e) && typeof e.handle === 'string' && e.handle.trim().length > 0);
   const entities = entityRecords.map(e => {
@@ -645,7 +649,7 @@ export async function syncDocumentFromLiveBridge(
     const name = String(l.name).trim();
     return {
       name,
-      color: aciToHex(Math.trunc(toFiniteNumber(l.colorIndex, 7))),
+      color: layerHexColor(l),
       on: l.on !== false,
       locked: Boolean(l.locked),
       frozen: Boolean(l.frozen),

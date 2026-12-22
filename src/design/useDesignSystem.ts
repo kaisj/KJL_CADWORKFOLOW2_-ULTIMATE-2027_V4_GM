@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import { themeEngine, type ThemeDefinition } from './ThemeRegistry';
 import { workspacePrefs, type WorkspacePrefs } from './WorkspacePrefs';
 import { dialogService, type ActiveDialog } from './DialogService';
+import { colorPickerService, type ActiveColorPicker } from './ColorPickerService';
 import { toastService, type ToastItem } from './ToastService';
 
 export function useTheme(): ThemeDefinition {
@@ -24,6 +25,14 @@ export function useActiveDialog(): ActiveDialog | null {
   return useSyncExternalStore(
     cb => dialogService.subscribe(cb),
     () => dialogService.getCurrent(),
+    () => null,
+  );
+}
+
+export function useActiveColorPicker(): ActiveColorPicker | null {
+  return useSyncExternalStore(
+    cb => colorPickerService.subscribe(cb),
+    () => colorPickerService.getCurrent(),
     () => null,
   );
 }

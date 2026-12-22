@@ -1,5 +1,6 @@
 import type { CadEnt, LayerRow, NodeDef, ParamDef } from './catalog';
 import { aciToHex } from './utils/cadColors';
+import { layerAutoCreateColorPayload } from './utils/colorValue';
 import { hasWildcard, matchesAnyCadPattern } from './utils/cadPattern';
 import { compileUserRegex } from './utils/safeRegex';
 
@@ -157,9 +158,9 @@ export const BRICK_CATALOG: BrickDef[] = [
   {
     id: 'prop.layer', key: 'Ca', code: 'OPT.LAYER', name: 'Calque cible', acadRef: 'OFFSET/CHPROP [Calque]',
     kind: 'option', phase: 'option', color: '#a3e635',
-    desc: 'Force le calque de destination et peut le créer automatiquement s’il n’existe pas (-LAYER _M).',
+    desc: 'Force le calque de destination et peut le créer automatiquement s’il n’existe pas (-LAYER _M), avec couleur ACI ou RGB.',
     appliesTo: ['creation', 'modification', 'layer', 'geometry', 'pipeline', 'annotation'],
-    params: [par('layer', 'Calque', 'layer', 'PT-STRUCT'), par('autoCreateLayer', 'Créer si absent', 'bool', true)],
+    params: [par('layer', 'Calque', 'layer', 'PT-STRUCT'), par('autoCreateLayer', 'Créer si absent', 'bool', true), par('layerColor', 'Couleur si calque créé', 'color', 'aci:7')],
     summary: p => `${p.layer}${p.autoCreateLayer ? ' (+auto)' : ''}`,
   },
   {
@@ -290,9 +291,9 @@ export const BRICK_CATALOG: BrickDef[] = [
   {
     id: 'mod.changeLayerStep', key: 'Mc', code: 'SUB.CHLAYER', name: 'Basculer de calque', acadRef: '_CHPROP [Calque]',
     kind: 'subtask', phase: 'post', color: '#fb923c',
-    desc: 'Réaffecte toutes les entités du flux vers un calque cible (création auto optionnelle).',
+    desc: 'Réaffecte toutes les entités du flux vers un calque cible (création auto optionnelle avec couleur ACI/RGB).',
     appliesTo: ['pipeline', 'modification', 'selection', 'creation', 'layer', 'qaqc'],
-    params: [par('layer', 'Nouveau calque', 'layer', 'PT-STRUCT'), par('autoCreateLayer', 'Créer si absent', 'bool', true)],
+    params: [par('layer', 'Nouveau calque', 'layer', 'PT-STRUCT'), par('autoCreateLayer', 'Créer si absent', 'bool', true), par('layerColor', 'Couleur si calque créé', 'color', 'aci:7')],
     summary: p => `→ ${p.layer}`,
   },
   {
@@ -624,6 +625,7 @@ export function compileBricksToBridgeOptions(bricks: NodeBrick[] = []): Record<s
       case 'prop.layer':
         if (p.layer) opts.layer = String(p.layer);
         opts.autoCreateLayer = Boolean(p.autoCreateLayer);
+        Object.assign(opts, layerAutoCreateColorPayload(p.layerColor ?? 'aci:7'));
         break;
       case 'prop.style':
         opts.colorIndex = num(p.colorIndex, 256);
@@ -703,9 +705,9 @@ export function compileBricksToPipelinePayload(
       case 'pipe.guard': op = 'guard'; break;
       case 'mod.translate': op = 'modify'; params = { op: 'MOVE', dx: num(p.dx), dy: num(p.dy), dz: num(p.dz) }; break;
       case 'mod.rotateStep': op = 'modify'; params = { op: 'ROTATE', angle: num(p.angle), baseX: num(p.baseX), baseY: num(p.baseY) }; break;
-      case 'mod.changeLayerStep': op = 'modify'; params = { op: 'CHANGE_LAYER', layer: String(p.layer || 'STRUCTURE'), autoCreateLayer: Boolean(p.autoCreateLayer) }; break;
+      case 'mod.changeLayerStep': op = 'modify'; params = { op: 'CHANGE_LAYER', layer: String(p.layer || 'STRUCTURE'), autoCreateLayer: Boolean(p.autoCreateLayer), ...layerAutoCreateColorPayload(p.layerColor ?? 'aci:7') }; break;
       case 'mod.flatten': op = 'modify'; params = { op: 'CHANGE_PROPS', elevation: num(p.targetZ, 0) }; break;
-      case 'prop.layer': op = 'modify'; params = { op: 'CHANGE_LAYER', layer: String(p.layer || 'STRUCTURE'), autoCreateLayer: Boolean(p.autoCreateLayer) }; break;
+      case 'prop.layer': op = 'modify'; params = { op: 'CHANGE_LAYER', layer: String(p.layer || 'STRUCTURE'), autoCreateLayer: Boolean(p.autoCreateLayer), ...layerAutoCreateColorPayload(p.layerColor ?? 'aci:7') }; break;
       case 'prop.style': op = 'modify'; params = { op: 'CHANGE_PROPS', colorIndex: num(p.colorIndex, 256), linetype: String(p.linetype || 'ByLayer') }; break;
       case 'qa.rules': op = 'audit'; break;
       case 'qa.autoFix': op = 'audit'; break;

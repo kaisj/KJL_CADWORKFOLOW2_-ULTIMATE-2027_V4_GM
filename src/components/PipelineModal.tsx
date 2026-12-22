@@ -12,6 +12,7 @@ import type { BridgeSettings } from '../bridge/acadMatrix';
 import { callLiveEndpoint } from '../bridge/bridgeClient';
 import { nodeDef } from '../catalog';
 import { AciColorField } from './AciColorField';
+import { ColorPickerField } from './ColorPickerField';
 import { CadTargetCombobox } from './CadTargetCombobox';
 import { CadSelectorContext, CadTargetKind, getTargetOptionsByKind } from '../utils/cadPattern';
 import type { WNode } from '../engine';
@@ -220,6 +221,14 @@ export function PipelineModal({ node, simulation, bridgeSettings, cadSelector, o
                                       isLive={cadSelector.isLive}
                                       connected={cadSelector.connected}
                                       onRefresh={cadSelector.onRefreshLive}
+                                    />
+                                  ) : p.type === 'color' ? (
+                                    <ColorPickerField
+                                      className="w-full"
+                                      value={b.params[p.key] ?? p.def}
+                                      onChange={encoded => onChangeBricks(bricks.map(x => x.id === b.id ? { ...x, params: { ...x.params, [p.key]: encoded } } : x))}
+                                      title="Couleur du calque AutoCAD"
+                                      subtitle="Choisissez un index ACI (1–255) ou une couleur vraie RGB pour le calque créé"
                                     />
                                   ) : p.type === 'select' ? (
                                     <select className="w-full bg-[#0d1526] border border-slate-700 rounded px-1.5 py-1 text-[10.5px] text-slate-200" value={String(b.params[p.key] ?? p.def)} onChange={e => onChangeBricks(bricks.map(x => x.id === b.id ? { ...x, params: { ...x.params, [p.key]: e.target.value } } : x))}>
