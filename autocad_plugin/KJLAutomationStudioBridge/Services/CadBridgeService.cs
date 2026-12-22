@@ -298,7 +298,7 @@ namespace KJL.AutomationStudio.Bridge.Services
                     {
                         short ci = HasNumber(req, "colorIndex")
                             ? (short)Math.Max(1, Math.Min(255, (int)GetDouble(req, "colorIndex", 7)))
-                            : (short)(ltr.Color != null ? Math.Max(1, Math.Min(255, ltr.Color.ColorIndex)) : 7);
+                            : (short)(ltr.Color != null ? Math.Max(1, Math.Min(255, (int)ltr.Color.ColorIndex)) : 7);
                         ltr.Color = BuildCadColor(ci, trueColor);
                     }
                     if (GetBool(req, "setCurrent", false) && !ltr.IsFrozen) doc.Database.Clayer = lid;
@@ -3942,7 +3942,7 @@ namespace KJL.AutomationStudio.Bridge.Services
             byte r, g, b;
             if (!string.IsNullOrWhiteSpace(trueColorHex) && TryParseTrueColorHex(trueColorHex, out r, out g, out b))
                 return Color.FromRgb(r, g, b);
-            return Color.FromColorIndex(ColorMethod.ByAci, (short)Math.Max(1, Math.Min(255, fallbackAci)));
+            return Color.FromColorIndex(ColorMethod.ByAci, (short)Math.Max(1, Math.Min(255, (int)fallbackAci)));
         }
 
         private static Color BuildAutoLayerColor(Dictionary<string, object> req)
