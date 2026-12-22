@@ -308,12 +308,14 @@ export function computeLineIntersections(entities: CadEnt[], opts: LineIntersect
 
   const hits: Hit[] = [];
   const mergeTol = Math.max(tol, 1e-6);
+  primitives.sort((a, b) => a.minX - b.minX);
   for (let i = 0; i < primitives.length; i++) {
     const s1 = primitives[i];
     for (let j = i + 1; j < primitives.length; j++) {
       const s2 = primitives[j];
+      if (s2.minX > s1.maxX) break;
       if (s1.owner === s2.owner) continue;
-      if (s1.maxX < s2.minX || s2.maxX < s1.minX || s1.maxY < s2.minY || s2.maxY < s1.minY) continue;
+      if (s1.maxY < s2.minY || s2.maxY < s1.minY) continue;
       const foundPoints = primitiveIntersections(s1, s2, tol);
       for (const p of foundPoints) {
         if (!Number.isFinite(p.x) || !Number.isFinite(p.y)) continue;

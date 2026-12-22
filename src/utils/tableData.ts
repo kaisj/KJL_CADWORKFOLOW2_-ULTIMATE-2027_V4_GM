@@ -6,6 +6,7 @@ export interface NormalizedTableData {
 
 const MAX_COLUMNS = 16;
 const MAX_ROWS = 500;
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function cellValue(v: unknown): string | number {
   if (typeof v === 'number') return Number.isFinite(v) ? v : '';
@@ -67,16 +68,18 @@ export function normalizeDataTable(input: unknown): NormalizedTableData {
     if (explicitColumns) {
       for (const c of explicitColumns) {
         const k = String(c ?? '').trim();
+        if (UNSAFE_KEYS.has(k)) continue;
         if (k && !seen.has(k.toLowerCase())) { seen.add(k.toLowerCase()); keys.push(k); }
       }
     }
     for (const o of objs) {
       for (const k of Object.keys(o)) {
+        if (UNSAFE_KEYS.has(k)) continue;
         if (!seen.has(k.toLowerCase())) { seen.add(k.toLowerCase()); keys.push(k); }
       }
     }
     columns = uniqueColumns(keys);
-    rows = objs.map(o => columns.map(c => cellValue(o[c])));
+    rows = objs.map(o => keys.map(k => cellValue(o[k])));
   } else {
     const matrix = rawRows.map(r => Array.isArray(r) ? r : [r]);
     let dataRows = matrix;
@@ -104,7 +107,9 @@ export function normalizeDataTable(input: unknown): NormalizedTableData {
 
   const tableRows = rows.map(r => {
     const o: Record<string, string | number> = {};
-    columns.forEach((c, i) => { o[c] = r[i]; });
+    columns.forEach((c, i) => {
+      if (!UNSAFE_KEYS.has(c)) o[c] = r[i];
+    });
     return o;
   });
 
