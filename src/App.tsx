@@ -35,6 +35,8 @@ import { HelpCenter } from './components/HelpCenter';
 import { GuidedTour } from './components/GuidedTour';
 import { HelpTip } from './components/HelpTip';
 import { NodeHoverHelp, type HoverHelpAnchor } from './components/NodeHoverHelp';
+import { TemplateContextBanner } from './components/TemplateContextBanner';
+import { buildTemplateCandidate, detectTemplateContext } from './utils/templateContext';
 import { NodeStatusButton, type NodeStatusKey } from './components/NodeStatusButton';
 import { WorkflowVariablesPanel } from './components/WorkflowVariablesPanel';
 import { IssuesPanel } from './components/IssuesPanel';
@@ -424,6 +426,34 @@ function tplRenumberPt(): Template {
     ],
   };
 }
+interface TemplateSpec {
+  id: string;
+  label: string;
+  group: TemplateEntry['group'];
+  desc: string;
+  accent: string;
+  pinned?: boolean;
+  build: () => Template;
+}
+const TEMPLATE_SPECS: TemplateSpec[] = [
+  { id: 'audit', label: 'Audit PT → Excel', group: 'Workflow', desc: 'Filtre les blocs PT-, extrait les attributs, audite et exporte sans écrasement.', accent: '#22d3ee', pinned: true, build: tplAudit },
+  { id: 'pipeline', label: 'Pipeline & Briques', group: 'Workflow', desc: 'Chaîne atomique OVERKILL + FLATTEN 2D + aiguillage + copie réseau ×2 + métré.', accent: '#2dd4bf', pinned: true, build: tplPipeline },
+  { id: 'xyz', label: 'Export XYZ → Excel', group: 'Workflow', desc: 'Sélection PT- triée par X, arrondie à 2 décimales et exportée en tableur.', accent: '#4ade80', pinned: true, build: tplExportXyz },
+  { id: 'layers', label: 'Standardisation calques', group: 'Workflow', desc: 'Bascule STRUCTURE → PT-STRUCT, audite les calques et génère un tableau groupé.', accent: '#a3e635', build: tplLayers },
+  { id: 'replace', label: 'Substitution blocs (pause)', group: 'Qualité & Sécurité', desc: 'Remplacement OLD- → PT-A2 protégé par pause de confirmation + rapport purge.', accent: '#fbbf24', build: tplReplaceSafe },
+  { id: 'auditfix', label: 'Audit + correction confirmée', group: 'Qualité & Sécurité', desc: 'Audit complet QA/QC puis déplacement DEFPOINTS → STRUCTURE après accord.', accent: '#fb7185', build: tplAuditFix },
+  { id: 'cleanup', label: 'Nettoyage QA/QC', group: 'Qualité & Sécurité', desc: 'Détecte anomalies, doublons géométriques et éléments purgeables vers Excel.', accent: '#f43f5e', build: tplCleanup },
+  { id: 'calepinage', label: 'Calepinage 5 m', group: 'Géométrie & BIM', desc: 'Divise un segment au pas de 5 unités avec numérotation automatique PT-1…', accent: '#c084fc', pinned: true, build: tplCalepinage },
+  { id: 'polyline-vertices', label: 'Bloc aux sommets polyligne', group: 'Géométrie & BIM', desc: 'Lance une sélection interactive dans AutoCAD : cliquez la polyligne, extrait ses sommets et insère le bloc choisi avec l’échelle et la rotation définies (PT-A1 par défaut).', accent: '#f472b6', pinned: true, build: tplBlockAtPolylineVertices },
+  { id: 'implantation-poteaux', label: 'Implantation poteaux', group: 'Géométrie & BIM', desc: 'Sélection interactive des axes dans AutoCAD (clic, fenêtre, capture, ALL…), détection de toutes les intersections, insertion du bloc poteau (COL-300 par défaut), export Excel et tableau AutoCAD natif.', accent: '#f97316', pinned: true, build: tplPoteauLayout },
+  { id: 'rename-selected-block', label: 'Renommage bloc sélectionné', group: 'Géométrie & BIM', desc: 'Sélection interactive des blocs dans AutoCAD (clic, fenêtre, capture, ALL ou tout le dessin), nommage automatique MARK de gauche à droite et de haut en bas, avec préfixe, suffixe, échelle, rotation et décalage X/Y au point de base.', accent: '#f472b6', pinned: true, build: tplRenommageBlocSelectionne },
+  { id: 'renumber-pt', label: 'Renuméroter repères PT', group: 'Géométrie & BIM', desc: 'Trie les blocs PT- par X, renumérote MARK en PT-201… et exporte le tableau avec horodatage.', accent: '#fbbf24', build: tplRenumberPt },
+  { id: 'quantity', label: 'Métré / Quantités BIM', group: 'Géométrie & BIM', desc: 'Calcule linéiques, surfaces et quantités par calque puis exporte vers Excel.', accent: '#38bdf8', build: tplQuantity },
+];
+const TEMPLATE_CANDIDATES = TEMPLATE_SPECS.map(spec => {
+  const built = spec.build();
+  return buildTemplateCandidate(spec, built.name, built.nodes, built.edges);
+});
 const catIcon = (cat: string) => ({
   document: File, selection: Crosshair, reader: Eye, geometry: Shapes, creation: Plus, modification: Wrench,
   layer: Layers, block: Box, annotation: Type, pipeline: Blocks, core: Braces, python: Code, csharp: Cpu,
@@ -2486,21 +2516,14 @@ export default function App() {
   const visibleLogs = logFilter === 'all' ? logs : logs.filter(l => l.kind === logFilter);
   const errorLogCount = logs.filter(l => l.kind === 'error').length;
   const warnLogCount = logs.filter(l => l.kind === 'warn').length;
-  const templateEntries: TemplateEntry[] = [
-    { id: 'audit', label: 'Audit PT → Excel', group: 'Workflow', desc: 'Filtre les blocs PT-, extrait les attributs, audite et exporte sans écrasement.', accent: '#22d3ee', pinned: true, onSelect: () => loadTemplate(tplAudit()) },
-    { id: 'pipeline', label: 'Pipeline & Briques', group: 'Workflow', desc: 'Chaîne atomique OVERKILL + FLATTEN 2D + aiguillage + copie réseau ×2 + métré.', accent: '#2dd4bf', pinned: true, onSelect: () => loadTemplate(tplPipeline()) },
-    { id: 'xyz', label: 'Export XYZ → Excel', group: 'Workflow', desc: 'Sélection PT- triée par X, arrondie à 2 décimales et exportée en tableur.', accent: '#4ade80', pinned: true, onSelect: () => loadTemplate(tplExportXyz()) },
-    { id: 'layers', label: 'Standardisation calques', group: 'Workflow', desc: 'Bascule STRUCTURE → PT-STRUCT, audite les calques et génère un tableau groupé.', accent: '#a3e635', onSelect: () => loadTemplate(tplLayers()) },
-    { id: 'replace', label: 'Substitution blocs (pause)', group: 'Qualité & Sécurité', desc: 'Remplacement OLD- → PT-A2 protégé par pause de confirmation + rapport purge.', accent: '#fbbf24', onSelect: () => loadTemplate(tplReplaceSafe()) },
-    { id: 'auditfix', label: 'Audit + correction confirmée', group: 'Qualité & Sécurité', desc: 'Audit complet QA/QC puis déplacement DEFPOINTS → STRUCTURE après accord.', accent: '#fb7185', onSelect: () => loadTemplate(tplAuditFix()) },
-    { id: 'cleanup', label: 'Nettoyage QA/QC', group: 'Qualité & Sécurité', desc: 'Détecte anomalies, doublons géométriques et éléments purgeables vers Excel.', accent: '#f43f5e', onSelect: () => loadTemplate(tplCleanup()) },
-    { id: 'calepinage', label: 'Calepinage 5 m', group: 'Géométrie & BIM', desc: 'Divise un segment au pas de 5 unités avec numérotation automatique PT-1…', accent: '#c084fc', pinned: true, onSelect: () => loadTemplate(tplCalepinage()) },
-    { id: 'polyline-vertices', label: 'Bloc aux sommets polyligne', group: 'Géométrie & BIM', desc: 'Lance une sélection interactive dans AutoCAD : cliquez la polyligne, extrait ses sommets et insère le bloc choisi avec l’échelle et la rotation définies (PT-A1 par défaut).', accent: '#f472b6', pinned: true, onSelect: () => loadTemplate(tplBlockAtPolylineVertices()) },
-    { id: 'implantation-poteaux', label: 'Implantation poteaux', group: 'Géométrie & BIM', desc: 'Sélection interactive des axes dans AutoCAD (clic, fenêtre, capture, ALL…), détection de toutes les intersections, insertion du bloc poteau (COL-300 par défaut), export Excel et tableau AutoCAD natif.', accent: '#f97316', pinned: true, onSelect: () => loadTemplate(tplPoteauLayout()) },
-    { id: 'rename-selected-block', label: 'Renommage bloc sélectionné', group: 'Géométrie & BIM', desc: 'Sélection interactive des blocs dans AutoCAD (clic, fenêtre, capture, ALL ou tout le dessin), nommage automatique MARK de gauche à droite et de haut en bas, avec préfixe, suffixe, échelle, rotation et décalage X/Y au point de base.', accent: '#f472b6', pinned: true, onSelect: () => loadTemplate(tplRenommageBlocSelectionne()) },
-    { id: 'renumber-pt', label: 'Renuméroter repères PT', group: 'Géométrie & BIM', desc: 'Trie les blocs PT- par X, renumérote MARK en PT-201… et exporte le tableau avec horodatage.', accent: '#fbbf24', onSelect: () => loadTemplate(tplRenumberPt()) },
-    { id: 'quantity', label: 'Métré / Quantités BIM', group: 'Géométrie & BIM', desc: 'Calcule linéiques, surfaces et quantités par calque puis exporte vers Excel.', accent: '#38bdf8', onSelect: () => loadTemplate(tplQuantity()) },
-  ];
+  const templateEntries: TemplateEntry[] = TEMPLATE_SPECS.map(spec => ({
+    id: spec.id, label: spec.label, group: spec.group, desc: spec.desc, accent: spec.accent, pinned: spec.pinned,
+    onSelect: () => loadTemplate(spec.build()),
+  }));
+  const activeTemplateContext = useMemo(
+    () => detectTemplateContext({ name: workflowName, nodes, edges }, TEMPLATE_CANDIDATES, id => NODE_CATALOG.find(d => d.id === id)?.name || id),
+    [workflowName, nodes, edges],
+  );
   const gridStep = Math.max(10, Math.min(64, 24 * view.k));
   const canvasStyle = {
     '--kjl-gx': `${view.x}px`,
@@ -3503,20 +3526,23 @@ export default function App() {
                   </button>
                 </div>
               )}
-              {prefs.showCanvasHint && (
-                <div data-overlay="1" className="kjl-glass hidden 2xl:flex absolute top-3 left-3 z-10 rounded-xl border border-slate-700/60 px-2.5 py-1.5 text-[10.5px] text-slate-400 items-center gap-2 max-w-[420px]">
-                  <span className="truncate">
-                    <strong className="text-slate-200">Glisser</strong> sélection G→D / D→G · <span className="text-cyan-300 font-semibold">Espace/Molette</span> déplacer · <span className="font-mono text-slate-300">F</span> ajuster
-                  </span>
-                  <button
-                    onClick={() => workspacePrefs.update({ showCanvasHint: false })}
-                    className="p-0.5 rounded text-slate-500 hover:text-slate-100 shrink-0"
-                    title="Masquer l’astuce"
-                  >
-                    <X size={11} />
-                  </button>
-                </div>
-              )}
+              <div className="absolute top-3 left-3 z-20 flex flex-col items-start gap-1.5 max-w-[min(460px,calc(100%-24px))] pointer-events-none">
+                {nodes.length > 0 && <TemplateContextBanner context={activeTemplateContext} />}
+                {prefs.showCanvasHint && (
+                  <div data-overlay="1" className="kjl-glass hidden 2xl:flex pointer-events-auto rounded-xl border border-slate-700/60 px-2.5 py-1.5 text-[10.5px] text-slate-400 items-center gap-2 max-w-[420px]">
+                    <span className="truncate">
+                      <strong className="text-slate-200">Glisser</strong> sélection G→D / D→G · <span className="text-cyan-300 font-semibold">Espace/Molette</span> déplacer · <span className="font-mono text-slate-300">F</span> ajuster
+                    </span>
+                    <button
+                      onClick={() => workspacePrefs.update({ showCanvasHint: false })}
+                      className="p-0.5 rounded text-slate-500 hover:text-slate-100 shrink-0"
+                      title="Masquer l’astuce"
+                    >
+                      <X size={11} />
+                    </button>
+                  </div>
+                )}
+              </div>
               {nodes.length === 0 && (
                 <div className="absolute inset-0 flex items-center justify-center z-10 pointer-events-none p-4">
                   <div data-overlay="1" className="kjl-glass-strong pointer-events-auto rounded-2xl border border-slate-700/70 px-7 py-6 text-center max-w-sm space-y-3 slide-up">

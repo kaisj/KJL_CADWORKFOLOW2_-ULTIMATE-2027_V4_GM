@@ -31,6 +31,7 @@ await esbuild.build({
     'src/utils/sequenceChain.ts',
     'src/utils/catalogService.ts',
     'src/utils/nodeHelp.ts',
+    'src/utils/templateContext.ts',
   ],
   outdir,
   bundle: true,
@@ -48,6 +49,7 @@ const seqChain = await imp('utils/sequenceChain.js');
 const catalogSvcMod = await imp('utils/catalogService.js');
 const { CatalogService, catalogService, validateParamDef } = catalogSvcMod;
 const nodeHelp = await imp('utils/nodeHelp.js');
+const templateCtx = await imp('utils/templateContext.js');
 const { DEFAULT_BRIDGE_SETTINGS } = await imp('bridge/acadMatrix.js');
 const { analyzeSources } = await imp('bridge/verifier.js');
 const qa = await imp('utils/qaEngine.js');
@@ -1126,6 +1128,77 @@ try {
     assert.ok(/startNodeDrag[\s\S]{0,400}hideHoverHelp\(\)/.test(appSrc), 'le drag doit masquer l’infobulle');
     assert.ok(appSrc.includes('if (hoverHelpTimerRef.current !== null) window.clearTimeout(hoverHelpTimerRef.current)'), 'le timer doit être nettoyé au démontage');
     assert.ok(appSrc.includes('[draggingId, view.x, view.y, view.k]'), 'l’infobulle doit se masquer au drag et au zoom/pan');
+  });
+
+  await test('Bandeau de template sur le canvas : détection par nom, par graphe et fonction déduite', () => {
+    const nodes = [
+      { id: 'a', defId: 'doc.active', x: 40, y: 100 },
+      { id: 'b', defId: 'sel.interactive', x: 300, y: 100 },
+      { id: 'c', defId: 'geo.lineIntersections', x: 560, y: 100 },
+    ];
+    const edges = [
+      { from: 'a', fromPort: 'document', to: 'b', toPort: 'document' },
+      { from: 'b', fromPort: 'selection', to: 'c', toPort: 'entities' },
+    ];
+    const descriptor = { id: 'poteaux', label: 'Implantation poteaux', group: 'Géométrie & BIM', desc: 'Sélection des axes puis intersections et blocs poteaux.', accent: '#f97316' };
+    const candidate = templateCtx.buildTemplateCandidate(descriptor, 'Implantation poteaux', nodes, edges);
+
+    const byName = templateCtx.detectTemplateContext({ name: 'Implantation poteaux', nodes, edges }, [candidate], () => '');
+    assert.equal(byName.kind, 'template');
+    assert.equal(byName.templateId, 'poteaux');
+    assert.equal(byName.badge, 'Template actif');
+    assert.equal(byName.desc, descriptor.desc);
+    assert.equal(byName.nodeCount, 3);
+
+    // Les positions des nœuds n’influencent pas la signature du graphe
+    const moved = nodes.map(n => ({ ...n, x: n.x + 111, y: n.y - 37 }));
+    assert.equal(templateCtx.computeGraphSignature(moved, edges), candidate.signature);
+
+    // Template chargé puis modifié sur le canvas
+    const modifiedNodes = [...nodes, { id: 'd', defId: 'xl.export', x: 820, y: 100 }];
+    const adapted = templateCtx.detectTemplateContext({ name: 'Implantation poteaux', nodes: modifiedNodes, edges }, [candidate], () => '');
+    assert.equal(adapted.kind, 'adapted');
+    assert.equal(adapted.badge, 'Template adapté');
+    assert.match(adapted.note, /modifié/);
+    assert.equal(adapted.desc, descriptor.desc);
+
+    // Nom personnalisé mais graphe identique : template reconnu automatiquement
+    const deduced = templateCtx.detectTemplateContext({ name: 'Mon flux à moi', nodes, edges }, [candidate], () => '');
+    assert.equal(deduced.kind, 'deduced');
+    assert.equal(deduced.templateId, 'poteaux');
+    assert.equal(deduced.label, 'Implantation poteaux');
+    assert.equal(deduced.badge, 'Template reconnu');
+    assert.match(deduced.note, /automatiquement/);
+
+    // Graphe inconnu : fonction déduite de l’enchaînement des nœuds (hors document/watch)
+    const defNames = { 'doc.active': 'Document actif', 'geo.divide': 'Diviser un segment', 'xl.export': 'Exporter vers Excel', 'core.watch': 'Regarder (Watch)' };
+    const customNodes = [
+      { id: 'a', defId: 'doc.active', x: 0 },
+      { id: 'b', defId: 'geo.divide', x: 200 },
+      { id: 'c', defId: 'xl.export', x: 400 },
+      { id: 'd', defId: 'core.watch', x: 600 },
+    ];
+    const custom = templateCtx.detectTemplateContext({ name: '', nodes: customNodes, edges: [] }, [candidate], id => defNames[id] || id);
+    assert.equal(custom.kind, 'custom');
+    assert.equal(custom.badge, 'Fonction déduite');
+    assert.equal(custom.label, 'Workflow personnalisé');
+    assert.deepEqual(custom.steps, ['Diviser un segment', 'Exporter vers Excel']);
+    assert.match(custom.desc, /Diviser un segment → Exporter vers Excel/);
+    assert.ok(!custom.steps.includes('Document actif') && !custom.steps.includes('Regarder (Watch)'));
+
+    const empty = templateCtx.detectTemplateContext({ name: 'Vide', nodes: [], edges: [] }, [candidate], id => defNames[id] || id);
+    assert.equal(empty.kind, 'custom');
+    assert.match(empty.desc, /Aucune étape/);
+
+    // Intégration UI : bandeau non bloquant rendu dans le canvas, alimenté par le registre de templates
+    const bannerSrc = fs.readFileSync('src/components/TemplateContextBanner.tsx', 'utf8');
+    assert.ok(bannerSrc.includes('data-template-banner="1"') && bannerSrc.includes('data-template-kind={context.kind}'));
+    assert.ok(bannerSrc.includes('pointer-events-none') && bannerSrc.includes('context.desc') && bannerSrc.includes('context.note'));
+    const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+    assert.ok(appSrc.includes("from './components/TemplateContextBanner'") && appSrc.includes('<TemplateContextBanner context={activeTemplateContext} />'));
+    assert.ok(appSrc.includes('detectTemplateContext({ name: workflowName, nodes, edges }') && appSrc.includes('buildTemplateCandidate(spec, built.name'));
+    assert.ok(appSrc.includes('const TEMPLATE_SPECS: TemplateSpec[]') && appSrc.includes("id: 'implantation-poteaux'"), 'le registre unique des templates doit rester intact');
+    assert.ok(appSrc.includes('TEMPLATE_SPECS.map(spec =>') && appSrc.includes('onSelect: () => loadTemplate(spec.build())'), 'les tuiles de templates doivent utiliser le registre unique');
   });
 
   console.log(`\n✓ Tous les tests Phase 3 ont réussi (${passed}/${passed}).\n`);
