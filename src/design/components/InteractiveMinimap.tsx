@@ -11,9 +11,10 @@ interface Props {
   view: { x: number; y: number; k: number };
   viewportSize: { w: number; h: number };
   onCenterWorld: (wx: number, wy: number) => void;
+  onFocusNode: (node: WNode) => void;
 }
 
-export function InteractiveMinimap({ nodes, edges, nodeWidth, nodeHeight, view, viewportSize, onCenterWorld }: Props) {
+export function InteractiveMinimap({ nodes, edges, nodeWidth, nodeHeight, view, viewportSize, onCenterWorld, onFocusNode }: Props) {
   const svgRef = useRef<SVGSVGElement>(null);
 
   // Compute dynamic world bounds so minimap scales gracefully to any graph size
@@ -93,6 +94,7 @@ export function InteractiveMinimap({ nodes, edges, nodeWidth, nodeHeight, view, 
         {nodes.map(n => (
           <rect
             key={n.id}
+            data-minimap-node={n.id}
             x={n.x}
             y={n.y}
             width={nodeWidth}
@@ -100,6 +102,8 @@ export function InteractiveMinimap({ nodes, edges, nodeWidth, nodeHeight, view, 
             rx={16}
             fill={catColor(nodeDef(n.defId).cat)}
             opacity={n.state === 'error' ? 1 : 0.85}
+            className="cursor-pointer"
+            onPointerDown={e => { e.stopPropagation(); e.preventDefault(); onFocusNode(n); }}
           />
         ))}
         {viewportSize.w > 0 && (
@@ -112,6 +116,7 @@ export function InteractiveMinimap({ nodes, edges, nodeWidth, nodeHeight, view, 
             fill="var(--kjl-accent-soft)"
             stroke="var(--kjl-accent)"
             strokeWidth={Math.max(6, worldW / 180)}
+            pointerEvents="none"
           />
         )}
       </svg>

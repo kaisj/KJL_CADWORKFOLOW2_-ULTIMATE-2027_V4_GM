@@ -1811,6 +1811,27 @@ export default function App() {
     setView(v => ({ ...v, x: Math.round(r.width / 2 - wx * v.k), y: Math.round(r.height / 2 - wy * v.k) }));
   };
 
+  const focusNodeFromMinimap = (node: WNode) => {
+    setSelectedId(node.id);
+    setCtxMenu(null);
+    const r = canvasRef.current?.getBoundingClientRect();
+    if (!r || r.width < 200 || r.height < 160) return;
+    const nh = nodeHeight(node);
+    const padX = 96;
+    const padTop = 84;
+    const padBottom = showCad ? 220 : 96;
+    const availW = Math.max(160, r.width - padX * 2);
+    const availH = Math.max(120, r.height - padTop - padBottom);
+    const k = Math.min(1.35, Math.max(0.75, Math.min(availW / NODE_W, availH / Math.max(120, nh))));
+    const cx = node.x + NODE_W / 2;
+    const cy = node.y + nh / 2;
+    setView({
+      k,
+      x: Math.round(r.width / 2 - cx * k),
+      y: Math.round(padTop + availH / 2 - cy * k),
+    });
+  };
+
   const startPanelResize = (axis: 'left' | 'right' | 'bottom', e: React.PointerEvent) => {
     e.preventDefault();
     const startX = e.clientX, startY = e.clientY;
@@ -3696,6 +3717,7 @@ export default function App() {
                   view={view}
                   viewportSize={canvasSize}
                   onCenterWorld={centerWorld}
+                  onFocusNode={focusNodeFromMinimap}
                 />
               )}
               {ctxMenu && (

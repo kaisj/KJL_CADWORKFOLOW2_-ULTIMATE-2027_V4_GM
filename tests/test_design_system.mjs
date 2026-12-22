@@ -186,6 +186,19 @@ try {
     assert.equal(ts.getItems().length, 0);
   });
 
+  await test('InteractiveMinimap : clic sur un nœud → zoom direct et centrage dans App', () => {
+    const miniSrc = fs.readFileSync('src/design/components/InteractiveMinimap.tsx', 'utf8');
+    assert.ok(miniSrc.includes('onFocusNode: (node: WNode) => void'));
+    assert.ok(miniSrc.includes('data-minimap-node={n.id}'));
+    assert.ok(miniSrc.includes('onPointerDown={e => { e.stopPropagation(); e.preventDefault(); onFocusNode(n); }}'));
+    assert.ok(miniSrc.includes('pointerEvents="none"'), 'le cadre viewport ne doit pas bloquer le clic sur les nœuds');
+    const appSrc = fs.readFileSync('src/App.tsx', 'utf8');
+    assert.ok(appSrc.includes('const focusNodeFromMinimap = (node: WNode)'));
+    assert.ok(appSrc.includes('setSelectedId(node.id)'));
+    assert.ok(/focusNodeFromMinimap[\s\S]{0,700}setView\(\{\s*k,[\s\S]{0,200}x: Math\.round\(r\.width \/ 2 - cx \* k\)/.test(appSrc));
+    assert.ok(appSrc.includes('onFocusNode={focusNodeFromMinimap}'));
+  });
+
   console.log(`\nTOUS LES TESTS PASSENT : ${passed}/${passed}`);
 } finally {
   fs.rmSync(outdir, { recursive: true, force: true });
