@@ -719,6 +719,10 @@ namespace KJL.AutomationStudio.Bridge.Services
         {
             var rawColumns = req.ContainsKey("columns") ? req["columns"] as List<object> : null;
             var rawRows = req.ContainsKey("rows") ? req["rows"] as List<object> : null;
+            if (rawColumns != null && rawColumns.Count > 16)
+                throw new ArgumentException("Trop de colonnes pour le tableau AutoCAD (max 16).");
+            if (rawRows != null && rawRows.Count > 500)
+                throw new ArgumentException("Trop de lignes pour le tableau AutoCAD (max 500).");
 
             var columns = new List<string>();
             if (rawColumns != null)
@@ -780,7 +784,7 @@ namespace KJL.AutomationStudio.Bridge.Services
             }
 
             bool includeHeader = GetBool(req, "header", true);
-            string title = GetString(req, "title", "Coordonnees").Trim();
+            string title = TableCellText(GetString(req, "title", "Coordonnees").Trim());
             double textHeight = GetDouble(req, "textHeight", 2.5);
             if (!(textHeight > 0) || double.IsNaN(textHeight) || double.IsInfinity(textHeight)) textHeight = 2.5;
             if (textHeight < 0.1) textHeight = 0.1;
@@ -1638,6 +1642,9 @@ namespace KJL.AutomationStudio.Bridge.Services
         public Dictionary<string, object> PickPoint(Dictionary<string, object> req)
         {
             string promptMsg = GetString(req, "message", "Cliquez un point dans AutoCAD : ");
+            promptMsg = promptMsg.Replace("\r", " ").Replace("\n", " ").Replace("\0", "").Trim();
+            if (promptMsg.Length > 200) promptMsg = promptMsg.Substring(0, 200);
+            if (string.IsNullOrEmpty(promptMsg)) promptMsg = "Cliquez un point dans AutoCAD : ";
             Document doc = RequireDocument();
             if (doc.Editor == null) throw new InvalidOperationException("Editeur AutoCAD indisponible.");
 

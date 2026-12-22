@@ -1,5 +1,6 @@
 import { CATEGORIES, NODE_CATALOG } from '../catalog';
 import type { NodeDef, NodeVariantDef, ParamDef, ParamValue, ParamValidatorDef } from '../catalog';
+import { compileUserRegex } from './safeRegex';
 
 export type CatalogIssueCode =
   | 'unknown-node'
@@ -135,13 +136,11 @@ export function validateParamDef(param: ParamDef, rawValue: unknown, nodeId = ''
       push('max-length', `« ${param.label} » doit contenir au plus ${validator.maxLength} caractère(s).`);
     }
     if (validator.pattern) {
-      try {
-        const re = new RegExp(validator.pattern);
-        if (!re.test(rawValue)) {
-          push('pattern', validator.patternMessage || `« ${param.label} » ne respecte pas le format attendu (${validator.pattern}).`);
-        }
-      } catch {
-        // Un motif de validation invalide est une erreur de catalogue, jamais une erreur d’exécution.
+      const compiled = compileUserRegex(validator.pattern);
+      if (!compiled.ok) {
+        push('pattern', `« ${param.label} » : motif de validation rejeté (${compiled.error}).`);
+      } else if (!compiled.regex.test(rawValue)) {
+        push('pattern', validator.patternMessage || `« ${param.label} » ne respecte pas le format attendu (${validator.pattern}).`);
       }
     }
   }
