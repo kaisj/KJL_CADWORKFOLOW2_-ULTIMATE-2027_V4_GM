@@ -546,14 +546,41 @@ export function mapDtoToCadEnt(raw: Record<string, unknown>, layerColor?: string
   };
 }
 
+export interface BlockAttributeDef {
+  tag: string;
+  prompt?: string;
+  defaultValue?: string;
+  constant?: boolean;
+  invisible?: boolean;
+}
+
 export interface LiveBlockRow {
   handle?: string;
   name: string;
   count: number;
   attrs: string;
+  attributeDefs?: BlockAttributeDef[];
   dyn: boolean;
   isXref?: boolean;
   unused: boolean;
+}
+
+function parseBlockAttributeDefs(raw: unknown): BlockAttributeDef[] {
+  if (!Array.isArray(raw)) return [];
+  const out: BlockAttributeDef[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const tag = typeof item.tag === 'string' ? item.tag.trim() : typeof item.name === 'string' ? item.name.trim() : '';
+    if (!tag) continue;
+    out.push({
+      tag,
+      ...(typeof item.prompt === 'string' ? { prompt: item.prompt } : {}),
+      ...(typeof item.defaultValue === 'string' ? { defaultValue: item.defaultValue } : {}),
+      ...(item.constant !== undefined ? { constant: Boolean(item.constant) } : {}),
+      ...(item.invisible !== undefined ? { invisible: Boolean(item.invisible) } : {}),
+    });
+  }
+  return out;
 }
 
 export interface LiveDwgSnapshot {
@@ -637,11 +664,24 @@ export async function syncDocumentFromLiveBridge(
     .map(b => {
       const name = typeof b.name === 'string' ? b.name : '';
       const count = Math.max(0, Math.trunc(toFiniteNumber(b.count, entities.filter(e => e.block === name).length)));
+      const attributeDefs = parseBlockAttributeDefs(b.attributes ?? b.attributeDefs);
+      const attrTags = Array.from(new Set(attributeDefs.filter(d => !d.constant).map(d => d.tag)));
+      let attrsText = attrTags.join(', ');
+      if (!attrsText) {
+        const seen = new Set<string>();
+        for (const e of entities) {
+          if (e.block !== name) continue;
+          if (e.attrs) for (const k of Object.keys(e.attrs)) seen.add(k);
+        }
+        if (seen.size) attrsText = Array.from(seen).join(', ');
+        else if (entities.some(e => e.block === name && e.mark)) attrsText = 'MARK';
+      }
       return {
         handle: typeof b.handle === 'string' && b.handle ? b.handle : undefined,
         name,
         count,
-        attrs: entities.some(e => e.block === name && e.mark) ? 'MARK' : '—',
+        attrs: attrsText || '—',
+        attributeDefs,
         dyn: Boolean(b.isDynamic),
         isXref: Boolean(b.isXref),
         unused: b.unused !== undefined ? Boolean(b.unused) : count === 0,

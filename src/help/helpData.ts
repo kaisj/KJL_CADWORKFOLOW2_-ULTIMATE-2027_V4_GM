@@ -470,34 +470,34 @@ export const HELP_GUIDES: HelpGuide[] = [
   },
   {
     id: 'polyline-vertices',
-    title: 'Bloc à chaque sommet de polyligne (template)',
+    title: 'Bloc aux sommets / intersections (lignes & polylignes)',
     category: 'Sélection',
-    summary: 'Lancez une sélection interactive dans AutoCAD : cliquez une ou plusieurs polylignes, extrayez leurs sommets (X/Y/Z) et insérez le bloc choisi à chaque sommet, en Dry-run ou en Live.',
-    readTime: '3 min',
-    keywords: ['template', 'modele', 'polyligne', 'polyline', 'lwpolyline', 'sommet', 'sommets', 'vertex', 'noeud', 'bloc', 'block', 'inserer', 'insert', 'pt-a1', 'calque', 'structure', 'dry-run', 'live', 'bridge', 'verrouille', 'gele', 'selection interactive', 'cliquer', 'annuler'],
+    summary: 'Sélectionnez des lignes et/ou polylignes dans AutoCAD : extrayez leurs sommets/extrémités (tous, début+fin, début ou fin) et/ou leurs intersections (arcs inclus), triez les points (haut↔bas, gauche↔droite) puis insérez le bloc avec ses attributs détectés, libellés numériques/alphabétiques par orientation (axes verticaux/horizontaux) et rotation automatique.',
+    readTime: '4 min',
+    keywords: ['template', 'modele', 'ligne', 'lignes', 'polyligne', 'polyline', 'lwpolyline', 'arc', 'bulge', 'sommet', 'sommets', 'extremite', 'extrémité', 'intersection', 'noeud', 'bloc', 'block', 'attribut', 'attributs', 'mark', 'numerotation', 'numérotation', 'tri', 'gauche', 'droite', 'haut', 'bas', 'pt-a1', 'calque', 'structure', 'dry-run', 'live', 'bridge', 'selection interactive', 'annuler'],
     steps: [
       {
         title: 'Ouvrir le template prêt à l’emploi',
-        body: 'Cliquez sur « Bloc aux sommets polyligne » dans le menu Templates (groupe Géométrie & BIM) ou sur le bouton épinglé dans la barre supérieure. Le graphe contient : Document actif → Sélection interactive → Garde (min 1) → Sommets de polyligne → Insérer un bloc aux sommets → deux nœuds Observation (entités et nombre).',
+        body: 'Cliquez sur « Bloc aux sommets / intersections » dans le menu Templates (groupe Géométrie & BIM) ou sur le bouton épinglé dans la barre supérieure. Le graphe contient : Document actif → Sélection interactive → Garde (min 1) → Sommets / intersections d’axes → Insérer un bloc aux sommets → deux nœuds Observation (entités et nombre).',
       },
       {
-        title: 'Cliquer la polyligne dans AutoCAD et choisir le bloc',
-        body: 'En Live, le nœud Sélection interactive lance une invite dans AutoCAD (« Sélectionnez une ou plusieurs polylignes dans AutoCAD : ») : cliquez uniquement la ou les polylignes à traiter, puis validez. Aucune polyligne du dessin n’est prise automatiquement. Dans « Insérer un bloc aux sommets », choisissez le bloc cible (PT-A1 par défaut, ou tout autre bloc défini dans le DWG), le calque, la rotation et l’échelle.',
+        title: 'Cliquer les lignes et/ou polylignes dans AutoCAD',
+        body: 'En Live, le nœud Sélection interactive lance une invite dans AutoCAD (« Sélectionnez les lignes et/ou polylignes dans AutoCAD : ») : cliquez les entités à traiter puis validez. Dans le nœud « Sommets / intersections d’axes », configurez les entités sources (lignes + polylignes, lignes seules ou polylignes seules), le mode de points (sommets/extrémités, intersections arcs inclus, ou les deux), le côté (tous les sommets, début et fin uniquement, début uniquement, fin uniquement), le filtre de calque et la tolérance.',
       },
       {
-        title: 'Contrôler l’extraction des sommets',
-        body: 'Le nœud « Sommets de polyligne » lit les sommets LWPOLYLINE dans l’ordre du tracé et produit points, count, polylines et skipped. Si vous annulez la sélection ou ne cliquez aucune entité, la garde bloque l’exécution. Les entités non-polyligne ou les polylignes sans sommets sont comptées dans skipped avec un avertissement.',
+        title: 'Configurer le tri et la numérotation dans la brique',
+        body: 'Dans « Insérer un bloc aux sommets », choisissez le bloc cible (PT-A1 par défaut), le calque, l’échelle et la rotation. La liste « Attribut à renseigner » affiche les attributs réellement détectés dans le bloc du DWG (ou du bloc de démo) : sélectionnez celui qui recevra le libellé. Paramétrez l’ordre de numérotation (Haut → bas ou Bas → haut, combiné à Gauche → droite ou Droite → gauche), le préfixe, le suffixe, le numéro de départ et le remplissage. Choisissez le type de libellé des axes verticaux et horizontaux (chiffres ou lettres A, B, C… hors I, O, Q) et la rotation selon l’orientation (Auto : vertical 0° / horizontal 90°). L’option « Créer aussi les attributs vides manquants » ajoute TYPE, NIVEAU, etc. au bloc inséré.',
       },
       {
         title: 'Tester en Dry-run puis passer en Live',
-        body: 'Laissez DRY-RUN actif et exécutez : la sélection interactive est demandée dans AutoCAD, mais aucun INSERT réel n’est envoyé ; l’aperçu montre les blocs prévus (handles DRY-1, DRY-2…). En mode Live avec Dry-run désactivé, le moteur vérifie d’abord que le bloc existe dans le DWG puis envoie un INSERT réel par sommet (jusqu’à 5 000 points).',
+        body: 'Laissez DRY-RUN actif et exécutez : la sélection interactive est demandée dans AutoCAD, mais aucun INSERT réel n’est envoyé ; l’aperçu montre les blocs prévus dans l’ordre trié avec leurs attributs numérotés. En Live avec Dry-run désactivé, le bridge crée chaque référence de bloc et ses AttributeReference (MARK renseigné, autres attributs du bloc présents) jusqu’à 5 000 points.',
       },
       {
         title: 'Après l’insertion',
-        body: 'En Démo locale, une seule polyligne non verrouillée est simulée pour l’aperçu et les blocs créés sont ajoutés à l’aperçu CAD. En Live, contrôlez le nombre de blocs insérés et les coordonnées dans le journal ou via les nœuds Observation. Les insertions multiples sont séquentielles : vérifiez toujours l’aperçu Dry-run avant une écriture réelle.',
+        body: 'Contrôlez le nombre de blocs insérés et les coordonnées dans le journal ou via les nœuds Observation. Les insertions multiples sont séquentielles : vérifiez toujours l’aperçu Dry-run avant une écriture réelle.',
       },
     ],
-    tip: 'Seules les polylignes optimisées LWPOLYLINE exposent actuellement leurs sommets dans le Bridge C#. Si le compteur skipped est élevé ou si aucun sommet n’est trouvé en Live, vérifiez que le plugin Bridge déployé est à jour et que la polyligne cliquée n’est pas sur un calque verrouillé ou gelé.',
+    tip: 'Pour un cas « polyligne en arc + lignes d’axes », choisissez le mode « Intersections » (ou « Sommets / extrémités + intersections ») : les arcs de polyligne (bulges) sont résolus analytiquement. Les libellés et rotations distincts verticaux/horizontaux nécessitent que la sortie details du nœud d’extraction soit reliée à l’entrée details du nœud d’insertion (câblage présent dans le template). Un calque verrouillé ou gelé peut empêcher l’écriture des blocs en Live.',
     action: { label: 'Ouvrir le menu Templates', id: 'open-templates' },
   },
   {

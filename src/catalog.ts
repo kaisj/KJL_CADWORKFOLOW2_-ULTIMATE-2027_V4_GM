@@ -131,7 +131,25 @@ export const NODE_CATALOG: NodeDef[] = [
   { id: 'geo.transform', code: 'Geometry.Transform', name: 'Transformer', cat: 'geometry', engine: 'Core', desc: 'Translation / rotation / échelle sur géométrie DTO.', ins: [P('entities', 'CadEntityCollection'), P('dx', 'Float', 100), P('dy', 'Float', 0)], outs: [P('geometry', 'List')] },
   { id: 'geo.closest', code: 'Geometry.ClosestPoint', name: 'Point le plus proche', cat: 'geometry', engine: 'Core', desc: 'Projette un point sur l’ensemble.', ins: [P('point', 'Point3D'), P('entities', 'CadEntityCollection')], outs: [P('point', 'Point3D')] },
   { id: 'geo.divide', code: 'Geometry.DivideSegment', name: 'Diviser un segment (pas fixe)', cat: 'geometry', engine: 'Core', desc: 'Calepinage / implantation : un point tous les N unités entre deux points (le point final est ajouté si un reste existe). Unité = unité du dessin. Pour une polyligne multi-sommets, utilisez « Sommets de polyligne ».', ins: [P('start', 'Point3D'), P('end', 'Point3D'), P('step', 'Float', 5)], outs: [P('points', 'List'), P('count', 'Integer'), P('labels', 'List')], params: [par('prefix', 'Préfixe des repères', 'text', 'PT-'), par('firstNumber', 'Numéro de départ', 'number', 1), par('includeEnd', 'Inclure le point final', 'bool', true)] },
-  { id: 'geo.polylineVertices', code: 'Geometry.PolylineVertices', name: 'Sommets de polyligne', cat: 'geometry', engine: 'Core', desc: 'Extrait chaque sommet (X/Y/Z) des polylignes sélectionnées (LWPOLYLINE), dans l’ordre du tracé. À coupler avec « Insérer un bloc aux sommets ».', ins: [P('entities', 'CadEntityCollection')], outs: [P('points', 'List'), P('count', 'Integer'), P('polylines', 'Integer'), P('skipped', 'Integer')] },
+  { id: 'geo.polylineVertices', code: 'Geometry.PolylineVertices', name: 'Sommets / intersections d’axes', cat: 'geometry', engine: 'Core', desc: 'Extrait des points cibles depuis les lignes et/ou polylignes sélectionnées : sommets/extrémités (tous, début et fin, début seul ou fin seule), intersections entre axes (arcs de polyligne inclus), ou les deux. Filtrage calque et tolérance configurables. À coupler avec « Insérer un bloc aux sommets ».', ins: [P('entities', 'CadEntityCollection', undefined, undefined, 'Lignes et/ou polylignes sélectionnées dans AutoCAD.')], outs: [
+    P('points', 'List', undefined, undefined, 'Points cibles uniques prêts pour l’insertion de blocs.'),
+    P('details', 'List', undefined, undefined, 'Métadonnées parallèles à points (orientation V/H/D, extrémité début/fin/sommet) pour libellés et rotation par axe.'),
+    P('count', 'Integer', undefined, undefined, 'Nombre de points extraits.'),
+    P('polylines', 'Integer', undefined, undefined, 'Nombre de polylignes prises en compte.'),
+    P('lines', 'Integer', undefined, undefined, 'Nombre de lignes prises en compte.'),
+    P('intersections', 'List', undefined, undefined, 'Intersections détectées (mode intersections ou mixte).'),
+    P('skipped', 'Integer', undefined, undefined, 'Entités ignorées (hors types ou filtre calque).'),
+  ], params: [
+    par('sourceTypes', 'Entités sources', 'select', 'Lignes + polylignes', ['Lignes + polylignes', 'Lignes uniquement', 'Polylignes uniquement'], { required: true }),
+    par('pointMode', 'Points à extraire', 'select', 'Sommets / extrémités', ['Sommets / extrémités', 'Intersections', 'Sommets / extrémités + intersections'], { required: true }),
+    par('sideMode', 'Extrémités (sommets)', 'select', 'Tous les sommets', ['Tous les sommets', 'Début et fin uniquement', 'Début uniquement', 'Fin uniquement'], { required: true }),
+    par('layerFilter', 'Calque(s) / motif (* ?)', 'text', '', undefined, { maxLength: 200 }),
+    par('tolerance', 'Tolérance des intersections (unités du dessin)', 'number', 0.001, undefined, { required: true, min: 0 }),
+  ], variants: [
+    V('axes-intersections', 'Intersections d’axes (arcs inclus)', { sourceTypes: 'Lignes + polylignes', pointMode: 'Intersections', tolerance: 0.001 }, 'Points aux croisements entre lignes, polylignes et arcs.'),
+    V('endpoints', 'Extrémités début + fin', { sourceTypes: 'Lignes + polylignes', pointMode: 'Sommets / extrémités', sideMode: 'Début et fin uniquement' }, 'Uniquement les deux extrémités de chaque ligne/polyligne.'),
+    V('mixed', 'Sommets + intersections', { sourceTypes: 'Lignes + polylignes', pointMode: 'Sommets / extrémités + intersections', sideMode: 'Tous les sommets' }, 'Tous les sommets/extrémités et tous les croisements.'),
+  ] },
   { id: 'geo.lineIntersections', code: 'Geometry.LineIntersections', name: 'Intersections d’axes', cat: 'geometry', engine: 'Core', desc: 'Détecte toutes les intersections entre les lignes, polylignes et arcs de polyligne sélectionnés (axes poteaux, trame…), avec filtrage optionnel par calque/type, fusion paramétrable des croisements multiples et tableau de coordonnées prêt pour Excel ou tableau AutoCAD.', ins: [P('entities', 'CadEntityCollection', undefined, undefined, 'Lignes, polylignes et arcs servant d’axes à analyser.')], outs: [
     P('points', 'List', undefined, undefined, 'Points d’intersection uniques, prêts pour l’insertion de blocs.'),
     P('count', 'Integer', undefined, undefined, 'Nombre total d’intersections détectées.'),
@@ -156,16 +174,28 @@ export const NODE_CATALOG: NodeDef[] = [
   { id: 'create.circle', code: 'Entity.CreateCircle', name: 'Créer un cercle', cat: 'creation', engine: 'AutoCAD', desc: 'Cercle par centre et rayon.', ins: [P('center', 'Point3D'), P('radius', 'Float', 75)], outs: [P('entity', 'CadEntity')] },
   { id: 'create.text', code: 'Entity.CreateText', name: 'Créer un texte', cat: 'creation', engine: 'AutoCAD', desc: 'TEXT / MTEXT avec style et hauteur.', ins: [P('position', 'Point3D'), P('text', 'String', 'PT-201'), P('height', 'Float', 25)], outs: [P('entity', 'CadEntity')] },
   { id: 'create.blockref', code: 'Entity.InsertBlock', name: 'Insérer un bloc', cat: 'creation', engine: 'AutoCAD', desc: 'INSERT avec attributs initiaux.', ins: [P('block', 'CadBlock', 'PT-A1'), P('position', 'Point3D')], outs: [P('entity', 'CadEntity')] },
-  { id: 'create.blocksAtPoints', code: 'Entity.InsertBlockAtPoints', name: 'Insérer un bloc aux sommets', cat: 'creation', engine: 'AutoCAD', desc: 'Insère une référence du bloc choisi à chaque point d’une liste (ex. sommets d’une polyligne ou intersections d’axes) avec l’échelle et la rotation définies. En Dry-run, aperçu sans écriture ; en Live, un INSERT réel par point.', ins: [P('block', 'CadBlock', 'PT-A1', undefined, 'Définition du bloc à insérer (chaque point crée une référence).'), P('points', 'List', undefined, undefined, 'Liste de points cibles (X/Y/Z) où insérer le bloc.'), P('layer', 'CadLayer', 'STRUCTURE', undefined, 'Calque d’insertion des références créées.')], outs: [
+  { id: 'create.blocksAtPoints', code: 'Entity.InsertBlockAtPoints', name: 'Insérer un bloc aux sommets', cat: 'creation', engine: 'AutoCAD', desc: 'Insère une référence du bloc choisi à chaque point d’une liste (ex. sommets d’une polyligne ou intersections d’axes) avec l’échelle et la rotation définies. En Dry-run, aperçu sans écriture ; en Live, un INSERT réel par point.', ins: [P('block', 'CadBlock', 'PT-A1', undefined, 'Définition du bloc à insérer (chaque point crée une référence).'), P('points', 'List', undefined, undefined, 'Liste de points cibles (X/Y/Z) où insérer le bloc.'), P('details', 'List', undefined, undefined, 'Métadonnées d’orientation (V/H/D) et d’extrémité fournies par « Sommets / intersections d’axes » : active les libellés et rotations distincts verticaux/horizontaux.'), P('layer', 'CadLayer', 'STRUCTURE', undefined, 'Calque d’insertion des références créées.')], outs: [
     P('entities', 'CadEntityCollection', undefined, undefined, 'Références de blocs créées, prêtes pour l’export ou le tableau.'),
     P('count', 'Integer', undefined, undefined, 'Nombre de blocs effectivement insérés.'),
   ], params: [
     par('scale', 'Échelle du bloc', 'number', 1, undefined, { required: true, exclusiveMin: 0 }),
     par('rotation', 'Rotation du bloc (°)', 'number', 0, undefined, { required: true }),
+    par('orientationRotation', 'Rotation selon l’orientation de l’axe', 'select', 'Rotation fixe (paramètre rotation)', ['Rotation fixe (paramètre rotation)', 'Auto : vertical 0° / horizontal 90°', 'Auto : vertical 90° / horizontal 0°'], { required: true }),
+    par('sortOrder', 'Ordre de numérotation', 'select', 'Ordre d’extraction', ['Ordre d’extraction', 'Haut → bas, gauche → droite', 'Bas → haut, gauche → droite', 'Haut → bas, droite → gauche', 'Bas → haut, droite → gauche'], { required: true }),
+    par('attributeTag', 'Attribut à renseigner (choisi parmi les attributs détectés du bloc)', 'text', '', undefined, { maxLength: 100 }),
+    par('numberPrefix', 'Préfixe de numérotation', 'text', 'PT-', undefined, { maxLength: 40 }),
+    par('numberSuffix', 'Suffixe de numérotation', 'text', '', undefined, { maxLength: 40 }),
+    par('numberStart', 'Numéro de départ', 'number', 1, undefined, { required: true, integer: true }),
+    par('numberPadding', 'Chiffres de remplissage (001)', 'number', 3, undefined, { required: true, integer: true, min: 0, max: 10 }),
+    par('verticalLabelType', 'Type de libellé — axes verticaux', 'select', 'Numérique (chiffres)', ['Numérique (chiffres)', 'Alphabétique (lettres)'], { required: true }),
+    par('horizontalLabelType', 'Type de libellé — axes horizontaux', 'select', 'Alphabétique (lettres)', ['Numérique (chiffres)', 'Alphabétique (lettres)'], { required: true }),
+    par('fillMissingAttrs', 'Créer aussi les attributs vides manquants', 'bool', false),
   ], variants: [
     V('unit', 'Échelle 1 · rotation 0°', { scale: 1, rotation: 0 }),
     V('rot90', 'Échelle 1 · rotation 90°', { scale: 1, rotation: 90 }),
     V('half', 'Échelle 0,5 · rotation 0°', { scale: 0.5, rotation: 0 }),
+    V('numbered-mark', 'Numérotation automatique MARK (PT-001)', { sortOrder: 'Haut → bas, gauche → droite', attributeTag: 'MARK', numberPrefix: 'PT-', numberSuffix: '', numberStart: 1, numberPadding: 3 }, 'Trie les points et renseigne l’attribut MARK dans l’ordre choisi.'),
+    V('axes-labels', 'Axes : vertical chiffres / horizontal lettres + rotation auto', { sortOrder: 'Haut → bas, gauche → droite', attributeTag: 'MARK', numberPrefix: '', numberSuffix: '', numberStart: 1, numberPadding: 0, verticalLabelType: 'Numérique (chiffres)', horizontalLabelType: 'Alphabétique (lettres)', orientationRotation: 'Auto : vertical 0° / horizontal 90°' }, 'Numérote les axes verticaux en 1, 2, 3…, les horizontaux en A, B, C… et tourne le bloc selon l’orientation.'),
   ] },
   { id: 'create.table', code: 'Entity.CreateTable', name: 'Insérer un tableau AutoCAD', cat: 'creation', engine: 'AutoCAD', desc: 'Insère un objet TABLE natif dans AutoCAD à partir d’une DataTable : titre, ligne d’en-têtes de colonnes et données, avec point d’insertion cliqué dans AutoCAD ou coordonnées X/Y. En Dry-run, aperçu sans écriture ; en Live, création réelle du tableau.', ins: [P('table', 'DataTable', undefined, undefined, 'Tableau de données à écrire dans AutoCAD (titre et en-têtes optionnels).')], outs: [
     P('table', 'DataTable', undefined, undefined, 'Tableau transmis/renvoyé avec ses lignes, pour l’étape suivante.'),

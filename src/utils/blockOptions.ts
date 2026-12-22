@@ -7,7 +7,16 @@ export interface BlockOption {
   dyn: boolean;
   isXref: boolean;
   unused: boolean;
+  attrs: string[];
   source: 'autocad' | 'dwg' | 'demo';
+}
+
+function parseAttrsList(raw: unknown): string[] {
+  const row = BLOCK_ROWS.find(b => b.name.toLowerCase() === String(raw ?? '').trim().toLowerCase());
+  if (row && row.attrs && row.attrs !== '—') {
+    return Array.from(new Set(row.attrs.split(',').map(s => s.trim()).filter(Boolean)));
+  }
+  return [];
 }
 
 export function isLayoutPseudoBlock(name: string): boolean {
@@ -48,24 +57,36 @@ export function buildAvailableBlockOptions({
     const count = typeof b.count === 'number' && Number.isFinite(b.count)
       ? b.count
       : (entityCounts.get(key) || 0);
+    const liveAttrs = Array.isArray(b.attributeDefs)
+      ? Array.from(new Set(b.attributeDefs.filter(d => d.tag && !d.constant).map(d => d.tag)))
+      : [];
+    const textAttrs = b.attrs && b.attrs !== '—' ? b.attrs.split(',').map(s => s.trim()).filter(Boolean) : [];
+    const attrs = liveAttrs.length ? liveAttrs : (textAttrs.length ? textAttrs : parseAttrsList(raw));
     byKey.set(key, {
       name: raw,
       count,
       dyn: Boolean(b.dyn),
       isXref: Boolean(b.isXref),
       unused: b.unused !== undefined ? Boolean(b.unused) : count === 0,
+      attrs,
       source: 'autocad',
     });
   }
 
   for (const [key, count] of entityCounts) {
     if (!byKey.has(key)) {
+      const sample = entities.find(e => (e.block || '').trim().toLowerCase() === key);
+      const attrs = Array.from(new Set([
+        ...(sample?.attrs ? Object.keys(sample.attrs) : []),
+        ...parseAttrsList(entityDisplayNames.get(key) || key),
+      ]));
       byKey.set(key, {
         name: entityDisplayNames.get(key) || key,
         count,
         dyn: false,
         isXref: false,
         unused: count === 0,
+        attrs,
         source: isLive ? 'autocad' : 'dwg',
       });
     }
@@ -84,6 +105,7 @@ export function buildAvailableBlockOptions({
           dyn: Boolean(b.dyn),
           isXref: false,
           unused: count === 0,
+          attrs: parseAttrsList(raw),
           source: 'demo',
         });
       }

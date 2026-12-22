@@ -534,7 +534,10 @@ try {
     const sel = mkNode('sel', 'sel.interactive', { message: 'Sélectionnez une ou plusieurs polylignes dans AutoCAD :' });
     const guard = mkNode('guard', 'pipe.guard', { min: 1, max: 0, onFail: 'Bloquer' });
     const verts = mkNode('verts', 'geo.polylineVertices');
-    assert.deepEqual(cat.nodeDef('create.blocksAtPoints').params.map(p => p.key), ['scale', 'rotation']);
+    assert.deepEqual(cat.nodeDef('create.blocksAtPoints').params.map(p => p.key), [
+      'scale', 'rotation', 'orientationRotation', 'sortOrder', 'attributeTag', 'numberPrefix', 'numberSuffix',
+      'numberStart', 'numberPadding', 'verticalLabelType', 'horizontalLabelType', 'fillMissingAttrs',
+    ]);
     const blocks = mkNode('blocks', 'create.blocksAtPoints', { 'in:block': 'COL-300', 'in:layer': 'STRUCTURE', scale: 1.5, rotation: 45 });
     const edges = [
       { id: 'e1', from: 'doc', fromPort: 'document', to: 'sel', toPort: 'document' },

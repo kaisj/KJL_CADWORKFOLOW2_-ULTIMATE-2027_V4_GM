@@ -338,20 +338,34 @@ function tplCalepinage(): Template {
 }
 function tplBlockAtPolylineVertices(): Template {
   const a = makeNode('doc.active', 40, 140);
-  const b = makeNode('sel.interactive', 320, 110, { message: 'Sélectionnez une ou plusieurs polylignes dans AutoCAD :' });
+  const b = makeNode('sel.interactive', 320, 110, { message: 'Sélectionnez les lignes et/ou polylignes dans AutoCAD :' });
   const g = makeNode('pipe.guard', 600, 110, { min: 1, max: 0, onFail: 'Bloquer' });
-  const c = makeNode('geo.polylineVertices', 880, 110);
-  const d = makeNode('create.blocksAtPoints', 1160, 110, { 'in:block': 'PT-A1', 'in:layer': 'STRUCTURE', scale: 1, rotation: 0 });
+  const c = makeNode('geo.polylineVertices', 880, 110, {
+    sourceTypes: 'Lignes + polylignes',
+    pointMode: 'Sommets / extrémités',
+    sideMode: 'Tous les sommets',
+    layerFilter: '',
+    tolerance: 0.001,
+  });
+  const d = makeNode('create.blocksAtPoints', 1160, 110, {
+    'in:block': 'PT-A1', 'in:layer': 'STRUCTURE', scale: 1, rotation: 0,
+    orientationRotation: 'Auto : vertical 0° / horizontal 90°',
+    sortOrder: 'Haut → bas, gauche → droite',
+    attributeTag: 'MARK', numberPrefix: '', numberSuffix: '', numberStart: 1, numberPadding: 0,
+    verticalLabelType: 'Numérique (chiffres)', horizontalLabelType: 'Alphabétique (lettres)',
+    fillMissingAttrs: true,
+  });
   const e = makeNode('core.watch', 1440, 50);
   const f = makeNode('core.watch', 1440, 220);
   return {
-    name: 'Bloc à chaque sommet de polyligne',
+    name: 'Bloc aux sommets / intersections (lignes & polylignes)',
     nodes: [a, b, g, c, d, e, f],
     edges: [
       E(a.id, 'document', b.id, 'document'),
       E(b.id, 'selection', g.id, 'entities'),
       E(g.id, 'entities', c.id, 'entities'),
       E(c.id, 'points', d.id, 'points'),
+      E(c.id, 'details', d.id, 'details'),
       E(d.id, 'entities', e.id, 'value'),
       E(d.id, 'count', f.id, 'value'),
     ],
@@ -470,7 +484,7 @@ const TEMPLATE_SPECS: TemplateSpec[] = [
   { id: 'auditfix', label: 'Audit + correction confirmée', group: 'Qualité & Sécurité', desc: 'Audit complet QA/QC puis déplacement DEFPOINTS → STRUCTURE après accord.', accent: '#fb7185', build: tplAuditFix },
   { id: 'cleanup', label: 'Nettoyage QA/QC', group: 'Qualité & Sécurité', desc: 'Détecte anomalies, doublons géométriques et éléments purgeables vers Excel.', accent: '#f43f5e', build: tplCleanup },
   { id: 'calepinage', label: 'Calepinage 5 m', group: 'Géométrie & BIM', desc: 'Divise un segment au pas de 5 unités avec numérotation automatique PT-1…', accent: '#c084fc', pinned: true, build: tplCalepinage },
-  { id: 'polyline-vertices', label: 'Bloc aux sommets polyligne', group: 'Géométrie & BIM', desc: 'Lance une sélection interactive dans AutoCAD : cliquez la polyligne, extrait ses sommets et insère le bloc choisi avec l’échelle et la rotation définies (PT-A1 par défaut).', accent: '#f472b6', pinned: true, build: tplBlockAtPolylineVertices },
+  { id: 'polyline-vertices', label: 'Bloc aux sommets / intersections', group: 'Géométrie & BIM', desc: 'Sélection interactive des lignes et/ou polylignes dans AutoCAD : extrait les sommets/extrémités (tous, début+fin, début ou fin) et/ou les intersections (arcs inclus), trie selon l’ordre configuré (haut→bas ou bas→haut, gauche→droite ou droite→gauche) puis insère le bloc avec numérotation automatique dans ses attributs (MARK PT-001…).', accent: '#f472b6', pinned: true, build: tplBlockAtPolylineVertices },
   { id: 'implantation-poteaux', label: 'Implantation poteaux', group: 'Géométrie & BIM', desc: 'Sélection interactive des axes dans AutoCAD (clic, fenêtre, capture, ALL…), détection de toutes les intersections, insertion du bloc poteau (COL-300 par défaut), export Excel et tableau AutoCAD natif.', accent: '#f97316', pinned: true, build: tplPoteauLayout },
   { id: 'rename-selected-block', label: 'Renommage bloc sélectionné', group: 'Géométrie & BIM', desc: 'Sélection interactive des blocs dans AutoCAD (clic, fenêtre, capture, ALL ou tout le dessin), nommage automatique MARK de gauche à droite et de haut en bas, avec préfixe, suffixe, échelle, rotation et décalage X/Y au point de base.', accent: '#f472b6', pinned: true, build: tplRenommageBlocSelectionne },
   { id: 'grid-axes-tagging', label: 'Renumérotation & Étiquetage des Axes', group: 'Géométrie & BIM', desc: 'Sélection interactive des axes (lignes/polylignes), filtrage strict par calque, tri bâtiment V/H, séquences numériques ou alphabétiques (aperçu 3+3, dépassement > Z, lettres exclues I/O/Q), insertion/mise à jour/remplacement des blocs d’étiquettes avec Dry-Run, tableau QA/QC et exports CSV/JSON.', accent: '#eab308', pinned: true, build: tplGridAxesTagging },
@@ -4243,6 +4257,12 @@ export default function App() {
                           const paramIssue = selIssueByKey.get(p.key);
                           const errMsg = paramIssue?.message;
                           const errBorder = errMsg ? ' !border-rose-500/70' : '';
+                          const attrPicker = selected.defId === 'create.blocksAtPoints' && p.key === 'attributeTag';
+                          const chosenBlockName = attrPicker ? String(selected.params['in:block'] ?? 'PT-A1').trim() : '';
+                          const detectedAttrs = attrPicker
+                            ? (availableBlockOptions.find(o => o.name.toLowerCase() === chosenBlockName.toLowerCase())?.attrs || [])
+                            : [];
+                          const currentAttr = String(selected.params[p.key] ?? p.def ?? '');
                           let targetSpec: { kind: CadTargetKind; multi: boolean; defaultMode: 'exact' | 'prefix' | 'contains' } | null = null;
                           if (p.type === 'block') {
                             targetSpec = { kind: 'block', multi: true, defaultMode: selected.defId === 'sel.byBlock' || p.key === 'blockPrefix' ? 'prefix' : 'exact' };
@@ -4288,6 +4308,25 @@ export default function App() {
                                   connected={cadSelectorCtx.connected}
                                   onRefresh={cadSelectorCtx.onRefreshLive}
                                 />
+                              ) : attrPicker ? (
+                                <>
+                                  {detectedAttrs.length > 0 ? (
+                                    <select className={inpCls + ' mt-1' + errBorder} value={currentAttr} onChange={e => updateParam(selected.id, p.key, e.target.value)}>
+                                      <option value="">— Aucun attribut (bloc sans libellé) —</option>
+                                      {currentAttr && !detectedAttrs.some(t => t.toLowerCase() === currentAttr.toLowerCase()) && (
+                                        <option value={currentAttr}>{currentAttr} (non détecté dans le bloc)</option>
+                                      )}
+                                      {detectedAttrs.map(tag => <option key={tag} value={tag}>{tag}</option>)}
+                                    </select>
+                                  ) : (
+                                    <input className={inpCls + ' mt-1 font-mono' + errBorder} value={currentAttr} onChange={e => updateParam(selected.id, p.key, e.target.value)} placeholder="(vide = aucun attribut)" />
+                                  )}
+                                  <div className="mt-1 text-[10px] leading-snug text-slate-500">
+                                    {detectedAttrs.length > 0
+                                      ? <>Attributs détectés dans « <span className="font-semibold text-slate-300">{chosenBlockName}</span> » : <span className="font-mono text-cyan-300">{detectedAttrs.join(', ')}</span></>
+                                      : <>Aucun attribut détecté pour « <span className="font-semibold text-slate-300">{chosenBlockName}</span> »{cadSelectorCtx.isLive ? ' — synchronisez le DWG ou vérifiez le bloc.' : ' (bloc de démo ou sans attribut).'}</>}
+                                  </div>
+                                </>
                               ) : p.type === 'select' ? <select className={inpCls + ' mt-1' + errBorder} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value)}>{(p.options || []).map(o => <option key={o} value={o}>{o}</option>)}</select>
                                 : p.type === 'number' ? <input type="number" className={inpCls + ' mt-1 font-mono' + errBorder} value={String(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.value === '' ? '' : Number(e.target.value))} />
                                 : p.type === 'bool' ? <input type="checkbox" checked={Boolean(selected.params[p.key] ?? p.def)} onChange={e => updateParam(selected.id, p.key, e.target.checked)} className="mt-1 accent-cyan-400 w-4 h-4 block" />

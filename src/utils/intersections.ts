@@ -242,8 +242,8 @@ export function computeLineIntersections(entities: CadEnt[], opts: LineIntersect
   const layerFilter = String(opts.layerFilter ?? '').trim();
   const hasLayerFilter = splitPatterns(layerFilter).length > 0;
   const typeMode = String(opts.types ?? 'Lignes + polylignes').toLowerCase();
-  const onlyLines = /lignes?\s+uniquement/.test(typeMode);
-  const onlyPolys = /polylignes?\s+uniquement/.test(typeMode);
+  const onlyLines = /^\s*lignes?\s+uniquement/.test(typeMode);
+  const onlyPolys = /^\s*polylignes?\s+uniquement/.test(typeMode);
 
   const primitives: Primitive[] = [];
   let skipped = 0;

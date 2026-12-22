@@ -330,6 +330,27 @@ namespace KJL.AutomationStudio.Bridge.Services
                             if (anon != null) refs += anon.GetBlockReferenceIds(true, false).Count;
                         }
                     }
+                    var attrDefs = new List<Dictionary<string, object>>();
+                    try
+                    {
+                        foreach (ObjectId subId in btr)
+                        {
+                            if (subId.IsErased) continue;
+                            var ad = tr.GetObject(subId, OpenMode.ForRead) as AttributeDefinition;
+                            if (ad == null) continue;
+                            string tag = (ad.Tag ?? "").Trim();
+                            if (tag.Length == 0) continue;
+                            attrDefs.Add(new Dictionary<string, object>
+                            {
+                                { "tag", tag },
+                                { "prompt", Convert.ToString(ad.Prompt, CultureInfo.InvariantCulture) ?? "" },
+                                { "defaultValue", Convert.ToString(ad.TextString, CultureInfo.InvariantCulture) ?? "" },
+                                { "constant", HasTruthyFlag(ad, new[] { "Constant", "IsConstant" }) },
+                                { "invisible", HasTruthyFlag(ad, new[] { "Invisible", "IsInvisible" }) }
+                            });
+                        }
+                    }
+                    catch { }
                     blocks.Add(new Dictionary<string, object>
                     {
                         { "handle", btr.Handle.Value.ToString("X", CultureInfo.InvariantCulture) },
@@ -337,7 +358,8 @@ namespace KJL.AutomationStudio.Bridge.Services
                         { "count", refs },
                         { "isDynamic", btr.IsDynamicBlock },
                         { "isXref", btr.IsFromExternalReference },
-                        { "unused", refs == 0 }
+                        { "unused", refs == 0 },
+                        { "attributes", attrDefs }
                     });
                 }
                 tr.Commit();
@@ -575,6 +597,8 @@ namespace KJL.AutomationStudio.Bridge.Services
                 double y = Snap(GetDouble(req, "y", GetDouble(req, "y1", 0)), snap);
 
                 Entity ent;
+                BlockReference insertRef = null;
+                BlockTableRecord insertDef = null;
                 bool isNativeTable = false;
                 if (kind == "CIRCLE")
                 {
@@ -640,11 +664,13 @@ namespace KJL.AutomationStudio.Bridge.Services
                     string blkName = GetString(req, "block", "");
                     if (string.IsNullOrEmpty(blkName) || !bt.Has(blkName))
                         throw new ArgumentException("Definition de bloc introuvable : " + blkName);
+                    insertDef = (BlockTableRecord)tr.GetObject(bt[blkName], OpenMode.ForRead);
                     var br = new BlockReference(new Point3d(x, y, elev), bt[blkName])
                     {
                         Rotation = rotRad,
                         ScaleFactors = new Scale3d(scale)
                     };
+                    insertRef = br;
                     ent = br;
                 }
                 else if (kind == "TABLE")
@@ -675,6 +701,11 @@ namespace KJL.AutomationStudio.Bridge.Services
 
                 ms.AppendEntity(ent);
                 tr.AddNewlyCreatedDBObject(ent, true);
+                Dictionary<string, string> attachedAttrs = null;
+                if (insertRef != null)
+                {
+                    attachedAttrs = ApplyInsertAttributes(tr, insertRef, insertDef, req);
+                }
                 if (isNativeTable)
                 {
                     try { ((Table)ent).GenerateLayout(); } catch { }
@@ -682,11 +713,16 @@ namespace KJL.AutomationStudio.Bridge.Services
                 string handle = ent.Handle.Value.ToString("X", CultureInfo.InvariantCulture);
                 SafeCommit(tr);
 
-                return new Dictionary<string, object>
+                var createdResp = new Dictionary<string, object>
                 {
                     { "ok", true }, { "simulated", false }, { "created", true },
                     { "handle", handle }, { "kind", kind }, { "layer", ent.Layer }
                 };
+                if (attachedAttrs != null && attachedAttrs.Count > 0)
+                {
+                    createdResp["attributes"] = attachedAttrs;
+                }
+                return createdResp;
             }
         }
 
@@ -2647,6 +2683,87 @@ namespace KJL.AutomationStudio.Bridge.Services
             br.AttributeCollection.AppendAttribute(newAtt);
             tr.AddNewlyCreatedDBObject(newAtt, true);
             return newAtt;
+        }
+
+        private static Dictionary<string, string> ApplyInsertAttributes(Transaction tr, BlockReference br, BlockTableRecord def, Dictionary<string, object> req)
+        {
+            var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var provided = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            object raw = FindDictValue(req, "attributes");
+            if (raw == null) raw = FindDictValue(req, "attrs");
+            var providedDict = raw as Dictionary<string, object>;
+            if (providedDict != null)
+            {
+                foreach (var kv in providedDict)
+                {
+                    string key = string.IsNullOrEmpty(kv.Key) ? "" : kv.Key.Trim();
+                    if (key.Length == 0) continue;
+                    if (string.Equals(key, "__proto__", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(key, "constructor", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(key, "prototype", StringComparison.OrdinalIgnoreCase)) continue;
+                    provided[key] = Convert.ToString(kv.Value, CultureInfo.InvariantCulture) ?? "";
+                }
+            }
+            bool fillMissing = GetBool(req, "fillMissingAttrs", false);
+            if (provided.Count == 0 && !fillMissing) return result;
+
+            var defs = new List<AttributeDefinition>();
+            var defTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (def != null)
+            {
+                try
+                {
+                    foreach (ObjectId subId in def)
+                    {
+                        if (subId.IsErased) continue;
+                        var ad = tr.GetObject(subId, OpenMode.ForRead) as AttributeDefinition;
+                        if (ad == null) continue;
+                        string tag = (ad.Tag ?? "").Trim();
+                        if (tag.Length == 0) continue;
+                        if (HasTruthyFlag(ad, new[] { "Constant", "IsConstant" })) continue;
+                        defs.Add(ad);
+                        defTags.Add(tag);
+                    }
+                }
+                catch { }
+            }
+
+            foreach (var ad in defs)
+            {
+                string tag = (ad.Tag ?? "").Trim();
+                if (tag.Length == 0) continue;
+                bool hasValue = false;
+                string value = "";
+                foreach (var kv in provided)
+                {
+                    if (string.Equals(kv.Key, tag, StringComparison.OrdinalIgnoreCase))
+                    {
+                        hasValue = true;
+                        value = kv.Value;
+                        break;
+                    }
+                }
+                if (!hasValue && !fillMissing) continue;
+                try
+                {
+                    CreateTagAttribute(tr, br, ad, ad.Tag ?? tag, value, 0);
+                    result[tag] = value;
+                }
+                catch { }
+            }
+
+            foreach (var kv in provided)
+            {
+                if (defTags.Contains(kv.Key)) continue;
+                if (result.ContainsKey(kv.Key)) continue;
+                try
+                {
+                    CreateTagAttribute(tr, br, null, kv.Key, kv.Value, 0);
+                    result[kv.Key] = kv.Value;
+                }
+                catch { }
+            }
+            return result;
         }
 
         private static BlockReference InsertTaggedBlock(Transaction tr, BlockTableRecord ms, BlockTableRecord blkDef, AttributeDefinition attDef, string tag, string value, string layer, double x, double y, double z, double rotRad, double scale)
