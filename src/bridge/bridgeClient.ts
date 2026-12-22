@@ -115,6 +115,14 @@ export const BRIDGE_ENDPOINTS: BridgeEndpointSpec[] = [
     }, null, 2),
   },
   {
+    id: 'blockGridTagging', method: 'POST', path: '/api/v1/blocks/grid-tagging', label: 'Étiqueter / renuméroter les axes',
+    desc: 'Insère, met à jour ou remplace les blocs d’étiquette d’axes (attribut AXE_LABEL par défaut) dans une seule transaction AutoCAD annulable.',
+    sampleBody: JSON.stringify({
+      blockName: 'KJL_TAG_AXE', attributeTag: 'AXE_LABEL', simulation: true,
+      items: [{ action: 'INSERT', axisHandle: '2A07', axisLabel: '1', endpoint: 'bottom', layer: 'AXES', x: 150, y: 22, z: 0, rotation: 90, scale: 1 }],
+    }, null, 2),
+  },
+  {
     id: 'annoFindReplace', method: 'POST', path: '/api/v1/annotations/find-replace', label: 'Rechercher/Remplacer texte',
     desc: 'TEXT, MTEXT et attributs de blocs (protégé par simulation).',
     sampleBody: JSON.stringify({ handles: [], find: 'PT-', replace: 'PT-NEW-', simulation: true }, null, 2),
@@ -502,6 +510,14 @@ export function mapDtoToCadEnt(raw: Record<string, unknown>, layerColor?: string
   const bMax = rawBounds ? readPoint3(rawBounds.max) : undefined;
   const bounds = bMin && bMax ? { min: { x: bMin.x, y: bMin.y }, max: { x: bMax.x, y: bMax.y } } : undefined;
   const fallbackColor = ci === 256 || ci === 0 ? (layerColor || '#38bdf8') : aciToHex(ci);
+  const rawAttrs = isRecord(raw.attributes) ? raw.attributes : isRecord(raw.attrs) ? raw.attrs : null;
+  const attrs: Record<string, string> = {};
+  if (rawAttrs) {
+    for (const [k, v] of Object.entries(rawAttrs)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      attrs[k] = String(v ?? '');
+    }
+  }
   return {
     handle: typeof raw.handle === 'string' && raw.handle.trim() ? raw.handle.trim() : '0',
     type,
@@ -526,6 +542,7 @@ export function mapDtoToCadEnt(raw: Record<string, unknown>, layerColor?: string
     ...(Number.isFinite(cx) && Number.isFinite(cy) ? { cx, cy } : {}),
     ...(Number.isFinite(startAngle) && Number.isFinite(endAngle) ? { startAngle, endAngle } : {}),
     ...(bounds ? { bounds } : {}),
+    ...(Object.keys(attrs).length ? { attrs } : {}),
   };
 }
 
@@ -1133,6 +1150,27 @@ export function simulateBridgeCall(
         updatedAttributes: items.length, createdAttributes: 0, transformed: items.length,
         items: items.map((it: { handle?: string; name?: string }) => ({
           handle: String(it.handle || ''), name: String(it.name || ''), status: 'DRY-RUN',
+        })),
+        elapsedMs,
+      };
+      break;
+    }
+    case '/api/v1/blocks/grid-tagging': {
+      const items = Array.isArray(req.items) ? req.items : [];
+      const insertCount = items.filter((it: { action?: string }) => /insert/i.test(String(it.action || ''))).length;
+      const updateCount = items.filter((it: { action?: string }) => /update/i.test(String(it.action || ''))).length;
+      const replaceCount = items.filter((it: { action?: string }) => /replace/i.test(String(it.action || ''))).length;
+      data = {
+        ok: true, simulated: true, simulation: true, committed: false,
+        count: items.length, inserted: insertCount, updated: updateCount, replaced: replaceCount, skipped: 0,
+        items: items.map((it: Record<string, unknown>, i: number) => ({
+          action: String(it.action || 'INSERT').toUpperCase(),
+          axisHandle: String(it.axisHandle || ''),
+          axisLabel: String(it.axisLabel || ''),
+          endpoint: String(it.endpoint || ''),
+          handle: String(it.handle || `DEMO-${i + 1}`),
+          label: String(it.axisLabel || ''),
+          status: 'DRY-RUN',
         })),
         elapsedMs,
       };

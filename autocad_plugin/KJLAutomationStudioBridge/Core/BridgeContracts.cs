@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
@@ -511,6 +511,7 @@ namespace KJL.AutomationStudio.Bridge.Core
         Dictionary<string, object> ReplaceBlocks(Dictionary<string, object> req);
         Dictionary<string, object> RenameBlocks(Dictionary<string, object> req);
         Dictionary<string, object> RenameSelectedBlocks(Dictionary<string, object> req);
+        Dictionary<string, object> GridTagging(Dictionary<string, object> req);
         Dictionary<string, object> QuerySelection(Dictionary<string, object> req);
         Dictionary<string, object> InteractiveSelection(Dictionary<string, object> req);
         Dictionary<string, object> PickPoint(Dictionary<string, object> req);

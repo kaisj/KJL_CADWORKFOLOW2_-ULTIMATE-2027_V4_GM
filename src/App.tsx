@@ -92,6 +92,8 @@ import {
 } from './utils/cadPattern';
 import { SimSpeedPopover } from './components/SimSpeedPopover';
 import { SequenceChainEditor } from './components/SequenceChainEditor';
+import { GridAxesPanel } from './components/GridAxesPanel';
+import { gridParamsFromConfig, loadGridAxesProfile } from './utils/gridAxes';
 import type { SequenceRunRow } from './utils/sequenceChain';
 import { computeSimulationTimings, formatSpeedBadge, getWireFlowDurationSec } from './utils/simFlow';
 import { BridgeStudio } from './bridge/BridgeStudio';
@@ -407,6 +409,29 @@ function tplRenommageBlocSelectionne(): Template {
     ],
   };
 }
+function tplGridAxesTagging(): Template {
+  const a = makeNode('doc.active', 40, 160);
+  const b = makeNode('sel.interactive', 310, 130, {
+    message: 'Sélectionnez les axes (lignes/polylignes) dans AutoCAD — clic, fenêtre, capture, ALL (tout sélectionner), puis Entrée :',
+    selectionMode: 'Interactif AutoCAD (clic, fenêtre, capture, ALL)',
+  });
+  const g = makeNode('pipe.guard', 580, 130, { min: 1, max: 0, onFail: 'Bloquer' });
+  const profile = loadGridAxesProfile();
+  const tag = makeNode('block.gridTagging', 850, 110, gridParamsFromConfig(profile));
+  const xl = makeNode('xl.export', 1160, 230, { 'in:path': 'C:\\Rapports\\axes_renumerotation.xlsx' }, [makeBrick('io.noOverwrite', { suffix: 'horodatage' })]);
+  const w = makeNode('core.watch', 1160, 40);
+  return {
+    name: 'Renumérotation & Étiquetage des Axes',
+    nodes: [a, b, g, tag, xl, w],
+    edges: [
+      E(a.id, 'document', b.id, 'document'),
+      E(b.id, 'selection', g.id, 'entities'),
+      E(g.id, 'entities', tag.id, 'entities'),
+      E(tag.id, 'table', xl.id, 'entities'),
+      E(tag.id, 'count', w.id, 'value'),
+    ],
+  };
+}
 function tplRenumberPt(): Template {
   const a = makeNode('doc.active', 40, 140);
   const b = makeNode('sel.byBlock', 320, 100, { prefix: 'PT-' }, [
@@ -448,6 +473,7 @@ const TEMPLATE_SPECS: TemplateSpec[] = [
   { id: 'polyline-vertices', label: 'Bloc aux sommets polyligne', group: 'Géométrie & BIM', desc: 'Lance une sélection interactive dans AutoCAD : cliquez la polyligne, extrait ses sommets et insère le bloc choisi avec l’échelle et la rotation définies (PT-A1 par défaut).', accent: '#f472b6', pinned: true, build: tplBlockAtPolylineVertices },
   { id: 'implantation-poteaux', label: 'Implantation poteaux', group: 'Géométrie & BIM', desc: 'Sélection interactive des axes dans AutoCAD (clic, fenêtre, capture, ALL…), détection de toutes les intersections, insertion du bloc poteau (COL-300 par défaut), export Excel et tableau AutoCAD natif.', accent: '#f97316', pinned: true, build: tplPoteauLayout },
   { id: 'rename-selected-block', label: 'Renommage bloc sélectionné', group: 'Géométrie & BIM', desc: 'Sélection interactive des blocs dans AutoCAD (clic, fenêtre, capture, ALL ou tout le dessin), nommage automatique MARK de gauche à droite et de haut en bas, avec préfixe, suffixe, échelle, rotation et décalage X/Y au point de base.', accent: '#f472b6', pinned: true, build: tplRenommageBlocSelectionne },
+  { id: 'grid-axes-tagging', label: 'Renumérotation & Étiquetage des Axes', group: 'Géométrie & BIM', desc: 'Sélection interactive des axes (lignes/polylignes), filtrage strict par calque, tri bâtiment V/H, séquences numériques ou alphabétiques (aperçu 3+3, dépassement > Z, lettres exclues I/O/Q), insertion/mise à jour/remplacement des blocs d’étiquettes avec Dry-Run, tableau QA/QC et exports CSV/JSON.', accent: '#eab308', pinned: true, build: tplGridAxesTagging },
   { id: 'renumber-pt', label: 'Renuméroter repères PT', group: 'Géométrie & BIM', desc: 'Trie les blocs PT- par X, renumérote MARK en PT-201… et exporte le tableau avec horodatage.', accent: '#fbbf24', build: tplRenumberPt },
   { id: 'quantity', label: 'Métré / Quantités BIM', group: 'Géométrie & BIM', desc: 'Calcule linéiques, surfaces et quantités par calque puis exporte vers Excel.', accent: '#38bdf8', build: tplQuantity },
 ];
@@ -1397,6 +1423,9 @@ export default function App() {
     }
     setNodes(ns => ns.map(n => n.id === id ? { ...n, params: { ...n.params, [key]: val }, state: n.state === 'success' ? 'ready' : n.state } : n));
   };
+  const updateParams = (id: string, patch: Record<string, string | number | boolean>) => {
+    setNodes(ns => ns.map(n => n.id === id ? { ...n, params: { ...n.params, ...patch }, state: n.state === 'success' ? 'ready' : n.state } : n));
+  };
   const updateBricks = (id: string, bricks: NodeBrick[]) => {
     pushHistory();
     setNodes(ns => ns.map(n => n.id === id ? { ...n, bricks, state: n.state === 'success' ? 'ready' : n.state } : n));
@@ -2299,6 +2328,19 @@ export default function App() {
             log(`   ↳ [${tr.key}] ${tr.name} : ${tr.summary}${tr.inCount || tr.outCount ? ` (${tr.inCount}→${tr.outCount})` : ''}`, tr.status === 'error' ? 'error' : tr.status === 'warn' ? 'warn' : 'info');
           }
         }
+        if (!simulation && !isLive && def.id === 'block.gridTagging' && outs.entities) {
+          const tagged = asEnts(outs.entities);
+          if (tagged.length) {
+            setEntities(es => {
+              const byHandle = new Map(es.map(e => [e.handle, e]));
+              for (const t of tagged) {
+                const prev = byHandle.get(t.handle);
+                byHandle.set(t.handle, prev ? { ...prev, ...t } : { ...t });
+              }
+              return Array.from(byHandle.values());
+            });
+          }
+        }
         if (!simulation && !isLive && def.cat === 'modification' && outs.entities) {
           const transformed = asEnts(outs.entities);
           if (transformed.length) setEntities(es => es.map(e => transformed.find(t => t.handle === e.handle) || e));
@@ -2600,6 +2642,9 @@ export default function App() {
   );
   const inboundEdges = selected ? edges.filter(e => e.to === selected.id) : [];
   const outboundEdges = selected ? edges.filter(e => e.from === selected.id) : [];
+  const gridPreviewSelection = selected?.defId === 'block.gridTagging'
+    ? asEnts(resolveNodePreviewInputs(selected, new Map(nodes.map(n => [n.id, n]))).entities)
+    : [];
 
   const railItems: { mode: Mode; icon: typeof File; label: string }[] = [
     { mode: 'workflow', icon: Workflow, label: 'Workflow' },
@@ -4167,7 +4212,19 @@ export default function App() {
                         </div>
                       </div>
                       <div className="space-y-2">
-                        {selDef.params!.map(p => {
+                        {selected.defId === 'block.gridTagging' ? (
+                          <GridAxesPanel
+                            params={selected.params as Record<string, unknown>}
+                            onPatch={patch => updateParams(selected.id, patch)}
+                            selection={gridPreviewSelection}
+                            documentEntities={entities}
+                            outputs={selected.outputs as Record<string, unknown>}
+                            cadSelector={cadSelectorCtx}
+                            isLive={cadSelectorCtx.isLive}
+                            onLog={(msg, kind) => log(msg, kind === 'node' ? 'node' : kind || 'info')}
+                            onDownload={downloadFile}
+                          />
+                        ) : selDef.params!.map(p => {
                           if (selected.defId === 'pipe.sequence' && p.key === 'sequenceJson') {
                             const lastTrace = selected.outputs?.trace as { rows?: SequenceRunRow[] } | undefined;
                             return (

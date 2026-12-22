@@ -227,6 +227,59 @@ export const NODE_CATALOG: NodeDef[] = [
     V('poteaux', 'Repérage poteaux POT-001', { prefix: 'POT-', suffix: '', start: 1, padding: 3, scale: 1, rotation: 0, offsetX: 0, offsetY: 0 }),
     V('transforms', 'Nommage + échelle 2 / rotation 90°', { prefix: 'BLOC-', suffix: '', start: 1, padding: 2, scale: 2, rotation: 90, offsetX: 0, offsetY: 0 }, 'Exemple de transformation appliquée autour du point de base.'),
   ] },
+  { id: 'block.gridTagging', code: 'Block.GridTagging', name: 'Renumérotation & Étiquetage des Axes', cat: 'block', engine: 'AutoCAD', desc: 'Sélection interactive d’axes (lignes/polylignes), filtrage strict par calque cible, détection Verticale/Horizontale/Inclinée, tri bâtiment, séquences numériques ou alphabétiques (prévisualisation 3+3, dépassement > Z, lettres exclues I/O/Q), insertion/mise à jour/remplacement des blocs d’étiquette en une transaction avec Dry-Run et rapport QA/QC.', ins: [P('entities', 'CadEntityCollection', undefined, undefined, 'Sélection AutoCAD des axes : LINE et/ou LWPOLYLINE/POLYLINE ; les textes, blocs, hachures et autres entités hors périmètre sont ignorés.')], outs: [
+    P('table', 'DataTable', undefined, undefined, 'Tableau récapitulatif : Entité, Calque, Orientation, Coordonnée de tri, Ancien Tag → Nouveau Tag, Action, Statut/Alerte.'),
+    P('count', 'Integer', undefined, undefined, 'Nombre d’opérations d’étiquetage (insertions + mises à jour + remplacements).'),
+    P('status', 'String', undefined, undefined, 'Résumé lisible du Dry-Run ou de l’exécution transactionnelle.'),
+    P('entities', 'CadEntityCollection', undefined, undefined, 'Repères/blocs d’axes concernés, réutilisables dans le flux.'),
+    P('report', 'JSON', undefined, undefined, 'Rapport JSON structuré pour traçabilité QA/QC.'),
+    P('detectedLayers', 'List', undefined, undefined, 'Calques détectés dans la sélection d’axes (suggestions automatiques).'),
+    P('items', 'List', undefined, undefined, 'Actions élémentaires d’étiquette (endpoint, coordonnées, rotation, bloc existant).'),
+  ], params: [
+    par('layerFilter', 'Calques cibles / motifs (* ? , ;)', 'text', 'AXES, GRID, AXIS, AXE POTEAU, COLUMN GRID, AXES-POTEAUX', undefined, { maxLength: 500 }),
+    par('includeAllLayers', 'Traiter tous les calques de la sélection', 'bool', false),
+    par('confirmAllLayers', 'Confirmer « Tous les calques de la sélection »', 'bool', false),
+    par('types', 'Entités d’axe analysées', 'select', 'Lignes + polylignes', ['Lignes + polylignes', 'Lignes uniquement', 'Polylignes uniquement'], { required: true }),
+    par('blockName', 'Bloc d’étiquette d’axe', 'block', 'KJL_TAG_AXE', undefined, { required: true, maxLength: 120 }),
+    par('attributeTag', 'Tag d’attribut à renseigner', 'text', 'AXE_LABEL', undefined, { required: true, maxLength: 120 }),
+    par('toleranceDeg', 'Tolérance angulaire Vertical/Horizontal (°)', 'number', 2, undefined, { required: true, min: 0, max: 45 }),
+    par('includeInclined', 'Inclure les axes inclinés/obliques', 'bool', false),
+    par('horizontalSort', 'Tri des axes horizontaux', 'select', 'Bas → haut (Y croissant)', ['Bas → haut (Y croissant)', 'Haut → bas (Y décroissant)'], { required: true }),
+    par('tagBottom', 'Insérer en Bas (axes verticaux)', 'bool', true),
+    par('tagTop', 'Insérer en Haut (axes verticaux)', 'bool', false),
+    par('tagLeft', 'Insérer à Gauche (axes horizontaux)', 'bool', true),
+    par('tagRight', 'Insérer à Droite (axes horizontaux)', 'bool', false),
+    par('tagStart', 'Insérer au Début (axes inclinés)', 'bool', false),
+    par('tagEnd', 'Insérer à la Fin (axes inclinés)', 'bool', false),
+    par('offset', 'Décalage de l’étiquette (unités du dessin)', 'number', 18, undefined, { required: true, min: 0, max: 1000000 }),
+    par('blockOrientation', 'Orientation du bloc d’étiquette', 'select', 'Alignée sur l’axe', ['Alignée sur l’axe', 'Horizontale fixe (0°)'], { required: true }),
+    par('blockScale', 'Échelle du bloc d’étiquette', 'number', 1, undefined, { required: true, exclusiveMin: 0, max: 10000 }),
+    par('existingAction', 'Si blocs d’axes existants aux extrémités', 'select', 'Mettre à jour l’attribut', ['Mettre à jour l’attribut', 'Ignorer', 'Remplacer'], { required: true }),
+    par('detectRadius', 'Rayon de détection des blocs existants', 'number', 24, undefined, { required: true, min: 0, max: 100000 }),
+    par('overlapTolerance', 'Tolérance axes quasi superposés', 'number', 1, undefined, { required: true, min: 0, max: 100000 }),
+    par('verticalMode', 'Axe vertical — schéma', 'select', 'Numérique (1, 2, 3…)', ['Numérique (1, 2, 3…)', 'Numérique zéro-paddé (01, 02…)', 'Alphabétique (A, B, C…)'], { required: true }),
+    par('verticalPrefix', 'Axe vertical — préfixe', 'text', '', undefined, { maxLength: 24 }),
+    par('verticalSuffix', 'Axe vertical — suffixe', 'text', '', undefined, { maxLength: 24 }),
+    par('verticalStart', 'Axe vertical — valeur de départ', 'number', 1, undefined, { required: true, integer: true, min: 0, max: 999999 }),
+    par('verticalPadding', 'Axe vertical — chiffres (zéro-padding)', 'number', 2, undefined, { required: true, integer: true, min: 1, max: 8 }),
+    par('verticalOverflow', 'Verticaux > Z — dépassement (si alphabétique)', 'select', 'Tableur (…, Y, Z, AA, AB…)', ['Tableur (…, Y, Z, AA, AB…)', 'Répétition simple (…, Y, Z, AA, BB…)', 'Alphanumérique indexé (…, Z, 1A, 1B…)', 'Alphanumérique indexé (…, Z, A1, B1…)'], { required: true }),
+    par('verticalExcluded', 'Axe vertical — lettres exclues', 'text', 'I, O, Q', undefined, { maxLength: 60 }),
+    par('horizontalMode', 'Axe horizontal — schéma', 'select', 'Alphabétique (A, B, C…)', ['Numérique (1, 2, 3…)', 'Numérique zéro-paddé (01, 02…)', 'Alphabétique (A, B, C…)'], { required: true }),
+    par('horizontalPrefix', 'Axe horizontal — préfixe', 'text', '', undefined, { maxLength: 24 }),
+    par('horizontalSuffix', 'Axe horizontal — suffixe', 'text', '', undefined, { maxLength: 24 }),
+    par('horizontalStart', 'Axe horizontal — valeur de départ', 'number', 1, undefined, { required: true, integer: true, min: 0, max: 999999 }),
+    par('horizontalPadding', 'Axe horizontal — chiffres (zéro-padding)', 'number', 2, undefined, { required: true, integer: true, min: 1, max: 8 }),
+    par('horizontalOverflow', 'Horizontaux > Z — dépassement (si alphabétique)', 'select', 'Tableur (…, Y, Z, AA, AB…)', ['Tableur (…, Y, Z, AA, AB…)', 'Répétition simple (…, Y, Z, AA, BB…)', 'Alphanumérique indexé (…, Z, 1A, 1B…)', 'Alphanumérique indexé (…, Z, A1, B1…)'], { required: true }),
+    par('horizontalExcluded', 'Axe horizontal — lettres exclues', 'text', 'I, O, Q', undefined, { maxLength: 60 }),
+    par('labelLayer', 'Calque des étiquettes (vide = calque de l’axe)', 'text', '', undefined, { maxLength: 120 }),
+    par('autoCreateLayer', 'Créer le calque d’étiquettes s’il manque', 'bool', true),
+    par('overridesJson', 'Réordonnancement / exclusions / libellés manuels (JSON)', 'textarea', '{"exclude":[],"order":[],"labels":{}}'),
+  ], variants: [
+    V('architecture', 'Architecture — V 1,2,3… / H A,B,C…', { layerFilter: 'AXES, GRID, AXIS, AXE POTEAU, COLUMN GRID, AXES-POTEAUX', verticalMode: 'Numérique (1, 2, 3…)', horizontalMode: 'Alphabétique (A, B, C…)', horizontalExcluded: 'I, O, Q' }, 'Trame architecturale standard avec exclusion des lettres ambiguës I/O/Q.'),
+    V('structure', 'Structure — V 01,02… / H A,B,C…', { layerFilter: 'AXES, GRID, AXIS, AXE POTEAU, AXES-POTEAUX', verticalMode: 'Numérique zéro-paddé (01, 02…)', verticalPadding: 2, horizontalMode: 'Alphabétique (A, B, C…)' }, 'Repérage zéro-paddé pour plans structure.'),
+    V('inverse', 'Inversé — V A,B,C… / H 1,2,3…', { verticalMode: 'Alphabétique (A, B, C…)', horizontalMode: 'Numérique (1, 2, 3…)' }, 'Axes verticaux lettrés et horizontaux numérotés.'),
+    V('inclined', 'Avec axes inclinés', { includeInclined: true, tagStart: true, tagEnd: true, toleranceDeg: 2 }, 'Active la détection des obliques et l’étiquetage Début/Fin.'),
+  ] },
   // ANNOTATION
   { id: 'anno.findReplace', code: 'Annotation.FindReplace', name: 'Rechercher / remplacer', cat: 'annotation', engine: 'AutoCAD', desc: 'Texte dans TEXT, MTEXT et attributs.', ins: [P('entities', 'CadEntityCollection'), P('find', 'String', 'PT-'), P('replace', 'String', 'PT-NEW-')], outs: [P('count', 'Integer')] },
   { id: 'anno.numbering', code: 'Annotation.Renumber', name: 'Renumbering', cat: 'annotation', engine: 'AutoCAD', desc: 'Renumérote une série d’annotations.', ins: [P('entities', 'CadEntityCollection'), P('prefix', 'String', 'PT-')], outs: [P('table', 'DataTable')] },
@@ -316,7 +369,7 @@ export const NODE_CATALOG: NodeDef[] = [
 export const nodeDef = (id: string) => NODE_CATALOG.find(n => n.id === id)!;
 
 /* ---------- MOCK DWG ---------- */
-export interface CadEnt { handle: string; type: string; layer: string; block?: string; text?: string; x: number; y: number; z: number; length: number; area: number; color: string; lt: string; mark?: string; rot: number; scale?: number; hText?: number; points?: { x: number; y: number; z: number; bulge?: number }[]; start?: { x: number; y: number; z: number }; end?: { x: number; y: number; z: number }; closed?: boolean; radius?: number; cx?: number; cy?: number; startAngle?: number; endAngle?: number; bounds?: { min: { x: number; y: number }; max: { x: number; y: number } } }
+export interface CadEnt { handle: string; type: string; layer: string; block?: string; text?: string; x: number; y: number; z: number; length: number; area: number; color: string; lt: string; mark?: string; rot: number; scale?: number; hText?: number; points?: { x: number; y: number; z: number; bulge?: number }[]; start?: { x: number; y: number; z: number }; end?: { x: number; y: number; z: number }; closed?: boolean; radius?: number; cx?: number; cy?: number; startAngle?: number; endAngle?: number; bounds?: { min: { x: number; y: number }; max: { x: number; y: number } }; attrs?: Record<string, string> }
 export interface LayerRow { name: string; color: string; on: boolean; locked: boolean; frozen: boolean; count: number }
 
 export const DOCUMENT = {

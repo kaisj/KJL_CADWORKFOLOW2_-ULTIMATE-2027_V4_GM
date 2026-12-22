@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -382,7 +382,7 @@ namespace KJL.AutomationStudio.Bridge.Core
                         "POST /api/v1/session/focus",
                         "POST /api/v1/document/export-pdf", "POST /api/v1/document/export-dxf",
                         "GET /api/v1/layers", "POST /api/v1/layers", "POST /api/v1/layers/state", "POST /api/v1/layers/audit",
-                        "GET /api/v1/blocks", "POST /api/v1/blocks/replace", "POST /api/v1/blocks/rename", "POST /api/v1/blocks/rename-selected",
+                        "GET /api/v1/blocks", "POST /api/v1/blocks/replace", "POST /api/v1/blocks/rename", "POST /api/v1/blocks/rename-selected", "POST /api/v1/blocks/grid-tagging",
                         "POST /api/v1/selection/query", "POST /api/v1/selection/interactive", "POST /api/v1/selection/point", "POST /api/v1/selection/previous",
                         "POST /api/v1/entities/create", "POST /api/v1/entities/modify",
                         "POST /api/v1/annotations/find-replace", "POST /api/v1/annotations/audit",
@@ -464,6 +464,8 @@ namespace KJL.AutomationStudio.Bridge.Core
                 return await _dispatcher.InvokeAsync(() => _cad.RenameBlocks(req), timeout).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/blocks/rename-selected")
                 return await _dispatcher.InvokeAsync(() => _cad.RenameSelectedBlocks(req), Math.Max(timeout, 120000)).ConfigureAwait(false);
+            if (m == "POST" && path == "/api/v1/blocks/grid-tagging")
+                return await _dispatcher.InvokeAsync(() => _cad.GridTagging(req), Math.Max(timeout, 120000)).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/selection/query")
                 return await _dispatcher.InvokeAsync(() => _cad.QuerySelection(req), timeout).ConfigureAwait(false);
             if (m == "POST" && path == "/api/v1/selection/interactive")

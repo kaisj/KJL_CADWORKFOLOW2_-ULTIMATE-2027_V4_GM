@@ -10,6 +10,9 @@ import { runRealBridgeTestSuite } from './bridge/realBridgeVerifier';
 import { hasWildcard, matchesAnyCadPattern } from './utils/cadPattern';
 import { compileUserRegex } from './utils/safeRegex';
 import { computeLineIntersections } from './utils/intersections';
+import {
+  type GridTaggingResultDetail, applyGridTaggingResult, buildGridAxesPlan, gridConfigFromParams,
+} from './utils/gridAxes';
 import { normalizeDataTable } from './utils/tableData';
 import type { LiveBlockRow } from './bridge/bridgeClient';
 import {
@@ -538,6 +541,54 @@ async function tryExecuteLive(
         entities: sel(entities),
       },
       source: src,
+    };
+  }
+  if (id === 'block.gridTagging') {
+    if (!firstEnts.length) throw new Error('Aucune entité en entrée : sélectionnez les axes (lignes/polylignes) dans AutoCAD.');
+    const cfg = gridConfigFromParams(prm);
+    const exRes = await callWithRetry(settings, 'POST', '/api/v1/selection/query', {
+      space: 'Model', etype: 'INSERT', limit: 5000,
+    }, bricks);
+    const exData = isObj(exRes.data) ? exRes.data : {};
+    const existingBlocks = (Array.isArray(exData.entities) ? exData.entities : [])
+      .filter(isObj)
+      .map(raw => mapDtoToCadEnt(raw as Record<string, unknown>));
+    const plan = buildGridAxesPlan(firstEnts, existingBlocks, cfg, { documentName: String(prm.documentName || '') || undefined });
+    const needsBlockDef = plan.items.some(it => it.action === 'INSERT' || it.action === 'REPLACE');
+    if (needsBlockDef) {
+      const blkRes = await callWithRetry(settings, 'GET', '/api/v1/blocks', undefined, bricks);
+      const blkData = isObj(blkRes.data) ? blkRes.data : {};
+      const names = (Array.isArray(blkData.blocks) ? blkData.blocks : [])
+        .map(b => (isObj(b) ? String(b.name || '') : ''));
+      if (!names.some(n => n.toLowerCase() === cfg.blockName.toLowerCase())) {
+        throw new Error(`Bloc d’étiquette introuvable dans le DWG : « ${cfg.blockName} ». Créez la définition du bloc ou choisissez un bloc existant.`);
+      }
+    }
+    const res = await callWithRetry(settings, 'POST', '/api/v1/blocks/grid-tagging', {
+      simulation: ctx.simulation,
+      blockName: cfg.blockName,
+      attributeTag: cfg.attributeTag,
+      autoCreateLayer: cfg.autoCreateLayer,
+      skipLocked: bOpts.skipLocked !== false,
+      items: plan.items,
+    }, bricks);
+    const d = isObj(res.data) ? res.data : {};
+    const details = (Array.isArray(d.items) ? d.items : []).filter(isObj) as GridTaggingResultDetail[];
+    const applied = applyGridTaggingResult(plan, details, { simulation: ctx.simulation, live: true });
+    const liveCount = typeof d.count === 'number' && Number.isFinite(d.count) ? d.count : applied.count;
+    const liveStatus = `${ctx.simulation ? 'DRY-RUN LIVE' : 'LIVE'} : ${liveCount} étiquette(s) ${ctx.simulation ? 'préparée(s) — aucune écriture' : 'écrite(s)'} · ${applied.status}`;
+    return {
+      outputs: {
+        table: applied.table,
+        count: liveCount,
+        status: liveStatus,
+        entities: sel(applied.entities),
+        report: applied.report,
+        detectedLayers: plan.detectedLayers,
+        items: plan.items,
+      },
+      source: src,
+      hasWarning: applied.hasWarning,
     };
   }
   if (id === 'anno.findReplace') {
@@ -1272,6 +1323,31 @@ function executeCoreLocal(
     case 'block.attributes': case 'anno.numbering': out.table = { __type: 'DataTable', rows: firstEntInput().filter(e => e.block || e.mark).map((e, i) => ({ Handle: e.handle, MARK: id === 'anno.numbering' ? `${inp.prefix || 'PT-'}${201 + i}` : (e.mark || '—'), Block: e.block || '—', Layer: e.layer, X: Math.round(e.x), Y: Math.round(e.y) })) }; break;
     case 'block.unused': out.blocks = BLOCK_ROWS.filter(b => b.unused).map(b => b.name); break;
     case 'block.replace': out.count = firstEntInput().filter(e => e.block).length; break;
+    case 'block.gridTagging': {
+      const src = firstEntInput();
+      if (!src.length) throw new Error('Aucune entité en entrée : sélectionnez les axes (lignes/polylignes) dans AutoCAD.');
+      const cfg = gridConfigFromParams(prm);
+      const existingBlocks = ents.filter(e => /^INSERT$/i.test(String(e.type || '')));
+      const plan = buildGridAxesPlan(src, existingBlocks, cfg, { documentName: DOCUMENT.name });
+      const details: GridTaggingResultDetail[] = plan.items.map((it, i) => ({
+        action: it.action,
+        axisHandle: it.axisHandle,
+        endpoint: it.endpoint,
+        handle: it.handle || `AXE-${i + 1}`,
+        label: it.axisLabel,
+        status: ctx.simulation ? 'DRY-RUN' : 'OK',
+      }));
+      const applied = applyGridTaggingResult(plan, details, { simulation: ctx.simulation, live: false });
+      out.table = applied.table;
+      out.count = applied.count;
+      out.status = applied.status;
+      out.entities = sel(applied.entities);
+      out.report = applied.report;
+      out.detectedLayers = plan.detectedLayers;
+      out.items = plan.items;
+      hasWarning = hasWarning || applied.hasWarning;
+      break;
+    }
     case 'block.renameSelected': {
       const src = firstEntInput();
       if (!src.length) throw new Error('Aucune entité en entrée : sélectionnez des blocs dans AutoCAD.');
